@@ -39,9 +39,17 @@ preflight:
       . ci/dependency-images.sh
       tag=$(tool_tag "$BUILD_IMAGE")
       repo="$CTF_REGISTRY/ctf-exec/$SERVICE"
+      set --
+      if [ "$SERVICE" = frontend ]; then
+        set -- --build-arg "VITE_TURNSTILE_SITE_KEY=${CTF_VITE_TURNSTILE_SITE_KEY:-}"
+        if [ "${CTF_VITE_WS_DEBUG:-false}" = true ]; then
+          set -- "$@" --build-arg VITE_WS_DEBUG=true
+        fi
+      fi
       /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "deployments/$SERVICE.Dockerfile" \
         --build-arg "BUILD_IMAGE=$CTF_REGISTRY/ctf-exec/$BUILD_IMAGE:$tag" \
         --build-arg "RUNTIME_IMAGE=$CTF_REGISTRY/ctf-exec/$RUNTIME_IMAGE" \
+        "$@" \
         --registry-certificate "$CTF_REGISTRY=$CTF_REGISTRY_CA" \
         --destination "$repo:$CI_COMMIT_SHA" --digest-file "$CI_PROJECT_DIR/image.digest"
       printf '%s=%s@%s\n' "$IMAGE_VARIABLE" "$repo" "$(cat image.digest)" > "$SERVICE.env"
