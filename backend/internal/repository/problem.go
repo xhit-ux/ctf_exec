@@ -460,7 +460,11 @@ const registryManifestMediaTypes = "application/vnd.docker.distribution.manifest
 
 func (r *ProblemRepository) deleteRegistryManifest(httpClient *http.Client, repo, tag string) {
 	registryHost := strings.Trim(strings.TrimSpace(r.cfg.Registry.Host), "/")
-	url := fmt.Sprintf("http://%s/v2/%s/manifests/%s", registryHost, repo, tag)
+	scheme := r.cfg.Registry.Scheme
+	if scheme == "" {
+		scheme = "http"
+	}
+	url := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", scheme, registryHost, repo, tag)
 
 	req, err := http.NewRequest("HEAD", url, nil)
 	if err != nil {
@@ -485,7 +489,7 @@ func (r *ProblemRepository) deleteRegistryManifest(httpClient *http.Client, repo
 		return
 	}
 
-	delURL := fmt.Sprintf("http://%s/v2/%s/manifests/%s", registryHost, repo, digest)
+	delURL := fmt.Sprintf("%s://%s/v2/%s/manifests/%s", scheme, registryHost, repo, digest)
 	delReq, _ := http.NewRequest("DELETE", delURL, nil)
 	if r.cfg.Registry.Username != "" {
 		delReq.SetBasicAuth(r.cfg.Registry.Username, r.cfg.Registry.Password)
@@ -2345,10 +2349,14 @@ func (r *ProblemRepository) verifyImageInRegistry(imageRepo, imageTag string) er
 	}
 
 	manifestPath := fmt.Sprintf("/v2/%s/manifests/%s", strings.Trim(repo, "/"), tag)
-	hasAuth := r.cfg.Registry.Username != "" && r.cfg.Registry.Password != ""
+	configuredHost := strings.EqualFold(host, r.cfg.Registry.Host)
+	hasAuth := configuredHost && r.cfg.Registry.Username != "" && r.cfg.Registry.Password != ""
 	urls := []string{
 		"http://" + strings.Trim(host, "/") + manifestPath,
 		"https://" + strings.Trim(host, "/") + manifestPath,
+	}
+	if configuredHost && r.cfg.Registry.Scheme != "" {
+		urls = []string{r.cfg.Registry.Scheme + "://" + host + manifestPath}
 	}
 
 	client := &http.Client{Timeout: 8 * time.Second}
@@ -2376,6 +2384,9 @@ func (r *ProblemRepository) verifyImageInRegistry(imageRepo, imageTag string) er
 			return nil
 		}
 		lastErr = fmt.Errorf("registry verify failed url=%s status=%d body=%s", u, resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if configuredHost && r.cfg.Registry.Scheme != "" {
+		return lastErr
 	}
 
 	imageRef := strings.Trim(strings.TrimSpace(imageRepo), "/") + ":" + tag

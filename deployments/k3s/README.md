@@ -17,7 +17,8 @@
 
 - MySQL、Redis、RabbitMQ 和 MinIO 分别使用 `mysql:3306`、`redis:6379`、`rabbitmq:5672`、`minio:9000`。保留业务功能及限制。`KUBECONFIG_PATH` 移交给集群内 ServiceAccount 身份，`STATIC_PATH` 使用 `/app/static`，文件日志路径使用 `/var/log/ctf-exec`。
 - HTTPS 入口要求 `SERVER_ALLOWED_ORIGINS=https://ctf-exec.lan`、`AUTH_COOKIE_SECURE=true` 和 `SERVER_PORT=8080`。前端保持同源访问。前端构建的公开变量由 `CTF_VITE_TURNSTILE_SITE_KEY`、`CTF_VITE_WS_DEBUG` 提供。`CTF_VITE_WS_DEBUG` 为 `true` 时才传入构建。
-- 平台发布镜像拉取使用只读凭据。题目构建和运行依赖已验收的 Docker 构建端点、题目仓库、Kata RuntimeClass 和题目入口。按 Issue #4 分别验收这些组件后开放容器题。
+- 平台发布镜像从 `192.168.132.124:5443` 读取。题目镜像使用 `REGISTRY_EXTERNAL=true`、`REGISTRY_HOST=192.168.132.124:5444`、`REGISTRY_SCHEME=https` 和独立的读写凭据。后端连接 140 的 rootless Docker Unix socket，Docker 服务应在应用启动前就绪。容器题运行节点 `dell` 使用 `kata.yaml` 和 `local-dev/config-v3.toml.tmpl` 定义的 Kata handler。按 Issue #4 验收题目运行身份、只读拉取和入口后开放容器题。
+- 容器题使用 `NAMESPACE_PREFIX=ctf-exec-challenge`、`KATA_RUNTIME_CLASS=kata` 和 `INGRESS_DOMAIN_TEMPLATE={id}.chal.ctf-exec.lan`。在 `dell` 为 `5444` 配置只读拉取身份，应用 `challenge-access.yaml` 并验证业务身份的请求受准入规则约束。验证 `*.chal.ctf-exec.lan` 的解析与 98 的 NodePort 路由。
 - 修改以环境变量注入的 ConfigMap 或 Secret 后，需要重新创建引用该配置的 Pod。数据凭据变更要同时更新对应服务中的实际账号。StatefulSet 内的初始密码环境变量只负责初始化空数据卷。
 
 ## 持久化数据

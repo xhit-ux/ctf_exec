@@ -75,8 +75,9 @@ func buildChallengePod(namespace, podName string, spec *problemContainerRuntimeS
 			Labels:    map[string]string{"app": podName},
 		},
 		Spec: corev1.PodSpec{
-			RestartPolicy: corev1.RestartPolicyNever,
-			Containers:    []corev1.Container{container},
+			RestartPolicy:                corev1.RestartPolicyNever,
+			Containers:                   []corev1.Container{container},
+			AutomountServiceAccountToken: ptr.To(false),
 			SecurityContext: &corev1.PodSecurityContext{
 				// CTF 挑战镜像由用户上传，Dockerfile 不受控，多数以 root 运行。
 				// 已启用 Kata Containers（VM 级隔离），不要求 runAsNonRoot。

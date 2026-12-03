@@ -1,0 +1,130 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ctf-exec-challenge-scope
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [CREATE, DELETE]
+        resources: [namespaces, pods, services]
+      - apiGroups: [networking.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE, DELETE]
+        resources: [ingresses]
+  matchConditions:
+    - name: ctf-exec-backend
+      expression: request.userInfo.username == 'system:serviceaccount:ctf-exec:ctf-exec-backend'
+  validations:
+    - expression: >-
+        (request.resource.resource == 'namespaces'
+          ? (request.operation == 'DELETE' ? oldObject.metadata.name : object.metadata.name)
+          : request.namespace).startsWith('ctf-exec-challenge-')
+      message: 应用只能管理 ctf-exec-challenge- 命名空间下的题目资源
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ctf-exec-challenge-scope
+spec:
+  policyName: ctf-exec-challenge-scope
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ctf-exec-challenge-pods
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [pods]
+  matchConditions:
+    - name: ctf-exec-backend
+      expression: request.userInfo.username == 'system:serviceaccount:ctf-exec:ctf-exec-backend'
+  validations:
+    - expression: >-
+        has(object.spec.runtimeClassName) && object.spec.runtimeClassName == 'kata' &&
+        has(object.spec.automountServiceAccountToken) && !object.spec.automountServiceAccountToken &&
+        (!has(object.spec.nodeName) || object.spec.nodeName == 'dell') &&
+        (!has(object.spec.hostNetwork) || !object.spec.hostNetwork) &&
+        (!has(object.spec.hostPID) || !object.spec.hostPID) &&
+        (!has(object.spec.hostIPC) || !object.spec.hostIPC)
+      message: 题目 Pod 必须使用 Kata，并关闭 Kubernetes 身份挂载和宿主机命名空间
+    - expression: >-
+        (!has(object.spec.initContainers) || size(object.spec.initContainers) == 0) &&
+        (!has(object.spec.volumes) || object.spec.volumes.all(v, has(v.emptyDir))) &&
+        object.spec.containers.all(c, c.image.startsWith('192.168.132.124:5444/ctf-exec/') &&
+          (!has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0)) &&
+          (!has(c.securityContext) || !has(c.securityContext.privileged) || !c.securityContext.privileged))
+      message: 题目仅能使用专用仓库镜像、EmptyDir 及非 privileged 容器
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ctf-exec-challenge-pods
+spec:
+  policyName: ctf-exec-challenge-pods
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: ctf-exec-challenge-ingress
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [networking.k8s.io]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [ingresses]
+  matchConditions:
+    - name: ctf-exec-backend
+      expression: request.userInfo.username == 'system:serviceaccount:ctf-exec:ctf-exec-backend'
+  validations:
+    - expression: >-
+        !has(object.spec.defaultBackend) && has(object.spec.rules) && size(object.spec.rules) > 0 &&
+        object.spec.rules.all(r, has(r.host) && r.host.endsWith('.chal.ctf-exec.lan'))
+      message: 题目 Ingress 必须使用专用题目域名
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: ctf-exec-challenge-ingress
+spec:
+  policyName: ctf-exec-challenge-ingress
+  validationActions: [Deny]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ctf-exec-challenge-backend
+rules:
+  - apiGroups: ['']
+    resources: [namespaces]
+    verbs: [get, create, delete]
+  - apiGroups: ['']
+    resources: [pods, services]
+    verbs: [get, list, create, delete]
+  - apiGroups: [networking.k8s.io]
+    resources: [ingresses]
+    verbs: [create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ctf-exec-challenge-backend
+subjects:
+  - kind: ServiceAccount
+    name: ctf-exec-backend
+    namespace: ctf-exec
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ctf-exec-challenge-backend
