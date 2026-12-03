@@ -23,9 +23,13 @@ done
 
 verify_http() {
     origin=${CTF_DEPLOY_URL%/}
-    page=$(curl --fail --silent --show-error --max-time 10 "$origin/") || return 1
+    set --
+    if [ -n "${CTF_DEPLOY_CA:-}" ]; then
+        set -- --cacert "$CTF_DEPLOY_CA"
+    fi
+    page=$(curl "$@" --fail --silent --show-error --max-time 10 "$origin/") || return 1
     printf '%s\n' "$page" | grep -F 'id="root"' >/dev/null || return 1
-    curl --fail --silent --show-error --max-time 10 "$origin/api/auth/registration-hints" |
+    curl "$@" --fail --silent --show-error --max-time 10 "$origin/api/auth/registration-hints" |
         python3 -c 'import json, sys; data = json.load(sys.stdin); sys.exit(not isinstance(data.get("registration_enabled"), bool))'
 }
 
@@ -45,7 +49,7 @@ restored=true
 kubectl_ns set image "$backend" "backend=$previous_backend" || restored=false
 kubectl_ns set image "$frontend" "frontend=$previous_frontend" || restored=false
 if [ "$restored" = true ] && kubectl_ns rollout status "$backend" --timeout=180s &&
-    kubectl_ns rollout status "$frontend" --timeout=180s; then
+    kubectl_ns rollout status "$frontend" --timeout=180s && verify_http; then
     printf '已恢复前后端镜像。\n' >&2
 else
     printf '恢复镜像未完成，需要检查两个 Deployment。\n' >&2
