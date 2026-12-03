@@ -1,0 +1,18 @@
+stages: [lint]
+
+default:
+  tags: [ctf-exec-ci]
+
+lint:backend:
+  stage: lint
+  image: $CTF_GO_IMAGE
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - sh ci/lint-go.sh
+
+lint:frontend:
+  stage: lint
+  image: $CTF_NODE_IMAGE
+  script:
+    - /opt/ci-lint/node_modules/.bin/eslint --config ci/eslint.config.cjs frontend/src

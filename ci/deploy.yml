@@ -1,0 +1,80 @@
+stages: [preflight, build, rollout]
+
+default:
+  tags: [ctf-exec-ci]
+
+preflight:
+  stage: preflight
+  tags: [ctf-exec-cd]
+  variables:
+    GIT_STRATEGY: empty
+  environment:
+    name: production
+    action: verify
+  script:
+    - |
+      set -eu
+      : "${CTF_DEPLOY_KUBECONFIG:?请配置 K3s 部署凭据}" "${CTF_DEPLOY_NAMESPACE:?请配置部署命名空间}"
+      : "${CTF_DEPLOY_URL:?请配置应用访问地址}"
+      kubectl --kubeconfig "$CTF_DEPLOY_KUBECONFIG" --namespace "$CTF_DEPLOY_NAMESPACE" \
+        get deployment ctf-exec-backend ctf-exec-frontend
+
+.publish:
+  stage: build
+  image:
+    name: ghcr.io/osscontainertools/kaniko:v1.29.2-debug
+    entrypoint: [""]
+  before_script:
+    - |
+      set -eu
+      : "${CTF_REGISTRY:?}" "${CTF_REGISTRY_CA:?}" "${CTF_REGISTRY_PUSH_USER:?}" "${CTF_REGISTRY_PUSH_PASSWORD:?}"
+      umask 077
+      mkdir -p /kaniko/.docker
+      auth=$(printf '%s:%s' "$CTF_REGISTRY_PUSH_USER" "$CTF_REGISTRY_PUSH_PASSWORD" | base64 | tr -d '\n')
+      printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CTF_REGISTRY" "$auth" > /kaniko/.docker/config.json
+  script:
+    - |
+      set -eu
+      set -o pipefail
+      . ci/dependency-images.sh
+      tag=$(tool_tag "$BUILD_IMAGE")
+      repo="$CTF_REGISTRY/ctf-exec/$SERVICE"
+      /kaniko/executor --context "$CI_PROJECT_DIR" --dockerfile "deployments/$SERVICE.Dockerfile" \
+        --build-arg "BUILD_IMAGE=$CTF_REGISTRY/ctf-exec/$BUILD_IMAGE:$tag" \
+        --build-arg "RUNTIME_IMAGE=$CTF_REGISTRY/ctf-exec/$RUNTIME_IMAGE" \
+        --registry-certificate "$CTF_REGISTRY=$CTF_REGISTRY_CA" \
+        --destination "$repo:$CI_COMMIT_SHA" --digest-file "$CI_PROJECT_DIR/image.digest"
+      printf '%s=%s@%s\n' "$IMAGE_VARIABLE" "$repo" "$(cat image.digest)" > "$SERVICE.env"
+
+build:backend:
+  extends: .publish
+  variables:
+    SERVICE: backend
+    BUILD_IMAGE: ci-go
+    RUNTIME_IMAGE: docker-cli:28
+    IMAGE_VARIABLE: BACKEND_IMAGE
+  artifacts:
+    reports:
+      dotenv: backend.env
+    paths: [deployments/rollout.sh]
+
+build:frontend:
+  extends: .publish
+  variables:
+    SERVICE: frontend
+    BUILD_IMAGE: ci-node
+    RUNTIME_IMAGE: nginx:stable-alpine
+    IMAGE_VARIABLE: FRONTEND_IMAGE
+  artifacts:
+    reports:
+      dotenv: frontend.env
+
+rollout:
+  stage: rollout
+  tags: [ctf-exec-cd]
+  needs: ['build:backend', 'build:frontend']
+  variables:
+    GIT_STRATEGY: empty
+  environment: production
+  script:
+    - bash deployments/rollout.sh

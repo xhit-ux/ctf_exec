@@ -1,0 +1,9 @@
+{
+  "name": "ctf-exec-ci-lint",
+  "private": true,
+  "devDependencies": {
+    "@typescript-eslint/parser": "8.74.0",
+    "eslint": "10.16.0",
+    "typescript": "5.9.3"
+  }
+}

@@ -1,0 +1,37 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+
+stages:
+  - lint
+  - deploy
+
+lint:prepare:
+  stage: lint
+  tags: [ctf-exec-ci]
+  image: alpine:3.22
+  script:
+    - sh ci/render-lint.sh > lint-pipeline.yml
+  artifacts:
+    paths: [lint-pipeline.yml]
+
+lint:
+  stage: lint
+  needs: ['lint:prepare']
+  trigger:
+    include:
+      - artifact: lint-pipeline.yml
+        job: lint:prepare
+    strategy: mirror
+
+deploy:
+  stage: deploy
+  rules:
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+      when: manual
+      allow_failure: true
+  resource_group: ctf-exec-deploy
+  trigger:
+    include: ci/deploy.yml
+    strategy: mirror
