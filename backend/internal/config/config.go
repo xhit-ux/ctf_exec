@@ -217,6 +217,7 @@ type RegistryConfig struct {
 	External    bool
 	StorageSize string // REGISTRY_STORAGE_SIZE, PVC 大小
 	Host        string
+	Scheme      string
 	Username    string
 	Password    string
 }
@@ -415,21 +416,21 @@ func LoadConfig() (*Config, error) {
 		}
 		cfg.Registry = *registryConfig
 
-			rabbitmqConfig, err := loadRabbitMQConfig()
-			if err != nil {
-				loadConfigErr = fmt.Errorf("加载RabbitMQ配置失败: %w", err)
-				return
-			}
-			cfg.RabbitMQ = *rabbitmqConfig
+		rabbitmqConfig, err := loadRabbitMQConfig()
+		if err != nil {
+			loadConfigErr = fmt.Errorf("加载RabbitMQ配置失败: %w", err)
+			return
+		}
+		cfg.RabbitMQ = *rabbitmqConfig
 
-			logConfig, err := loadLogConfig()
-	if err != nil {
-		loadConfigErr = fmt.Errorf("加载日志配置失败: %w", err)
-		return
-	}
-	cfg.Log = *logConfig
+		logConfig, err := loadLogConfig()
+		if err != nil {
+			loadConfigErr = fmt.Errorf("加载日志配置失败: %w", err)
+			return
+		}
+		cfg.Log = *logConfig
 
-	loadedConfig = cfg
+		loadedConfig = cfg
 	})
 
 	if loadConfigErr != nil {
@@ -719,10 +720,14 @@ func loadRegistryConfig() (*RegistryConfig, error) {
 	}
 	if cfg.External {
 		cfg.Host = strings.TrimSpace(getEnv("REGISTRY_HOST", ""))
+		cfg.Scheme = strings.ToLower(strings.TrimSpace(getEnv("REGISTRY_SCHEME", "")))
 		cfg.Username = getEnv("REGISTRY_USERNAME", "")
 		cfg.Password = getEnv("REGISTRY_PASSWORD", "")
 		if cfg.Host == "" || strings.Contains(cfg.Host, "/") {
 			return nil, fmt.Errorf("REGISTRY_HOST 必须填写主机名和可选端口")
+		}
+		if cfg.Scheme != "" && cfg.Scheme != "http" && cfg.Scheme != "https" {
+			return nil, fmt.Errorf("REGISTRY_SCHEME 必须为 http 或 https")
 		}
 		if (cfg.Username == "") != (cfg.Password == "") {
 			return nil, fmt.Errorf("REGISTRY_USERNAME 和 REGISTRY_PASSWORD 必须同时配置")

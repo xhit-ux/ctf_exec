@@ -46,6 +46,8 @@ spec:
           env:
             - name: SSL_CERT_DIR
               value: /etc/ssl/certs:/etc/ctf-exec/registry-ca
+            - name: DOCKER_HOST
+              value: unix:///run/ctf-exec-docker/docker.sock
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: '2', memory: 1Gi}
@@ -60,11 +62,14 @@ spec:
             - {name: files, mountPath: /app/static, subPath: static}
             - {name: files, mountPath: /var/log/ctf-exec, subPath: logs}
             - {name: registry-ca, mountPath: /etc/ctf-exec/registry-ca, readOnly: true}
+            - {name: docker, mountPath: /run/ctf-exec-docker/docker.sock}
       volumes:
         - name: files
           persistentVolumeClaim: {claimName: backend-files}
         - name: registry-ca
           configMap: {name: ctf-exec-registry-ca}
+        - name: docker
+          hostPath: {path: /run/ctf-exec-docker/docker.sock, type: Socket}
 ---
 apiVersion: v1
 kind: Service

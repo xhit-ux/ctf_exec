@@ -32,6 +32,7 @@ preflight:
       mkdir -p /kaniko/.docker
       auth=$(printf '%s:%s' "$CTF_REGISTRY_PUSH_USER" "$CTF_REGISTRY_PUSH_PASSWORD" | base64 | tr -d '\n')
       printf '{"auths":{"%s":{"auth":"%s"}}}\n' "$CTF_REGISTRY" "$auth" > /kaniko/.docker/config.json
+      umask 022
   script:
     - |
       set -eu
