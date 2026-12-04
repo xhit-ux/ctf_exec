@@ -18,7 +18,7 @@ import {
   startProblemInstance,
   type TaskStatusResponse,
 } from '../utils/problemInstanceApi'
-import { unlockProblemHint } from '../utils/problemHintsApi'
+import { listProblemHints, unlockProblemHint } from '../utils/problemHintsApi'
 import { wsHeartbeat, type WSMessageHandler } from '../utils/wsHeartbeat'
 
 type InstanceState = {
@@ -206,11 +206,13 @@ export default function ProblemDetail() {
 	}, [problem?.instance?.remaining_seconds, problem?.instance?.expires_at])
 
   useEffect(() => {
+    setHints([])
     if (!problemID) {
       setProblem(null)
       return
     }
 
+    let active = true
     setSubmissions([])
     setMsg(null)
     setFlag('')
@@ -220,13 +222,16 @@ export default function ProblemDetail() {
         if (res.ok) return res.json()
         throw new Error('Failed to fetch problem')
       })
-      .then((data) => {
+      .then(async (data) => {
+        if (!active) return
         const view = normalizeProblem(data)
         setProblem(view)
-        setHints(view.hints ?? [])
+        const scopedHints = contestID ? await listProblemHints(problemID, contestID) : view.hints ?? []
+        if (active) setHints(scopedHints)
       })
       .catch((err) => console.error(err))
-  }, [problemID])
+    return () => { active = false }
+  }, [problemID, contestID])
 
   useEffect(() => {
     setInstanceState({ status: 'idle', endpoint: '', note: '' })
@@ -508,11 +513,14 @@ export default function ProblemDetail() {
     if (!hintID || pendingHint) return
     const hint = hints.find((item) => item.id === hintID)
     if (!hint) return
-    if (!contestID && !problem?.is_solved && hint.cost > 0 &&
-      !window.confirm(`该提示成本 ${hint.cost} 分，将从本题首次解题积分中扣除。确认解锁？`)) return
+    if (hint.cost > 0 && (contestID || !problem?.is_solved)) {
+      const message = contestID ? `该提示记入 ${hint.cost} 分的赛内提示成本。确认解锁？`
+        : `该提示成本 ${hint.cost} 分，将从本题首次解题积分中扣除。确认解锁？`
+      if (!window.confirm(message)) return
+    }
     setPendingHint(hintID)
     try {
-      const updated = await unlockProblemHint(hintID)
+      const updated = await unlockProblemHint(hintID, contestID)
       setHints((prev) =>
         prev.map((h) =>
           h.id === hintID ? { ...h, ...updated, is_unlocked: true } : h,

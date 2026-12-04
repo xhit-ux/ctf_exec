@@ -229,12 +229,6 @@ func (r *ProblemRepository) getProblemByID(id, userID string) (*models.Problem, 
 
 	// 提示与前置依赖（platform scope）。
 	if hints, hintErr := r.ListProblemHints(p.ID, userID, nil); hintErr == nil {
-		// 未解锁的 content 抹掉。
-		for _, h := range hints {
-			if !h.IsUnlocked {
-				h.Content = ""
-			}
-		}
 		p.Hints = hints
 	}
 	if prereqs, prErr := r.ListProblemPrerequisites(p.ID, userID); prErr == nil {

@@ -652,11 +652,6 @@ func (h *ProblemHandler) ListProblemHintsGin(c *gin.Context) {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
-	for _, h := range hints {
-		if !h.IsUnlocked {
-			h.Content = ""
-		}
-	}
 	c.JSON(http.StatusOK, gin.H{"hints": hints})
 }
 
