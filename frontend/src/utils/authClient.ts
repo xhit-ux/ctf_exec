@@ -1,14 +1,17 @@
 import { apiUrl } from './api'
 import { readSafeErrorMessage } from './error'
 import { publishGlobalHttpError } from './globalErrorBus'
+import { wsHeartbeat } from './wsHeartbeat'
 
 export const AUTH_REFRESH_FAILED_EVENT = 'auth:refresh-failed'
+export const REFRESHED_ACCESS_EXPIRES_AT_KEY = 'auth_refreshed_access_expires_at_ms'
 
 let refreshInFlight: Promise<boolean> | null = null
 let refreshFailureBroadcasted = false
 let proactiveRefreshTimer: number | null = null
 
 const ACCESS_EXPIRES_AT_KEY = 'auth_access_expires_at_ms'
+const AUTH_REFRESH_LOCK = 'ctf-exec:auth-refresh'
 
 const PREEMPTIVE_REFRESH_AHEAD_SECONDS = 180
 const MIN_PREEMPTIVE_REFRESH_DELAY_MS = 30_000
@@ -39,28 +42,18 @@ function onAccessTokenIssued() {
   refreshFailureBroadcasted = false
 }
 
-function persistAccessExpireAt(accessExpiresInSecs: number) {
-  if (!Number.isFinite(accessExpiresInSecs) || accessExpiresInSecs <= 0) return
-  const expiresAtMs = Date.now() + accessExpiresInSecs * 1000
-  window.sessionStorage.setItem(ACCESS_EXPIRES_AT_KEY, String(expiresAtMs))
+function readAccessExpiresAt(): number {
+  const expiresAt = Number(window.sessionStorage.getItem(ACCESS_EXPIRES_AT_KEY))
+  return Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : 0
 }
 
-function clearAccessExpireAt() {
-  window.sessionStorage.removeItem(ACCESS_EXPIRES_AT_KEY)
+function readRefreshedAccessExpiresAt(): number {
+  return Number(window.localStorage.getItem(REFRESHED_ACCESS_EXPIRES_AT_KEY)) || 0
 }
 
 export function shouldPreRefreshBeforeBootstrap(): boolean {
-  const raw = window.sessionStorage.getItem(ACCESS_EXPIRES_AT_KEY)
-  if (!raw) return false
-
-  const expiresAtMs = Number(raw)
-  if (!Number.isFinite(expiresAtMs) || expiresAtMs <= 0) {
-    clearAccessExpireAt()
-    return false
-  }
-
-  // 若已进入“提前刷新窗口”则优先 refresh，避免启动时先 hit 到 401。
-  return Date.now() >= expiresAtMs-PREEMPTIVE_REFRESH_AHEAD_SECONDS*1000
+  const expiresAt = readAccessExpiresAt()
+  return expiresAt > 0 && Date.now() >= expiresAt - PREEMPTIVE_REFRESH_AHEAD_SECONDS * 1000
 }
 
 function clearProactiveRefreshTimer() {
@@ -73,16 +66,21 @@ function clearProactiveRefreshTimer() {
 function schedulePreemptiveRefresh(accessExpiresInSecs: number) {
   if (!Number.isFinite(accessExpiresInSecs) || accessExpiresInSecs <= 0) return
 
-  persistAccessExpireAt(accessExpiresInSecs)
+  scheduleRefreshAt(Date.now() + accessExpiresInSecs * 1000)
+}
+
+function scheduleRefreshAt(expiresAt: number) {
+  window.sessionStorage.setItem(ACCESS_EXPIRES_AT_KEY, String(expiresAt))
   clearProactiveRefreshTimer()
 
   const refreshDelayMs = Math.max(
-    (accessExpiresInSecs - PREEMPTIVE_REFRESH_AHEAD_SECONDS) * 1000,
+    expiresAt - Date.now() - PREEMPTIVE_REFRESH_AHEAD_SECONDS * 1000,
     MIN_PREEMPTIVE_REFRESH_DELAY_MS,
   )
 
+  const previousRefresh = readRefreshedAccessExpiresAt()
   proactiveRefreshTimer = window.setTimeout(() => {
-    void refreshAccessTokenWithLock()
+    void refreshAccessTokenWithLock(previousRefresh)
   }, refreshDelayMs)
 }
 
@@ -92,7 +90,7 @@ function schedulePreemptiveRefresh(accessExpiresInSecs: number) {
  */
 function onAccessTokenCleared() {
   clearProactiveRefreshTimer()
-  clearAccessExpireAt()
+  window.sessionStorage.removeItem(ACCESS_EXPIRES_AT_KEY)
 }
 
 async function performRefresh(): Promise<boolean> {
@@ -112,17 +110,33 @@ async function performRefresh(): Promise<boolean> {
   const data = await response.json()
   onAccessTokenIssued()
 
-  if (typeof data?.access_expires_in_secs === 'number') {
-    schedulePreemptiveRefresh(data.access_expires_in_secs)
+  const lifetime = data?.access_expires_in_secs
+  if (typeof lifetime === 'number' && Number.isFinite(lifetime) && lifetime > 0) {
+    const expiresAt = Date.now() + lifetime * 1000
+    window.localStorage.setItem(REFRESHED_ACCESS_EXPIRES_AT_KEY, String(expiresAt))
+    scheduleRefreshAt(expiresAt)
   }
+  wsHeartbeat.reconnectWithCurrentSession()
 
   refreshFailureBroadcasted = false
   return true
 }
 
-export async function refreshAccessTokenWithLock(): Promise<boolean> {
+export async function refreshAccessTokenWithLock(previousRefresh = readRefreshedAccessExpiresAt()): Promise<boolean> {
   if (!refreshInFlight) {
-    refreshInFlight = performRefresh().finally(() => {
+    const refresh = () => {
+      const latestExpiry = readRefreshedAccessExpiresAt()
+      if (latestExpiry !== previousRefresh && latestExpiry > Date.now()) {
+        onAccessTokenIssued()
+        scheduleRefreshAt(latestExpiry)
+        return true
+      }
+      return performRefresh()
+    }
+    const pending = navigator.locks
+      ? navigator.locks.request(AUTH_REFRESH_LOCK, refresh)
+      : Promise.resolve(refresh())
+    refreshInFlight = pending.finally(() => {
       refreshInFlight = null
     })
   }
@@ -139,6 +153,7 @@ export function setAuthTokens(accessExpiresInSecs?: number) {
 
 export function clearAuthTokens() {
   onAccessTokenCleared()
+  window.localStorage.removeItem(REFRESHED_ACCESS_EXPIRES_AT_KEY)
 }
 
 export type ApiFetchOptions = {
@@ -199,6 +214,7 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit, opt
     }
   }
 
+  const previousRefresh = readRefreshedAccessExpiresAt()
   let response: Response
   try {
     response = await executeWithNetworkFallback()
@@ -224,7 +240,7 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit, opt
     return response
   }
 
-  const refreshed = await refreshAccessTokenWithLock()
+  const refreshed = await refreshAccessTokenWithLock(previousRefresh)
   if (!refreshed) {
     if (!options?.suppressRefreshFailedEvent) {
       broadcastRefreshFailed(url)

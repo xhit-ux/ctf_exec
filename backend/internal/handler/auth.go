@@ -229,7 +229,7 @@ func (h *AuthHandler) RefreshGin(c *gin.Context) {
 
 	response, err := h.authService.Refresh(refreshToken, realClientIP(c), c.Request.UserAgent())
 	if err != nil {
-		h.clearAuthCookies(c)
+		// 并发失败的响应可能晚于成功响应，保留后者设置的 Cookie。
 		writeError(c, err, http.StatusUnauthorized)
 		return
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -70,6 +71,14 @@ func (s *Store) CreateRefreshSession(ctx context.Context, claims *utils.Claims, 
 	if s == nil || s.db == nil {
 		return fmt.Errorf("session store unavailable")
 	}
+	return createRefreshSession(ctx, s.db, claims, rawToken, clientIP, userAgent, accessJTI)
+}
+
+type refreshSessionWriter interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func createRefreshSession(ctx context.Context, writer refreshSessionWriter, claims *utils.Claims, rawToken, clientIP, userAgent, accessJTI string) error {
 	if claims == nil || claims.UserID == "" || claims.ID == "" || claims.ExpiresAt == nil || rawToken == "" {
 		return fmt.Errorf("invalid claims for refresh session creation")
 	}
@@ -86,7 +95,7 @@ func (s *Store) CreateRefreshSession(ctx context.Context, claims *utils.Claims, 
 		INSERT INTO refresh_tokens (id, user_id, token_hash, jti, expires_at, revoked, ip_address, user_agent, created_at)
 		VALUES (?, ?, ?, ?, ?, 0, ?, ?, NOW())
 	`
-	if _, err := s.db.ExecContext(
+	if _, err := writer.ExecContext(
 		ctx,
 		query,
 		uuid.New().String(),
@@ -166,28 +175,58 @@ func (s *Store) RevokeSession(ctx context.Context, userID, jti string) error {
 	return nil
 }
 
-// IsRefreshSessionActive 校验 refresh 会话是否仍有效且归属于当前用户。
-//
-// token_hash 具有 UNIQUE 约束，仅凭 user_id + token_hash 即可唯一定位记录。
-func (s *Store) IsRefreshSessionActive(ctx context.Context, rawToken, userID string) (bool, error) {
+// RotateRefreshSession 轮换有效的刷新会话，返回旧 access 会话的 JTI。
+func (s *Store) RotateRefreshSession(ctx context.Context, previousToken, newToken string, refreshClaims, accessClaims *utils.Claims, clientIP, userAgent string) (string, error) {
 	if s == nil || s.db == nil {
-		return false, fmt.Errorf("session store unavailable")
+		return "", fmt.Errorf("session store unavailable")
 	}
-	if rawToken == "" || userID == "" {
-		return false, nil
-	}
-
-	var count int
-	query := `
-		SELECT COUNT(1)
-		FROM refresh_tokens
-		WHERE user_id = ? AND token_hash = ? AND revoked = 0 AND expires_at > NOW()
-	`
-	if err := s.db.QueryRowContext(ctx, query, userID, hashRefreshToken(rawToken)).Scan(&count); err != nil {
-		return false, fmt.Errorf("query refresh session failed: %w", err)
+	if previousToken == "" || refreshClaims == nil || accessClaims == nil || refreshClaims.UserID != accessClaims.UserID {
+		return "", fmt.Errorf("invalid refresh session rotation")
 	}
 
-	return count > 0, nil
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+
+	previousHash := hashRefreshToken(previousToken)
+	var previousJTI string
+	err = tx.QueryRowContext(ctx, `
+		SELECT r.jti
+		FROM refresh_tokens r
+		JOIN users u ON r.user_id = u.id
+		WHERE r.user_id = ? AND r.token_hash = ? AND r.revoked = 0
+		  AND r.expires_at > NOW() AND u.is_active = 1 AND u.role = ?
+		FOR UPDATE
+	`, accessClaims.UserID, previousHash, accessClaims.Role).Scan(&previousJTI)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("lock refresh session failed: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE refresh_tokens SET revoked = 1 WHERE token_hash = ?", previousHash); err != nil {
+		return "", fmt.Errorf("consume refresh session failed: %w", err)
+	}
+	if err := createRefreshSession(ctx, tx, refreshClaims, newToken, clientIP, userAgent, accessClaims.ID); err != nil {
+		return "", err
+	}
+
+	// Access 会话创建失败时回滚 SQL 事务，原刷新凭证仍可重试。
+	if err = s.CreateSession(ctx, accessClaims); err == nil {
+		err = tx.Commit()
+	}
+	if err != nil {
+		_ = tx.Rollback()
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		return "", errors.Join(err,
+			s.RevokeSession(cleanupCtx, accessClaims.UserID, accessClaims.ID),
+			s.RevokeRefreshSession(cleanupCtx, newToken, refreshClaims.UserID),
+		)
+	}
+	return previousJTI, nil
 }
 
 // RevokeRefreshSessionByJTI 按 jti 撤销 refresh 会话（不需要原始 token），
