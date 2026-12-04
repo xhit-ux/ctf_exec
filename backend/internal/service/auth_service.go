@@ -37,6 +37,8 @@ type AuthService interface {
 	SendRegisterCode(req *models.SendRegisterCodeRequest, clientIP string) error
 	SendPasswordResetCode(req *models.SendPasswordResetCodeRequest, clientIP string) error
 	ResetPasswordWithEmailCode(req *models.ResetPasswordWithCodeRequest) error
+	SendEmailChangeCode(ctx context.Context, userID, sessionID, clientIP string, req *models.SendEmailChangeCodeRequest) error
+	ConfirmEmailChange(ctx context.Context, userID, sessionID string, req *models.ConfirmEmailChangeRequest) error
 	Register(req *models.RegisterRequest, clientIP, userAgent string) (*models.AuthResponse, error)
 	Login(req *models.LoginRequest, clientIP, userAgent string) (*models.AuthResponse, error)
 	Refresh(refreshToken, clientIP, userAgent string) (*models.AuthResponse, error)
@@ -861,10 +863,6 @@ func (s *AuthServiceImpl) sendPasswordResetEmail(toEmail, code string) error {
 }
 
 func (s *AuthServiceImpl) sendVerificationEmail(toEmail, code string) error {
-	if strings.TrimSpace(s.emailCfg.ResendAPIKey) == "" || strings.TrimSpace(s.emailCfg.ResendFromEmail) == "" {
-		return apperr.New(apperr.ErrInternal, "邮件服务未配置，请联系管理员")
-	}
-
 	payload := map[string]any{
 		"from":    s.emailCfg.ResendFromEmail,
 		"to":      []string{toEmail},
@@ -876,18 +874,28 @@ func (s *AuthServiceImpl) sendVerificationEmail(toEmail, code string) error {
 		),
 		"text": fmt.Sprintf("你的验证码是 %s，%d 秒内有效。", code, s.emailCfg.VerificationCodeTTLSeconds),
 	}
+	return s.sendResendEmail(context.Background(), payload, "")
+}
+
+func (s *AuthServiceImpl) sendResendEmail(ctx context.Context, payload map[string]any, messageID string) error {
+	if strings.TrimSpace(s.emailCfg.ResendAPIKey) == "" || strings.TrimSpace(s.emailCfg.ResendFromEmail) == "" {
+		return apperr.New(apperr.ErrInternal, "邮件服务未配置，请联系管理员")
+	}
 
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return wrapServiceError("邮件请求构建失败", err)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, "https://api.resend.com/emails", strings.NewReader(string(body)))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.resend.com/emails", strings.NewReader(string(body)))
 	if err != nil {
 		return wrapServiceError("邮件请求创建失败", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+s.emailCfg.ResendAPIKey)
 	req.Header.Set("Content-Type", "application/json")
+	if messageID != "" {
+		req.Header.Set("Idempotency-Key", messageID)
+	}
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
@@ -943,19 +951,19 @@ func generateNumericCode(length int) (string, error) {
 //
 // 引入服务端密钥后，即便数据库泄露，攻击者也无法对 6 位数字空间做彩虹表/枚举攻击。
 func (s *AuthServiceImpl) hashPasswordResetCode(email, code string) string {
-	mac := hmac.New(sha256.New, s.codeHMACKey)
-	mac.Write([]byte("pwdreset:"))
-	mac.Write([]byte(email))
-	mac.Write([]byte(":"))
-	mac.Write([]byte(code))
-	return hex.EncodeToString(mac.Sum(nil))
+	return s.hashScopedEmailCode("pwdreset", email, code)
 }
 
 // hashEmailCode 使用 HMAC-SHA256(secret, "register:" + email + ":" + code) 生成注册验证码哈希。
 func (s *AuthServiceImpl) hashEmailCode(email, code string) string {
+	return s.hashScopedEmailCode("register", email, code)
+}
+
+func (s *AuthServiceImpl) hashScopedEmailCode(scope, target, code string) string {
 	mac := hmac.New(sha256.New, s.codeHMACKey)
-	mac.Write([]byte("register:"))
-	mac.Write([]byte(email))
+	mac.Write([]byte(scope))
+	mac.Write([]byte(":"))
+	mac.Write([]byte(target))
 	mac.Write([]byte(":"))
 	mac.Write([]byte(code))
 	return hex.EncodeToString(mac.Sum(nil))

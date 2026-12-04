@@ -477,7 +477,41 @@ func (h *UserHandler) GetProfileGin(c *gin.Context) {
 	c.JSON(http.StatusOK, resp)
 }
 
-// UpdateProfileGin Gin 版本的更新当前用户信息
+func (h *UserHandler) SendEmailChangeCodeGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req models.SendEmailChangeCodeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBadRequest(c, "请求体格式错误")
+		return
+	}
+	if err := h.authService.SendEmailChangeCode(c.Request.Context(), claims.UserID, claims.ID, realClientIP(c), &req); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+func (h *UserHandler) ConfirmEmailChangeGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req models.ConfirmEmailChangeRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBadRequest(c, "请求体格式错误")
+		return
+	}
+	if err := h.authService.ConfirmEmailChange(c.Request.Context(), claims.UserID, claims.ID, &req); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.Status(http.StatusNoContent)
+}
+
+// UpdateProfileGin 更新当前用户的个人资料。
 func (h *UserHandler) UpdateProfileGin(c *gin.Context) {
 	claims, ok := middleware.MustGetClaims(c)
 	if !ok {
@@ -506,16 +540,14 @@ func (h *UserHandler) UpdateProfileGin(c *gin.Context) {
 		return
 	}
 
-	// 更新用户信息前，如果是修改了邮箱，需要检查邮箱是否已存在
-	user, _ := h.userRepo.GetUserByID(claims.UserID)
-	if user != nil && user.Email != req.Email {
-		exists, err := h.userRepo.UserExistsByEmail(req.Email)
+	if req.Email != nil {
+		user, err := h.userRepo.GetUserByID(claims.UserID)
 		if err != nil {
-			writeInternal(c, "检查邮箱失败")
+			writeError(c, err, http.StatusInternalServerError)
 			return
 		}
-		if exists {
-			writeBadRequest(c, "该邮箱已被其他账号使用")
+		if !strings.EqualFold(user.Email, strings.TrimSpace(*req.Email)) {
+			writeBadRequest(c, "请通过更换邮箱流程验证新地址")
 			return
 		}
 	}

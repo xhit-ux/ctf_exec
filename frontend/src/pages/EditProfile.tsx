@@ -5,13 +5,80 @@ import ProfileChrome from '../components/profile/ProfileChrome'
 import ProfilePanel from '../components/profile/ProfilePanel'
 import AvatarUpload from '../components/upload/AvatarUpload'
 import { UpdateProfileRequest, UserProfile } from '../types/profile'
-import { fetchUserProfile, updateProfile } from '../utils/profileApi'
+import { confirmEmailChange, fetchUserProfile, sendEmailChangeCode, updateProfile } from '../utils/profileApi'
 import { parseProfilePreferences } from '../components/profile/profileUtils'
 
 type FormField = HTMLInputElement | HTMLTextAreaElement
 
 const INPUT_CLASS =
   'glass-input w-full rounded-2xl px-4 py-3 text-sm text-slate-900 placeholder:text-slate-400'
+
+function EmailChangeForm({ onCancel, onSaved }: { onCancel: () => void; onSaved: (email: string) => void }) {
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
+  const [code, setCode] = useState('')
+  const [sent, setSent] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault()
+    setBusy(true)
+    setError('')
+    const address = email.trim().toLowerCase()
+    try {
+      if (sent) {
+        await confirmEmailChange(address, code)
+        onSaved(address)
+      } else {
+        await sendEmailChangeCode(address, password)
+        setPassword('')
+        setSent(true)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '更换邮箱失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <ProfilePanel title="更换邮箱">
+      <form id="email-change" onSubmit={submit} className="space-y-4">
+        <label className="block space-y-2 text-sm text-slate-700">
+          <span>新邮箱</span>
+          <input type="email" value={email} onChange={(event) => setEmail(event.target.value)}
+            readOnly={sent} required maxLength={254} autoComplete="email" autoFocus className={INPUT_CLASS} />
+        </label>
+        {sent ? (
+          <label className="block space-y-2 text-sm text-slate-700">
+            <span>新邮箱收到的验证码</span>
+            <input value={code} onChange={(event) => setCode(event.target.value)} required
+              pattern="[0-9]{6}" maxLength={6} inputMode="numeric" autoComplete="one-time-code" className={INPUT_CLASS} />
+          </label>
+        ) : (
+          <label className="block space-y-2 text-sm text-slate-700">
+            <span>当前密码</span>
+            <input type="password" value={password} onChange={(event) => setPassword(event.target.value)}
+              required autoComplete="current-password" className={INPUT_CLASS} />
+          </label>
+        )}
+        {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+        <div className="flex flex-wrap gap-3">
+          <button type="submit" disabled={busy} className="rounded-xl bg-slate-900 px-4 py-2 text-sm text-white disabled:opacity-60">
+            {busy ? '处理中' : sent ? '确认更换' : '发送验证码'}
+          </button>
+          {sent && (
+            <button type="button" disabled={busy} onClick={() => { setCode(''); setError(''); setSent(false) }}
+              className="rounded-xl border border-slate-300 px-4 py-2 text-sm">重新申请验证码</button>
+          )}
+          <button type="button" disabled={busy} onClick={onCancel}
+            className="rounded-xl border border-slate-300 px-4 py-2 text-sm">取消</button>
+        </div>
+      </form>
+    </ProfilePanel>
+  )
+}
 
 export const EditProfile: React.FC = () => {
   const { user, refreshUser } = useAuth()
@@ -21,6 +88,8 @@ export const EditProfile: React.FC = () => {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [showAvatarModal, setShowAvatarModal] = useState(false)
+  const [showEmailChange, setShowEmailChange] = useState(false)
+  const [emailChanged, setEmailChanged] = useState(false)
   const [error, setError] = useState('')
 
   const [formData, setFormData] = useState<UpdateProfileRequest>({
@@ -216,16 +285,20 @@ export const EditProfile: React.FC = () => {
               </div>
 
               <div className="space-y-2">
-                <label className="text-sm font-medium text-slate-700">电子邮箱</label>
+                <label htmlFor="profile-email" className="text-sm font-medium text-slate-700">电子邮箱</label>
                 <input
+                  id="profile-email"
                   type="email"
                   name="email"
                   value={formData.email}
-                  onChange={handleChange}
-                  required
+                  readOnly
                   className={INPUT_CLASS}
-                  placeholder="you@example.com"
+                  placeholder="尚未设置邮箱"
                 />
+                <button type="button" aria-expanded={showEmailChange} aria-controls={showEmailChange ? 'email-change' : undefined}
+                  onClick={() => { setEmailChanged(false); setShowEmailChange((current) => !current) }}
+                  className="text-sm font-medium text-blue-700 underline">更换邮箱</button>
+                {emailChanged && <p role="status" className="text-sm text-emerald-700">邮箱已更换</p>}
               </div>
 
               <div className="space-y-2 lg:col-span-2">
@@ -348,6 +421,13 @@ export const EditProfile: React.FC = () => {
             </div>
           </div>
         </form>
+        {showEmailChange && (
+          <EmailChangeForm onCancel={() => setShowEmailChange(false)} onSaved={(email) => {
+            setFormData((current) => ({ ...current, email }))
+            setShowEmailChange(false)
+            setEmailChanged(true)
+          }} />
+        )}
 
         {showAvatarModal && (
           <div className="fixed inset-0 z-[140] flex items-center justify-center p-4">

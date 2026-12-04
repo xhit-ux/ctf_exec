@@ -601,7 +601,7 @@ func (r *UserRepository) UserExistsByUsername(username string) (bool, error) {
 // UserExistsByEmail 检查邮箱是否存在
 func (r *UserRepository) UserExistsByEmail(email string) (bool, error) {
 	var count int
-	query := `SELECT COUNT(*) FROM users WHERE email = ? AND is_active = 1`
+	query := `SELECT COUNT(*) FROM users WHERE email = ?`
 	err := r.db.QueryRow(query, email).Scan(&count)
 	if err != nil {
 		return false, fmt.Errorf("检查邮箱存在失败: %w", err)
@@ -687,7 +687,7 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 
 	query := `
 		UPDATE users 
-		SET display_name = ?, email = ?, bio = ?, website_url = ?, organization = ?, country = ?,
+		SET display_name = ?, bio = ?, website_url = ?, organization = ?, country = ?,
 			preferences = JSON_SET(
 				COALESCE(preferences, '{}'),
 				'$.email_public', CAST(? AS JSON),
@@ -699,7 +699,6 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 	`
 	params := []interface{}{
 		req.DisplayName,
-		req.Email,
 		req.Bio,
 		websiteURL,
 		strings.TrimSpace(req.Organization),

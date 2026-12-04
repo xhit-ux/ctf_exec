@@ -146,6 +146,7 @@ func main() {
 	sessionStore := authsession.NewStore(redisClient.Client, sqlDB)
 	sessionStore.StartRefreshTokenCleanupScheduler(24*time.Hour, 7*24*time.Hour)
 	authService := service.NewAuthService(userRepo, siteConfigRepo, redisClient.Client, sessionStore, cfg)
+	go authService.DeliverEmailChangeNotices(ctx)
 	userService := service.NewUserService(userRepo)
 	_ = service.NewProblemService(probRepo)
 
@@ -255,6 +256,8 @@ func main() {
 			users.GET("/leaderboard", userHandler.GetLeaderboardGin)
 			users.GET("/leaderboard/search", userHandler.GetLeaderboardUserByUsernameGin)
 			users.PUT("/profile", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.UpdateProfileGin)
+			users.POST("/email-change/code", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.SendEmailChangeCodeGin)
+			users.POST("/email-change/confirm", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.ConfirmEmailChangeGin)
 			users.GET("/profile/:username", middleware.GinOptionalAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.GetProfileGin)
 			users.POST("/:username/follow", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.FollowUserGin)
 			users.DELETE("/:username/follow", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.UnfollowUserGin)

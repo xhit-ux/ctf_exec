@@ -55,6 +55,7 @@ DROP TABLE IF EXISTS problems;
 DROP TABLE IF EXISTS user_follows;
 DROP TABLE IF EXISTS team_members;
 DROP TABLE IF EXISTS teams;
+DROP TABLE IF EXISTS email_change_notices;
 DROP TABLE IF EXISTS users;
 
 SET FOREIGN_KEY_CHECKS = 1;
@@ -896,6 +897,13 @@ CREATE TABLE task_event_logs (
 
 CREATE INDEX idx_tel_task       ON task_event_logs(task_id, created_at);
 CREATE INDEX idx_tel_task_stage ON task_event_logs(task_id, stage);
+
+CREATE TABLE email_change_notices (
+    id        CHAR(36)     NOT NULL PRIMARY KEY,
+    recipient VARCHAR(255) NOT NULL,
+    retry_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    KEY idx_email_change_notices_retry_at (retry_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ==========================================================
 -- End of script

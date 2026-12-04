@@ -97,7 +97,7 @@ type LogoutRequest struct {
 // UpdateProfileRequest 更新个人资料请求
 type UpdateProfileRequest struct {
 	DisplayName  string       `json:"display_name"`
-	Email        string       `json:"email"`
+	Email        *string      `json:"email"`
 	Bio          string       `json:"bio"`
 	WebsiteURL   string       `json:"website_url"`
 	Organization string       `json:"organization"`
@@ -105,6 +105,16 @@ type UpdateProfileRequest struct {
 	EmailPublic  bool         `json:"email_public"` // 是否公开邮箱
 	GithubURL    string       `json:"github_url"`
 	SocialLinks  []SocialLink `json:"social_links"`
+}
+
+type SendEmailChangeCodeRequest struct {
+	Email           string `json:"email"`
+	CurrentPassword string `json:"current_password"`
+}
+
+type ConfirmEmailChangeRequest struct {
+	Email string `json:"email"`
+	Code  string `json:"code"`
 }
 
 type SocialLink struct {

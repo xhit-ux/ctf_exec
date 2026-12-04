@@ -1,5 +1,6 @@
 import { apiFetch } from './authClient'
 import { apiUrl } from './api'
+import { readSafeErrorMessage } from './error'
 import { UserProfile, UpdateProfileRequest, FollowListResponse } from '../types/profile'
 
 export async function fetchUserProfile(username: string): Promise<UserProfile> {
@@ -18,6 +19,24 @@ export async function updateProfile(data: UpdateProfileRequest): Promise<void> {
     const err = await res.json()
     throw new Error(err.error || '更新失败')
   }
+}
+
+export async function sendEmailChangeCode(email: string, currentPassword: string): Promise<void> {
+  const res = await apiFetch(apiUrl('/api/users/email-change/code'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, current_password: currentPassword }),
+  })
+  if (!res.ok) throw new Error(await readSafeErrorMessage(res, '无法发送邮箱验证码'))
+}
+
+export async function confirmEmailChange(email: string, code: string): Promise<void> {
+  const res = await apiFetch(apiUrl('/api/users/email-change/confirm'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, code }),
+  })
+  if (!res.ok) throw new Error(await readSafeErrorMessage(res, '无法更换邮箱'))
 }
 
 export async function followUser(username: string): Promise<{ followers_count: number; is_following: boolean }> {
