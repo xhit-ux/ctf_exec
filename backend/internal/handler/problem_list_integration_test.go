@@ -57,6 +57,9 @@ func TestPublicProblemCatalog(t *testing.T) {
 		if i == 0 {
 			kind, category, difficulty = "container_tcp", "pwn", "hard"
 		}
+		if i == 1 {
+			category = "reverse"
+		}
 		exec(`INSERT INTO problems
 			(id, title, description, type, category, difficulty, platform_score, status, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, 'ready', '2026-01-02 10:00:00')`,
@@ -139,6 +142,10 @@ func TestPublicProblemCatalog(t *testing.T) {
 	decode(request("q="+url.QueryEscape("题目 3 的搜索特征")+"&page=1", http.StatusOK), &page)
 	if page.Total != 1 || page.Items[0].ID != ids[3] {
 		t.Fatalf("描述关键字筛选不正确 %+v", page)
+	}
+	decode(request(base+"&page=1&category=rev", http.StatusOK), &page)
+	if page.Total != 1 || page.Items[0].ID != ids[1] {
+		t.Fatalf("分类别名筛选不正确 %+v", page)
 	}
 	request("page_size=101", http.StatusBadRequest)
 	request("page=0", http.StatusBadRequest)

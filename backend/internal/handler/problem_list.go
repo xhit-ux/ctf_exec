@@ -35,9 +35,12 @@ func (h *ProblemHandler) GetProblemsGin(c *gin.Context) {
 	if claims, err := middleware.GetClaims(c); err == nil {
 		query.UserID = claims.UserID
 	}
-	if query.Category != "" && normalizeProblemCategory(query.Category) == "" {
-		writeBadRequest(c, "分类参数无效")
-		return
+	if query.Category != "" {
+		query.Category = normalizeProblemCategory(query.Category)
+		if query.Category == "" {
+			writeBadRequest(c, "分类参数无效")
+			return
+		}
 	}
 	if _, valid := models.GetDifficultyRange(query.Difficulty); query.Difficulty != "" && !valid {
 		writeBadRequest(c, "难度参数无效")
