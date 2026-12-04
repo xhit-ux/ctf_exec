@@ -1,29 +1,18 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { apiUrl, staticUrl } from '../utils/api'
-import { apiFetch } from '../utils/authClient'
-import { MOCK_CONTESTS } from '../data/mockContests'
 import PageHeader from '../components/common/PageHeader'
-
-type ContestItem = {
-  id: string
-  title: string
-  description: string
-  cover_image?: string
-  start_time?: string | null
-  end_time?: string | null
-  scoring_type?: string
-}
-
-type ContestStatus = 'upcoming' | 'running' | 'ended'
+import { useAuth } from '../context/AuthContext'
+import { staticUrl } from '../utils/api'
+import { Contest, ContestStatus, fetchContests } from '../utils/contestApi'
+import { fromUnknownError } from '../utils/error'
 
 function getContestStatus(startTime?: string | null, endTime?: string | null): ContestStatus {
   const now = Date.now()
   const start = startTime ? new Date(startTime).getTime() : 0
   const end = endTime ? new Date(endTime).getTime() : Number.MAX_SAFE_INTEGER
 
+  if (now >= end) return 'ended'
   if (now < start) return 'upcoming'
-  if (now > end) return 'ended'
   return 'running'
 }
 
@@ -47,40 +36,33 @@ function formatTime(input?: string | null): string {
 }
 
 export default function Contests() {
-  const [contests, setContests] = useState<ContestItem[]>([])
+  const { user } = useAuth()
+  const userID = user?.id
+  const userRole = user?.role
+  const [contests, setContests] = useState<Contest[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [usingMock, setUsingMock] = useState(false)
   const [query, setQuery] = useState('')
-  const [statusFilter, setStatusFilter] = useState<'all' | ContestStatus>('all')
+  const [statusFilter, setStatusFilter] = useState<'' | ContestStatus>('')
+  const [page, setPage] = useState(1)
+  const [hasMore, setHasMore] = useState(false)
+  const [retry, setRetry] = useState(0)
 
   useEffect(() => {
     let canceled = false
 
     const load = async () => {
-        setLoading(true)
-        setError('')
+      setLoading(true)
+      setError('')
       try {
-        const res = await apiFetch(apiUrl('/api/contests?limit=50'), undefined, {
-          disableAuth: true,
-          disableRetry401: true,
-        })
-        if (!res.ok) {
-          throw new Error('获取赛事列表失败')
-        }
-
-        const data = await res.json()
-        const list = Array.isArray(data) ? data : []
+        const { items, hasMore: nextPageExists } = await fetchContests(page, query, statusFilter)
         if (!canceled) {
-          setContests(list)
-          setUsingMock(false)
+          setContests(items)
+          setHasMore(nextPageExists)
         }
       } catch (err) {
-        console.error(err)
         if (!canceled) {
-          setError('接口不可用，当前展示 Mock 数据')
-          setContests(MOCK_CONTESTS)
-          setUsingMock(true)
+          setError(fromUnknownError(err, '获取赛事列表失败'))
         }
       } finally {
         if (!canceled) {
@@ -93,19 +75,7 @@ export default function Contests() {
     return () => {
       canceled = true
     }
-  }, [])
-
-  const filtered = useMemo(() => {
-    return contests.filter((contest) => {
-      const status = getContestStatus(contest.start_time, contest.end_time)
-      if (statusFilter !== 'all' && status !== statusFilter) return false
-
-      const text = `${contest.title} ${contest.description || ''}`.toLowerCase()
-      if (query && !text.includes(query.toLowerCase())) return false
-
-      return true
-    })
-  }, [contests, query, statusFilter])
+  }, [page, query, statusFilter, retry, userID, userRole])
 
   return (
     <div className="space-y-6">
@@ -116,16 +86,22 @@ export default function Contests() {
           <div className="flex flex-col sm:flex-row gap-3 w-full lg:w-auto">
           <input
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(event) => {
+              setQuery(event.target.value)
+              setPage(1)
+            }}
             placeholder="搜索赛事标题或简介"
             className="field-input w-full sm:w-72"
           />
           <select
             value={statusFilter}
-            onChange={(e) => setStatusFilter(e.target.value as 'all' | ContestStatus)}
+            onChange={(event) => {
+              setStatusFilter(event.target.value as '' | ContestStatus)
+              setPage(1)
+            }}
             className="field-select sm:w-[136px]"
           >
-            <option value="all">全部状态</option>
+            <option value="">全部状态</option>
             <option value="upcoming">未开始</option>
             <option value="running">进行中</option>
             <option value="ended">已结束</option>
@@ -134,20 +110,22 @@ export default function Contests() {
         )}
       />
 
-      {error && <div className="p-4 rounded-lg border border-red-200 bg-red-50 text-red-700">{error}</div>}
-      {usingMock && <div className="p-3 rounded-lg border border-amber-200 bg-amber-50 text-amber-800 text-sm">当前为演示模式，数据来自本地 Mock。</div>}
-
       {loading ? (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
           {Array.from({ length: 6 }).map((_, idx) => (
             <div key={idx} className="h-64 rounded-2xl bg-white border border-gray-100 shadow-sm animate-pulse" />
           ))}
         </div>
-      ) : filtered.length === 0 ? (
+      ) : error ? (
+        <div role="alert" className="p-4 rounded-lg border border-red-200 bg-red-50 text-red-700 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button type="button" className="btn-secondary" onClick={() => setRetry((value) => value + 1)}>重试</button>
+        </div>
+      ) : contests.length === 0 ? (
         <div className="section-card p-10 text-center text-gray-500">暂无符合条件的赛事</div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-          {filtered.map((contest) => {
+          {contests.map((contest) => {
             const status = getContestStatus(contest.start_time, contest.end_time)
             return (
               <Link
@@ -176,7 +154,7 @@ export default function Contests() {
                   </div>
 
                   <p className="text-sm text-gray-600 line-clamp-2 min-h-[40px]">
-                    {contest.description || '暂无赛事描述'}
+                    {contest.summary_only ? '邀请制赛事' : contest.description || '暂无赛事描述'}
                   </p>
 
                   <div className="text-xs text-gray-500 space-y-1 pt-2 border-t border-gray-100">
@@ -188,6 +166,13 @@ export default function Contests() {
             )
           })}
         </div>
+      )}
+      {!loading && !error && (page > 1 || hasMore) && (
+        <nav aria-label="赛事列表分页" className="flex items-center justify-center gap-3">
+          <button type="button" className="btn-secondary disabled:opacity-50" disabled={page === 1} onClick={() => setPage(page - 1)}>上一页</button>
+          <span className="text-sm text-gray-600">第 {page} 页</span>
+          <button type="button" className="btn-secondary disabled:opacity-50" disabled={!hasMore} onClick={() => setPage(page + 1)}>下一页</button>
+        </nav>
       )}
     </div>
   )
