@@ -128,8 +128,9 @@ POST /api/upload/contest-cover   # 上传比赛封面（需管理员权限）
 ### 文件访问
 ```
 GET /static/avatars/{path}       # 访问头像（公开）
-GET /static/covers/{path}        # 访问封面图（公开）
-GET /static/attachments/{path}   # 下载附件（需认证）
+GET /static/contests/{path}      # 访问赛事封面（公开）
+GET /static/covers/{path}        # 访问已有赛事封面（公开）
+GET /api/problems/{id}/attachment # 通过题目接口下载附件
 ```
 
 ### 文件管理

@@ -15,6 +15,13 @@ type UploadHandler struct {
 	userRepo *repository.UserRepository
 }
 
+// RegisterPublicStaticRoutes 注册公开头像和赛事封面目录。
+func RegisterPublicStaticRoutes(router *gin.Engine, staticPath string) {
+	for _, name := range []string{"avatars", "contests", "covers"} {
+		router.Static("/static/"+name, filepath.Join(staticPath, name))
+	}
+}
+
 // NewUploadHandler 创建上传处理器实例
 func NewUploadHandler(userRepo *repository.UserRepository) *UploadHandler {
 	return &UploadHandler{userRepo: userRepo}

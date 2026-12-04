@@ -386,7 +386,7 @@ func main() {
 		}
 	}
 
-	r.Static("/static", cfg.Upload.StaticPath)
+	handler.RegisterPublicStaticRoutes(r, cfg.Upload.StaticPath)
 	leaderboardService.StartSnapshotScheduler(5 * time.Minute)
 
 	// ============================================================
