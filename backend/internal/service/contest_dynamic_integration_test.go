@@ -60,7 +60,7 @@ func TestContestDynamicScoring(t *testing.T) {
 
 	contestRepo := repository.NewContestRepository(db)
 	leaderboard := service.NewLeaderboardService(redisClient, nil, nil, nil)
-	scores := service.NewContestService(contestRepo, nil, leaderboard)
+	scores := service.NewContestService(contestRepo, nil)
 	initial, minimum, decay := 100, 0, 3
 	if err := contestRepo.AddChallengeToContest(contestID, problemID, &models.ContestChallengeBindRequest{
 		IsDynamicScore: true,

@@ -28,14 +28,16 @@ func (r *SubmissionRepository) CreateSubmission(userID string, req *models.Creat
 	exec := r.db.Exec
 	var tx *sql.Tx
 	awarded := 0
-	if req.IsCorrect && req.ContestID == nil {
+	if req.IsCorrect {
 		var err error
 		tx, err = r.db.Begin()
 		if err != nil {
-			return nil, fmt.Errorf("开启练习授分事务失败: %w", err)
+			return nil, fmt.Errorf("开启授分事务失败: %w", err)
 		}
 		defer tx.Rollback()
-
+		exec = tx.Exec
+	}
+	if tx != nil && req.ContestID == nil {
 		if err := lockPracticeUser(tx, userID); err != nil {
 			return nil, err
 		}
@@ -46,7 +48,6 @@ func (r *SubmissionRepository) CreateSubmission(userID string, req *models.Creat
 		if solved {
 			return nil, apperr.New(apperr.ErrConflict, "你已经解决过这个题目了")
 		}
-
 		// 已有重复记录时，每条提示沿用最早一次解锁的价格。
 		var hintCost int
 		if err := tx.QueryRow(`
@@ -66,7 +67,12 @@ func (r *SubmissionRepository) CreateSubmission(userID string, req *models.Creat
 		`, awarded, userID); err != nil {
 			return nil, fmt.Errorf("更新练习积分失败: %w", err)
 		}
-		exec = tx.Exec
+	} else if tx != nil {
+		var err error
+		awarded, err = awardContestSubmission(tx, userID, req, now)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	query := `
@@ -80,7 +86,7 @@ func (r *SubmissionRepository) CreateSubmission(userID string, req *models.Creat
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			return nil, fmt.Errorf("保存练习授分失败: %w", err)
+			return nil, fmt.Errorf("保存授分失败: %w", err)
 		}
 	}
 
@@ -121,6 +127,67 @@ func practiceProblemSolved(tx *sql.Tx, userID, problemID string) (bool, error) {
 		return false, fmt.Errorf("查询练习解题记录失败: %w", err)
 	}
 	return solved, nil
+}
+
+func awardContestSubmission(tx *sql.Tx, userID string, req *models.CreateSubmissionRequest, now time.Time) (int, error) {
+	contestID := *req.ContestID
+	cfg, err := readContestChallengeScoringConfig(contestID, req.ProblemID,
+		tx.QueryRow(contestChallengeScoringQuery+" FOR UPDATE", contestID, req.ProblemID))
+	if err != nil {
+		return 0, err
+	}
+
+	// 锁定报名记录，防止队伍成员同时提交时重复确认同一次解题。
+	var user, team sql.NullString
+	err = tx.QueryRow(`
+		SELECT cp.user_id, cp.team_id FROM contest_roster_members roster
+		JOIN contest_participants cp ON cp.id = roster.participant_id AND cp.contest_id = roster.contest_id
+		WHERE roster.contest_id = ? AND roster.user_id = ? AND cp.status = 'approved'
+		FOR UPDATE
+	`, contestID, userID).Scan(&user, &team)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, apperr.New(apperr.ErrForbidden, "当前用户不具备赛事参赛资格")
+	}
+	if err != nil {
+		return 0, fmt.Errorf("读取正式参赛主体失败: %w", err)
+	}
+	if (team.Valid && (req.TeamID == nil || *req.TeamID != team.String)) ||
+		(!team.Valid && (req.TeamID != nil || !user.Valid || user.String != userID)) {
+		return 0, apperr.New(apperr.ErrForbidden, "当前参赛主体已变更")
+	}
+
+	var solved bool
+	if err := tx.QueryRow(`
+		SELECT EXISTS(SELECT 1 FROM submissions
+			WHERE contest_id = ? AND problem_id = ? AND is_correct = 1
+			AND (team_id = ? OR (team_id IS NULL AND user_id = ?)))
+	`, contestID, req.ProblemID, team, user).Scan(&solved); err != nil {
+		return 0, fmt.Errorf("查询赛事解题记录失败: %w", err)
+	}
+	if solved {
+		return 0, apperr.New(apperr.ErrConflict, "该题在赛事中已解出")
+	}
+
+	awarded := cfg.ContestScore
+	if cfg.IsDynamicScore {
+		count, err := readContestSolveCount(tx.QueryRow(contestSolveCountQuery, contestID, req.ProblemID))
+		if err != nil {
+			return 0, err
+		}
+		awarded = cfg.ScoreForSolveCount(count + 1)
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO contest_scores (id, contest_id, user_id, team_id, score, solved_count, last_solve_time)
+		VALUES (?, ?, ?, ?, ?, 1, ?)
+		ON DUPLICATE KEY UPDATE
+			score = score + VALUES(score),
+			solved_count = solved_count + 1,
+			last_solve_time = VALUES(last_solve_time),
+			updated_at = NOW()
+	`, uuid.New().String(), contestID, user, team, awarded, now); err != nil {
+		return 0, fmt.Errorf("更新赛事积分失败: %w", err)
+	}
+	return awarded, nil
 }
 
 // GetSubmissionsByUserID 获取用户的提交记录

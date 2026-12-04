@@ -3,7 +3,7 @@ import { NavLink, Outlet, useNavigate, useParams } from 'react-router-dom'
 import { useAuth } from '../../context/AuthContext'
 import { staticUrl } from '../../utils/api'
 import { TAB_ACCENT_PALETTE, randomTabAccent, tabAccentStyle } from '../../utils/tabAccent'
-import { Contest, ContestAdmin, fetchContestAdmins, fetchContestChallenges, fetchContestDetail } from '../../utils/contestApi'
+import { Contest, fetchContestDetail } from '../../utils/contestApi'
 
 type ContestContextValue = {
   contest: Contest
@@ -12,7 +12,6 @@ type ContestContextValue = {
   adminRole: 'admin' | 'observer' | null
   canEditAdminModules: boolean
   refreshContest: () => Promise<void>
-  refreshAccess: () => Promise<void>
 }
 
 const ContestContext = createContext<ContestContextValue | null>(null)
@@ -39,15 +38,14 @@ function buildTabClass(isActive: boolean): string {
 export default function ContestLayout() {
   const { contestId } = useParams()
   const navigate = useNavigate()
-  const { user, isAuthenticated } = useAuth()
+  const { user } = useAuth()
+  const userID = user?.id
+  const userRole = user?.role
 
   const [contest, setContest] = useState<Contest | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
-  const [isParticipant, setIsParticipant] = useState(false)
-  const [isAdmin, setIsAdmin] = useState(false)
-  const [adminRole, setAdminRole] = useState<'admin' | 'observer' | null>(null)
   const [tabAccent, setTabAccent] = useState(TAB_ACCENT_PALETTE[0])
 
   const handleNavTabClick = () => {
@@ -59,41 +57,6 @@ export default function ContestLayout() {
     const data = await fetchContestDetail(contestId)
     setContest(data)
   }, [contestId])
-
-  const refreshAccess = useCallback(async () => {
-    if (!contestId || !isAuthenticated || !user) {
-      setIsParticipant(false)
-      setIsAdmin(false)
-      setAdminRole(null)
-      return
-    }
-
-    let participant = false
-    try {
-      await fetchContestChallenges(contestId)
-      participant = true
-    } catch {
-      participant = false
-    }
-
-    let admins: ContestAdmin[] = []
-    try {
-      admins = await fetchContestAdmins(contestId)
-    } catch {
-      admins = []
-    }
-
-    const adminEntry = admins.find((item) => item.user_id === user.id)
-    const elevated = user.role === 'root' || user.role === 'site_admin'
-
-    setIsParticipant(participant)
-    setIsAdmin(Boolean(adminEntry) || elevated)
-    if (elevated) {
-      setAdminRole('admin')
-    } else {
-      setAdminRole(adminEntry?.role || null)
-    }
-  }, [contestId, isAuthenticated, user])
 
   useEffect(() => {
     let active = true
@@ -108,14 +71,11 @@ export default function ContestLayout() {
       setLoading(true)
       setError('')
       try {
-        await refreshContest()
+        const data = await fetchContestDetail(contestId)
+        if (active) setContest(data)
       } catch (err) {
         const msg = err instanceof Error ? err.message : '获取赛事信息失败'
         if (active) setError(msg)
-      }
-
-      try {
-        await refreshAccess()
       } finally {
         if (active) setLoading(false)
       }
@@ -125,8 +85,11 @@ export default function ContestLayout() {
     return () => {
       active = false
     }
-  }, [contestId, refreshContest, refreshAccess])
+  }, [contestId, userID, userRole])
 
+  const isParticipant = contest?.is_participant === true
+  const adminRole = contest?.admin_role ?? null
+  const isAdmin = adminRole !== null
   const canEditAdminModules = adminRole === 'admin'
 
   const contestStatus = useMemo(() => {
@@ -135,7 +98,7 @@ export default function ContestLayout() {
     const start = contest.start_time ? new Date(contest.start_time).getTime() : 0
     const end = contest.end_time ? new Date(contest.end_time).getTime() : Number.MAX_SAFE_INTEGER
     if (now < start) return 'upcoming'
-    if (now > end) return 'ended'
+    if (now >= end) return 'ended'
     return 'running'
   }, [contest])
 
@@ -169,7 +132,6 @@ export default function ContestLayout() {
         adminRole,
         canEditAdminModules,
         refreshContest,
-        refreshAccess,
       }}
     >
       <div className="space-y-6">
@@ -186,7 +148,7 @@ export default function ContestLayout() {
             <div className="flex flex-col gap-3 md:flex-row md:items-start md:justify-between">
               <div>
                 <h1 className="text-2xl font-extrabold text-gray-900">{contest.title}</h1>
-                <p className="mt-2 text-sm text-gray-600">{contest.description || '暂无赛事描述'}</p>
+                <p className="mt-2 text-sm text-gray-600">{contest.summary_only ? '邀请制赛事。获得参赛资格后可查看详情。' : contest.description || '暂无赛事描述'}</p>
               </div>
               <span className="inline-flex w-fit rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-sm text-amber-800">{statusText}</span>
             </div>
@@ -200,10 +162,10 @@ export default function ContestLayout() {
                 <div className="text-gray-500">结束时间</div>
                 <div className="mt-1 font-semibold text-gray-800">{formatTime(contest.end_time)}</div>
               </div>
-              <div className="rounded-lg border border-gray-100 bg-gray-50 p-3 text-sm">
+              {!contest.summary_only && <div className="rounded-lg border border-gray-100 bg-gray-50 p-3 text-sm">
                 <div className="text-gray-500">计分模式</div>
                 <div className="mt-1 font-semibold text-gray-800">{contest.scoring_type || 'jeopardy'}</div>
-              </div>
+              </div>}
             </div>
           </div>
         </section>
@@ -211,8 +173,8 @@ export default function ContestLayout() {
         <section className="rounded-2xl border border-amber-100 bg-white p-4 shadow-sm">
           <div className="flex flex-wrap gap-2">
             <NavLink to="." end onClick={handleNavTabClick} className={({ isActive }) => buildTabClass(isActive)} style={({ isActive }) => (isActive ? tabAccentStyle(tabAccent) : undefined)}>概览</NavLink>
-            {(isParticipant || isAdmin) && <NavLink to="problems" onClick={handleNavTabClick} className={({ isActive }) => buildTabClass(isActive)} style={({ isActive }) => (isActive ? tabAccentStyle(tabAccent) : undefined)}>题目</NavLink>}
-            <NavLink to="board" onClick={handleNavTabClick} className={({ isActive }) => buildTabClass(isActive)} style={({ isActive }) => (isActive ? tabAccentStyle(tabAccent) : undefined)}>榜单</NavLink>
+            {((isParticipant && contestStatus === 'running') || isAdmin) && <NavLink to="problems" onClick={handleNavTabClick} className={({ isActive }) => buildTabClass(isActive)} style={({ isActive }) => (isActive ? tabAccentStyle(tabAccent) : undefined)}>题目</NavLink>}
+            {!contest.summary_only && <NavLink to="board" onClick={handleNavTabClick} className={({ isActive }) => buildTabClass(isActive)} style={({ isActive }) => (isActive ? tabAccentStyle(tabAccent) : undefined)}>榜单</NavLink>}
             {(isParticipant || isAdmin) && <NavLink to="submissions" onClick={handleNavTabClick} className={({ isActive }) => buildTabClass(isActive)} style={({ isActive }) => (isActive ? tabAccentStyle(tabAccent) : undefined)}>我的提交</NavLink>}
             {(isParticipant || isAdmin) && <NavLink to="participants" onClick={handleNavTabClick} className={({ isActive }) => buildTabClass(isActive)} style={({ isActive }) => (isActive ? tabAccentStyle(tabAccent) : undefined)}>参赛者</NavLink>}
             {isAdmin && <NavLink to="admin" onClick={handleNavTabClick} className={({ isActive }) => buildTabClass(isActive)} style={({ isActive }) => (isActive ? tabAccentStyle(tabAccent) : undefined)}>管理</NavLink>}

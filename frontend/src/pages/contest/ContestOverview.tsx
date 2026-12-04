@@ -14,7 +14,7 @@ type TeamBasic = {
 }
 
 export default function ContestOverview() {
-  const { contest, refreshAccess } = useContestContext()
+  const { contest, isParticipant, isAdmin, refreshContest } = useContestContext()
   const { isAuthenticated, user } = useAuth()
 
   const [team, setTeam] = useState<TeamBasic | null>(null)
@@ -23,7 +23,7 @@ export default function ContestOverview() {
   const [actionLoading, setActionLoading] = useState(false)
   const [actionError, setActionError] = useState('')
   const [actionSuccess, setActionSuccess] = useState('')
-  const [participantsCount, setParticipantsCount] = useState(0)
+  const [participantsCount, setParticipantsCount] = useState<number | null>(null)
 
   const phase = useMemo(() => {
     const now = Date.now()
@@ -36,12 +36,14 @@ export default function ContestOverview() {
   const registrationClosed = phase === '已结束' || (phase === '进行中' && !!contest.start_time)
   const needsCaptain = joinType === 'team' && (!team || team.leader_id !== user?.id)
   const canChangeRegistration = isAuthenticated && !actionLoading && !registrationClosed && !needsCaptain
+  const canViewParticipants = isParticipant || isAdmin
+  const showRegistration = contest.visibility === 'public' || isParticipant
 
   useEffect(() => {
     let active = true
 
     const loadTeam = async () => {
-      if (!isAuthenticated) {
+      if (!isAuthenticated || !showRegistration) {
         setTeam(null)
         return
       }
@@ -63,12 +65,15 @@ export default function ContestOverview() {
     }
 
     const loadCount = async () => {
-      if (!isAuthenticated) return
+      if (!canViewParticipants) {
+        setParticipantsCount(null)
+        return
+      }
       try {
         const data = await fetchContestParticipants(contest.id, 1, 1)
         if (active) setParticipantsCount(data.total)
       } catch {
-        if (active) setParticipantsCount(0)
+        if (active) setParticipantsCount(null)
       }
     }
 
@@ -78,7 +83,7 @@ export default function ContestOverview() {
     return () => {
       active = false
     }
-  }, [contest.id, isAuthenticated])
+  }, [contest.id, isAuthenticated, canViewParticipants, showRegistration])
 
   const handleJoin = async () => {
     setActionLoading(true)
@@ -94,7 +99,7 @@ export default function ContestOverview() {
         await joinContest(contest.id)
       }
       setActionSuccess('报名成功')
-      await refreshAccess()
+      await refreshContest()
     } catch (err) {
       setActionError(fromUnknownError(err, '报名失败'))
     } finally {
@@ -116,7 +121,7 @@ export default function ContestOverview() {
         await leaveContest(contest.id)
       }
       setActionSuccess('退赛成功')
-      await refreshAccess()
+      await refreshContest()
     } catch (err) {
       setActionError(fromUnknownError(err, '退赛失败'))
     } finally {
@@ -129,6 +134,8 @@ export default function ContestOverview() {
     setTabAccent((prev) => randomTabAccent(prev))
   }
 
+  if (contest.summary_only) return null
+
   return (
     <section className="glass-card p-6 space-y-5">
       <div>
@@ -140,10 +147,10 @@ export default function ContestOverview() {
         <div className="glass-soft p-3"><div className="text-gray-500">赛事阶段</div><div className="mt-1 font-semibold text-gray-800">{phase}</div></div>
         <div className="glass-soft p-3"><div className="text-gray-500">可见性</div><div className="mt-1 font-semibold text-gray-800">{contest.visibility}</div></div>
         <div className="glass-soft p-3"><div className="text-gray-500">计分模式</div><div className="mt-1 font-semibold text-gray-800">{contest.scoring_type || 'jeopardy'}</div></div>
-        <div className="glass-soft p-3"><div className="text-gray-500">参赛人数</div><div className="mt-1 font-semibold text-gray-800">{participantsCount}</div></div>
+        {canViewParticipants && participantsCount !== null && <div className="glass-soft p-3"><div className="text-gray-500">报名数量</div><div className="mt-1 font-semibold text-gray-800">{participantsCount}</div></div>}
       </div>
 
-      <div className="glass-soft p-4 space-y-3">
+      {showRegistration && <div className="glass-soft p-4 space-y-3">
         <div className="text-sm font-semibold text-gray-800">报名操作</div>
         <div className="flex items-center gap-2">
           <button type="button" onClick={() => handleJoinTypeChange('user')} className={`tab-pill ${joinType === 'user' ? 'tab-pill--active' : ''}`} style={joinType === 'user' ? tabAccentStyle(tabAccent) : undefined}>个人</button>
@@ -152,7 +159,7 @@ export default function ContestOverview() {
         </div>
 
         <div className="flex flex-wrap gap-3">
-          <button type="button" disabled={!canChangeRegistration} onClick={handleJoin} className="btn-primary disabled:opacity-50">{actionLoading ? '处理中...' : '报名'}</button>
+          {contest.visibility === 'public' && !isParticipant && <button type="button" disabled={!canChangeRegistration} onClick={handleJoin} className="btn-primary disabled:opacity-50">{actionLoading ? '处理中...' : '报名'}</button>}
           <button type="button" disabled={!canChangeRegistration} onClick={handleLeave} className="btn-secondary disabled:opacity-50">退赛</button>
           {!isAuthenticated && <span className="text-xs text-gray-500">请先登录后报名</span>}
           {isAuthenticated && registrationClosed && <span className="text-xs text-gray-500">赛事报名和退赛已截止。</span>}
@@ -161,7 +168,7 @@ export default function ContestOverview() {
 
         {actionError && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-sm text-red-600">{actionError}</div>}
         {actionSuccess && <div className="rounded-lg border border-green-100 bg-green-50 px-3 py-2 text-sm text-green-600">{actionSuccess}</div>}
-      </div>
+      </div>}
     </section>
   )
 }

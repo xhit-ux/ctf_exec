@@ -12,18 +12,23 @@ import (
 	"github.com/google/uuid"
 )
 
-func lockOpenContestRegistration(tx *sql.Tx, contestID string) error {
+func lockOpenContestRegistration(tx *sql.Tx, contestID string, joining bool) error {
 	var closed bool
+	var visibility string
 	err := tx.QueryRow(`
 		SELECT (start_time IS NOT NULL AND start_time <= CURRENT_TIMESTAMP)
-		    OR (end_time IS NOT NULL AND end_time <= CURRENT_TIMESTAMP)
+		    OR (end_time IS NOT NULL AND end_time <= CURRENT_TIMESTAMP),
+		    visibility
 		FROM contests WHERE id = ? FOR UPDATE
-	`, contestID).Scan(&closed)
+	`, contestID).Scan(&closed, &visibility)
 	if err == sql.ErrNoRows {
 		return apperr.New(apperr.ErrNotFound, "赛事不存在")
 	}
 	if err != nil {
 		return fmt.Errorf("查询报名时间失败: %w", err)
+	}
+	if joining && visibility != "public" {
+		return apperr.New(apperr.ErrForbidden, "该赛事需获得参赛授权")
 	}
 	if closed {
 		return apperr.New(apperr.ErrConflict, "赛事报名已截止")
@@ -62,7 +67,7 @@ func (r *ContestRepository) JoinContest(contestID, userID string, teamID *string
 	if err != nil {
 		return err
 	}
-	if err = lockOpenContestRegistration(tx, contestID); err != nil {
+	if err = lockOpenContestRegistration(tx, contestID, true); err != nil {
 		return err
 	}
 
@@ -124,7 +129,7 @@ func (r *ContestRepository) LeaveContest(contestID, userID string, teamID *strin
 	if err != nil {
 		return err
 	}
-	if err = lockOpenContestRegistration(tx, contestID); err != nil {
+	if err = lockOpenContestRegistration(tx, contestID, false); err != nil {
 		return err
 	}
 
@@ -150,14 +155,16 @@ func (r *ContestRepository) LeaveContest(contestID, userID string, teamID *strin
 	return tx.Commit()
 }
 
+const approvedContestRosterQuery = `
+	FROM contest_roster_members roster
+	JOIN contest_participants cp ON cp.id = roster.participant_id
+	WHERE roster.user_id = ? AND cp.status = 'approved'
+`
+
 // GetApprovedContestScope 从正式名单读取用户的个人或团队参赛身份。
 func (r *ContestRepository) GetApprovedContestScope(contestID, userID string) (*models.ContestParticipantScope, error) {
 	var team sql.NullString
-	err := r.db.QueryRow(`
-		SELECT cp.team_id FROM contest_roster_members roster
-		JOIN contest_participants cp ON cp.id = roster.participant_id
-		WHERE roster.contest_id = ? AND roster.user_id = ? AND cp.status = 'approved'
-	`, contestID, userID).Scan(&team)
+	err := r.db.QueryRow("SELECT cp.team_id "+approvedContestRosterQuery+" AND roster.contest_id = ?", userID, contestID).Scan(&team)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}

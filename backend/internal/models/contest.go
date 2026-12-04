@@ -20,6 +20,32 @@ type Contest struct {
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
 
+// ContestView 表示赛事和当前用户有效的赛事身份。
+type ContestView struct {
+	Contest
+	IsParticipant bool   `json:"is_participant"`
+	AdminRole     string `json:"admin_role,omitempty"`
+	SummaryOnly   bool   `json:"summary_only,omitempty"`
+}
+
+func (c *ContestView) CanReadRestricted() bool {
+	return c.IsParticipant || c.AdminRole == ContestAdminRoleAdmin || c.AdminRole == ContestAdminRoleObserver
+}
+
+// PublicView 隐去邀请制赛事未向当前用户公开的内容。
+func (c *ContestView) PublicView() *ContestView {
+	if c.Visibility != "invite_only" || c.CanReadRestricted() {
+		return c
+	}
+	summary := *c
+	summary.Description = ""
+	summary.CoverImage = ""
+	summary.ScoringType = ""
+	summary.CreatedBy = nil
+	summary.SummaryOnly = true
+	return &summary
+}
+
 // CreateContestRequest 创建赛事请求。
 type CreateContestRequest struct {
 	Title       string     `json:"title"`
