@@ -17,21 +17,18 @@ type ContestService interface {
 	LeaveContest(contestID, userID string, teamID *string) error
 	GetContestChallengesForUser(contestID, userID, userRole string) ([]*models.ContestChallengeView, error)
 	GetContestScoreboard(contestID, boardType string, limit int) ([]*models.ContestScoreboardEntry, error)
-	ValidateContestSubmission(contestID, userID string, problemID string) (*models.ContestParticipantScope, int, error)
-	ApplyContestSolve(contestID string, scope *models.ContestParticipantScope, score int, solvedAt time.Time) error
+	ValidateContestSubmission(contestID, userID string, problemID string) (*models.ContestParticipantScope, error)
 }
 
 type ContestServiceImpl struct {
 	contestRepo      *repository.ContestRepository
 	contestAdminRepo repository.ContestAdminRepository
-	leaderboardSvc   LeaderboardService
 }
 
-func NewContestService(contestRepo *repository.ContestRepository, contestAdminRepo repository.ContestAdminRepository, leaderboardSvc LeaderboardService) *ContestServiceImpl {
+func NewContestService(contestRepo *repository.ContestRepository, contestAdminRepo repository.ContestAdminRepository) *ContestServiceImpl {
 	return &ContestServiceImpl{
 		contestRepo:      contestRepo,
 		contestAdminRepo: contestAdminRepo,
-		leaderboardSvc:   leaderboardSvc,
 	}
 }
 
@@ -106,62 +103,33 @@ func (s *ContestServiceImpl) GetContestScoreboard(contestID, boardType string, l
 	return s.contestRepo.GetContestScoreboardFromDB(contestID, boardType == "team", limit)
 }
 
-func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID string, problemID string) (*models.ContestParticipantScope, int, error) {
+func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID string, problemID string) (*models.ContestParticipantScope, error) {
 	contest, err := s.contestRepo.GetContestByID(contestID)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 
 	if s.GetContestStatus(contest) != "running" {
-		return nil, 0, apperr.New(apperr.ErrBadRequest, "赛事未处于进行中")
+		return nil, apperr.New(apperr.ErrBadRequest, "赛事未处于进行中")
 	}
 
 	allowed, err := s.contestRepo.IsProblemInContest(contestID, problemID)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if !allowed {
-		return nil, 0, apperr.New(apperr.ErrBadRequest, "题目不在该赛事中")
+		return nil, apperr.New(apperr.ErrBadRequest, "题目不在该赛事中")
 	}
 
 	scope, err := s.contestRepo.GetApprovedContestScope(contestID, userID)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if scope == nil {
-		return nil, 0, apperr.New(apperr.ErrForbidden, "未报名该赛事")
+		return nil, apperr.New(apperr.ErrForbidden, "未报名该赛事")
 	}
 
-	if scope.TeamID != nil {
-		solved, err := s.contestRepo.HasSolvedInContest(contestID, problemID, userID, scope.TeamID)
-		if err != nil {
-			return nil, 0, err
-		}
-		if solved {
-			return nil, 0, apperr.New(apperr.ErrConflict, "该题在赛事中已解出")
-		}
-	} else {
-		solved, err := s.contestRepo.HasSolvedInContest(contestID, problemID, userID, nil)
-		if err != nil {
-			return nil, 0, err
-		}
-		if solved {
-			return nil, 0, apperr.New(apperr.ErrConflict, "该题在赛事中已解出")
-		}
-	}
-
-	cfg, err := s.contestRepo.GetContestChallengeScoringConfig(contestID, problemID)
-	if err != nil {
-		return nil, 0, err
-	}
-	solveCount, err := s.contestRepo.CountContestSolves(contestID, problemID)
-	if err != nil {
-		return nil, 0, err
-	}
-	// 当前提交者也算一次解题，按 v2.1 公式 N=solveCount+1 计入。
-	score := ComputeContestCurrentScore(cfg, solveCount+1)
-
-	return scope, score, nil
+	return scope, nil
 }
 
 // ComputeContestCurrentScore 计算赛事题目的当前分值。
@@ -174,36 +142,6 @@ func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID string,
 // 当 is_dynamic_score = false 时，固定返回 contest_score。
 func ComputeContestCurrentScore(cfg *models.ContestChallenge, solveCount int) int {
 	return cfg.ScoreForSolveCount(solveCount)
-}
-
-func (s *ContestServiceImpl) ApplyContestSolve(contestID string, scope *models.ContestParticipantScope, score int, solvedAt time.Time) error {
-	if scope == nil {
-		return apperr.New(apperr.ErrBadRequest, "赛事主体信息为空")
-	}
-
-	if scope.TeamID != nil {
-		latest, err := s.contestRepo.UpsertContestTeamScore(contestID, *scope.TeamID, score, solvedAt)
-		if err != nil {
-			return err
-		}
-		if s.leaderboardSvc != nil {
-			_ = s.leaderboardSvc.UpdateContestTeamScore(contestID, *scope.TeamID, float64(latest))
-		}
-		return nil
-	}
-
-	if scope.UserID == nil {
-		return apperr.New(apperr.ErrBadRequest, "赛事个人主体为空")
-	}
-	latest, err := s.contestRepo.UpsertContestUserScore(contestID, *scope.UserID, score, solvedAt)
-	if err != nil {
-		return err
-	}
-	if s.leaderboardSvc != nil {
-		_ = s.leaderboardSvc.UpdateContestUserScore(contestID, *scope.UserID, float64(latest))
-	}
-
-	return nil
 }
 
 func normalizeScoreMemberID(value interface{}) string {
