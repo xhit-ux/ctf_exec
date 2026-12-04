@@ -127,7 +127,7 @@ func (s *AuthServiceImpl) resolveRefreshTTL(role string, rememberMe bool) time.D
 //     remember_me 强制 false，refresh TTL 始终为短 TTL。
 //   - user: multi_session，活跃会话数超过 AUTH_USER_MAX_ACTIVE_SESSIONS 时驱逐最旧会话；
 //     remember_me 透传，决定 refresh TTL。
-func (s *AuthServiceImpl) issueTokenPair(user *models.User, clientIP, userAgent string, requestedRememberMe bool) (*models.AuthResponse, error) {
+func (s *AuthServiceImpl) issueTokenPair(user *models.User, clientIP, userAgent string, requestedRememberMe bool, previousRefreshToken string) (*models.AuthResponse, error) {
 	rememberMe := s.resolveRememberMe(user.Role, requestedRememberMe)
 	refreshTTL := s.resolveRefreshTTL(user.Role, rememberMe)
 
@@ -144,11 +144,41 @@ func (s *AuthServiceImpl) issueTokenPair(user *models.User, clientIP, userAgent 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	if err := s.sessionStore.CreateSession(ctx, accessClaims); err != nil {
-		return nil, wrapServiceError("创建 access 会话失败", err)
+	var replacedJTI string
+	if previousRefreshToken != "" {
+		replacedJTI, err = s.sessionStore.RotateRefreshSession(ctx, previousRefreshToken, refreshToken, refreshClaims, accessClaims, clientIP, userAgent)
+		if err != nil {
+			return nil, wrapServiceError("轮换 refresh 会话失败", err)
+		}
+		if replacedJTI == "" {
+			return nil, apperr.New(apperr.ErrUnauthorized, "refresh token 已失效")
+		}
+	} else {
+		if err := s.sessionStore.CreateSession(ctx, accessClaims); err != nil {
+			return nil, wrapServiceError("创建 access 会话失败", err)
+		}
 	}
-	if err := s.sessionStore.CreateRefreshSession(ctx, refreshClaims, refreshToken, clientIP, userAgent, accessClaims.ID); err != nil {
-		return nil, wrapServiceError("创建 refresh 会话失败", err)
+
+	issued := false
+	defer func() {
+		if issued {
+			return
+		}
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.sessionStore.RevokeSession(cleanupCtx, user.ID, accessClaims.ID); err != nil {
+			log.Printf("清理未签发的 access 会话失败: %v", err)
+		}
+		if err := s.sessionStore.RevokeRefreshSession(cleanupCtx, refreshToken, user.ID); err != nil {
+			log.Printf("清理未签发的 refresh 会话失败: %v", err)
+		}
+	}()
+	if replacedJTI == "" {
+		if err := s.sessionStore.CreateRefreshSession(ctx, refreshClaims, refreshToken, clientIP, userAgent, accessClaims.ID); err != nil {
+			return nil, wrapServiceError("创建 refresh 会话失败", err)
+		}
+	} else if err := s.sessionStore.RevokeSession(ctx, user.ID, replacedJTI); err != nil {
+		return nil, wrapServiceError("撤销旧 access 会话失败", err)
 	}
 
 	if s.isSingleSessionRole(user.Role) {
@@ -157,7 +187,7 @@ func (s *AuthServiceImpl) issueTokenPair(user *models.User, clientIP, userAgent 
 		if err != nil {
 			return nil, wrapServiceError("设置当前会话指针失败", err)
 		}
-		if oldJTI != "" && oldJTI != accessClaims.ID {
+		if oldJTI != "" && oldJTI != accessClaims.ID && oldJTI != replacedJTI {
 			_ = s.sessionStore.RevokeSession(ctx, user.ID, oldJTI)
 			_ = s.sessionStore.RevokeRefreshSessionByJTI(ctx, user.ID, oldJTI)
 		}
@@ -168,6 +198,7 @@ func (s *AuthServiceImpl) issueTokenPair(user *models.User, clientIP, userAgent 
 		}
 	}
 
+	issued = true
 	return &models.AuthResponse{
 		Token:                accessToken,
 		RefreshToken:         refreshToken,
@@ -452,7 +483,7 @@ func (s *AuthServiceImpl) Register(req *models.RegisterRequest, clientIP, userAg
 	if !rememberMe {
 		rememberMe = true
 	}
-	return s.issueTokenPair(user, clientIP, userAgent, rememberMe)
+	return s.issueTokenPair(user, clientIP, userAgent, rememberMe, "")
 }
 
 // Login 处理用户登录。
@@ -521,7 +552,7 @@ func (s *AuthServiceImpl) Login(req *models.LoginRequest, clientIP, userAgent st
 	}
 	_ = s.userRepo.LogLogin(user.ID, clientIP)
 
-	return s.issueTokenPair(user, clientIP, userAgent, req.RememberMe)
+	return s.issueTokenPair(user, clientIP, userAgent, req.RememberMe, "")
 }
 
 // Refresh 使用 refresh token 轮换签发新令牌对。
@@ -536,30 +567,24 @@ func (s *AuthServiceImpl) Refresh(refreshToken, clientIP, userAgent string) (*mo
 		return nil, apperr.New(apperr.ErrUnauthorized, "refresh token 无效")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	active, err := s.sessionStore.IsRefreshSessionActive(ctx, refreshToken, refreshClaims.UserID)
-	if err != nil {
-		return nil, wrapServiceError("刷新会话校验失败", err)
-	}
-	if !active {
-		return nil, apperr.New(apperr.ErrUnauthorized, "refresh token 已失效")
-	}
-
 	user, err := s.userRepo.GetUserByID(refreshClaims.UserID)
 	if err != nil {
-		return nil, apperr.New(apperr.ErrUnauthorized, "用户状态异常，请重新登录")
+		if errors.Is(err, apperr.ErrNotFound) {
+			return nil, apperr.New(apperr.ErrUnauthorized, "用户状态异常，请重新登录")
+		}
+		return nil, wrapServiceError("查询用户失败", err)
 	}
-
-	if err := s.sessionStore.RevokeRefreshSession(ctx, refreshToken, refreshClaims.UserID); err != nil {
-		return nil, wrapServiceError("撤销旧 refresh token 失败", err)
+	if models.NormalizeRole(user.Role) != models.NormalizeRole(refreshClaims.Role) {
+		return nil, apperr.New(apperr.ErrUnauthorized, "用户权限已变更，请重新登录")
 	}
-
-	_ = s.userRepo.LogActivity(user.ID, "online", clientIP)
 
 	// 沿用旧 refresh claims 中记录的 remember_me，避免依赖 TTL 长度推断。
-	return s.issueTokenPair(user, clientIP, userAgent, refreshClaims.RememberMe)
+	response, err := s.issueTokenPair(user, clientIP, userAgent, refreshClaims.RememberMe, refreshToken)
+	if err != nil {
+		return nil, err
+	}
+	_ = s.userRepo.LogActivity(user.ID, "online", clientIP)
+	return response, nil
 }
 
 // Logout 登出当前会话。

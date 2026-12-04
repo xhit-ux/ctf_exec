@@ -24,6 +24,7 @@ class WSHeartbeat {
   private reconnectTimer: number | null = null
   private aliveCheckTimer: number | null = null
   private intentionallyClosed = false
+  private newSessionPending = false
   private opts: Required<{ heartbeatIntervalMs: number; debug: boolean }>
   private lastMessageAt = 0
   private messageHandlers: Set<WSMessageHandler> = new Set()
@@ -98,6 +99,7 @@ class WSHeartbeat {
     this.state = 'connecting'
 
     socket.onopen = () => {
+      if (this.ws !== socket) return
       this.log('open')
       this.state = 'open'
       this.reconnectAttempts = 0
@@ -106,6 +108,7 @@ class WSHeartbeat {
     }
 
     socket.onmessage = (event: MessageEvent) => {
+      if (this.ws !== socket) return
       this.lastMessageAt = Date.now()
       try {
         const data = JSON.parse(event.data)
@@ -121,18 +124,32 @@ class WSHeartbeat {
     socket.onerror = (event) => { this.log('error', event) }
 
     socket.onclose = (event) => {
+      if (this.ws !== socket) return
       this.log('close', event.code, event.reason)
       this.state = 'closed'
       this.clearAliveCheck()
       this.ws = null
+      const newSessionPending = this.newSessionPending
+      this.newSessionPending = false
       if (this.intentionallyClosed) return
-      if (event.code === CLOSE_POLICY_VIOLATION) return
+      if (event.code === CLOSE_POLICY_VIOLATION && !newSessionPending) return
+      this.scheduleReconnect()
+    }
+  }
+
+  reconnectWithCurrentSession() {
+    if (this.intentionallyClosed || this.state === 'idle') return
+    if (this.ws) {
+      this.newSessionPending = true
+      this.forceReopen()
+    } else {
       this.scheduleReconnect()
     }
   }
 
   disconnect() {
     this.intentionallyClosed = true
+    this.newSessionPending = false
     if (this.reconnectTimer !== null) { window.clearTimeout(this.reconnectTimer); this.reconnectTimer = null }
     this.clearAliveCheck()
     if (this.ws) { try { this.ws.close(1000, 'client logout') } catch { /* noop */ }; this.ws = null }
