@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -195,11 +196,14 @@ func (r *ContestRepository) DeleteContest(contestID string) error {
 // AddChallengeToContest 编排题目入赛事，写入 contest_challenges 全部 5 个计分字段。
 func (r *ContestRepository) AddChallengeToContest(contestID, challengeID string, req *models.ContestChallengeBindRequest) error {
 	if req == nil {
-		return fmt.Errorf("绑定参数为空")
+		return apperr.New(apperr.ErrBadRequest, "绑定参数为空")
 	}
 	contestScore := 500
-	if req.ContestScore != nil && *req.ContestScore > 0 {
+	if req.ContestScore != nil {
 		contestScore = *req.ContestScore
+	}
+	if contestScore <= 0 || (!req.IsDynamicScore && req.ContestScore == nil) {
+		return apperr.New(apperr.ErrBadRequest, "contest_score 必须大于 0，固定计分时必填")
 	}
 	sortOrder := 0
 	if req.SortOrder != nil {
@@ -208,14 +212,8 @@ func (r *ContestRepository) AddChallengeToContest(contestID, challengeID string,
 
 	var initial, minScore, decay interface{}
 	if req.IsDynamicScore {
-		if req.InitialScore == nil || req.MinScore == nil || req.DecayConstant == nil {
-			return fmt.Errorf("启用动态计分时 initial_score/min_score/decay_constant 必填")
-		}
-		if *req.InitialScore <= 0 || *req.MinScore <= 0 || *req.DecayConstant <= 0 {
-			return fmt.Errorf("动态计分参数必须 > 0")
-		}
-		if *req.MinScore >= *req.InitialScore {
-			return fmt.Errorf("min_score 必须小于 initial_score")
+		if err := validateDynamicContestScores(req.InitialScore, req.MinScore, req.DecayConstant); err != nil {
+			return err
 		}
 		initial = *req.InitialScore
 		minScore = *req.MinScore
@@ -238,6 +236,10 @@ func (r *ContestRepository) AddChallengeToContest(contestID, challengeID string,
 	`
 
 	if _, err := r.db.Exec(query, contestID, challengeID, contestScore, req.IsDynamicScore, initial, minScore, decay, sortOrder); err != nil {
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1452 {
+			return apperr.New(apperr.ErrNotFound, "赛事或题目不存在")
+		}
 		return fmt.Errorf("添加赛事题目失败: %w", err)
 	}
 
@@ -247,49 +249,61 @@ func (r *ContestRepository) AddChallengeToContest(contestID, challengeID string,
 // UpdateContestChallenge 更新已绑定的赛事题目计分配置。
 func (r *ContestRepository) UpdateContestChallenge(contestID, challengeID string, req *models.UpdateContestChallengeRequest) error {
 	if req == nil {
-		return fmt.Errorf("更新参数为空")
+		return apperr.New(apperr.ErrBadRequest, "更新参数为空")
 	}
-	sets := make([]string, 0, 6)
-	args := make([]interface{}, 0, 8)
+	tx, err := r.db.Begin()
+	if err != nil {
+		return fmt.Errorf("开启赛事题目计分更新失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	current, err := readContestChallengeScoringConfig(contestID, challengeID, tx.QueryRow(contestChallengeScoringQuery+" FOR UPDATE", contestID, challengeID))
+	if err != nil {
+		return err
+	}
 	if req.ContestScore != nil {
-		if *req.ContestScore <= 0 {
-			return fmt.Errorf("contest_score 必须 > 0")
-		}
-		sets = append(sets, "contest_score = ?")
-		args = append(args, *req.ContestScore)
+		current.ContestScore = *req.ContestScore
 	}
 	if req.IsDynamicScore != nil {
-		sets = append(sets, "is_dynamic_score = ?")
-		args = append(args, *req.IsDynamicScore)
+		current.IsDynamicScore = *req.IsDynamicScore
 	}
 	if req.InitialScore != nil {
-		sets = append(sets, "initial_score = ?")
-		args = append(args, *req.InitialScore)
+		current.InitialScore = req.InitialScore
 	}
 	if req.MinScore != nil {
-		sets = append(sets, "min_score = ?")
-		args = append(args, *req.MinScore)
+		current.MinScore = req.MinScore
 	}
 	if req.DecayConstant != nil {
-		sets = append(sets, "decay_constant = ?")
-		args = append(args, *req.DecayConstant)
+		current.DecayConstant = req.DecayConstant
 	}
 	if req.SortOrder != nil {
-		sets = append(sets, "sort_order = ?")
-		args = append(args, *req.SortOrder)
+		current.SortOrder = *req.SortOrder
 	}
-	if len(sets) == 0 {
-		return nil
+	if current.ContestScore <= 0 {
+		return apperr.New(apperr.ErrBadRequest, "contest_score 必须大于 0")
 	}
-	args = append(args, contestID, challengeID)
-	query := "UPDATE contest_challenges SET " + strings.Join(sets, ", ") + " WHERE contest_id = ? AND challenge_id = ?"
-	result, err := r.db.Exec(query, args...)
+	if current.IsDynamicScore {
+		if err := validateDynamicContestScores(current.InitialScore, current.MinScore, current.DecayConstant); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(`
+		UPDATE contest_challenges
+		SET contest_score = ?, is_dynamic_score = ?, initial_score = ?, min_score = ?, decay_constant = ?, sort_order = ?
+		WHERE contest_id = ? AND challenge_id = ?
+	`, current.ContestScore, current.IsDynamicScore, current.InitialScore, current.MinScore, current.DecayConstant, current.SortOrder, contestID, challengeID)
 	if err != nil {
 		return fmt.Errorf("更新赛事题目计分失败: %w", err)
 	}
-	rows, _ := result.RowsAffected()
-	if rows == 0 {
-		return apperr.New(apperr.ErrNotFound, "赛事题目关联不存在")
+	return tx.Commit()
+}
+
+func validateDynamicContestScores(initial, minimum, decay *int) error {
+	if initial == nil || minimum == nil || decay == nil {
+		return apperr.New(apperr.ErrBadRequest, "启用动态计分需提供初始分、最低分和衰减系数")
+	}
+	if *initial <= 0 || *minimum < 0 || *minimum >= *initial || *decay <= 0 {
+		return apperr.New(apperr.ErrBadRequest, "初始分与衰减系数必须大于 0，最低分必须大于或等于 0 且小于初始分")
 	}
 	return nil
 }
@@ -311,107 +325,33 @@ func (r *ContestRepository) RemoveChallengeFromContest(contestID string, challen
 	return nil
 }
 
-// JoinContest 写入报名记录（个人或团队）。
-func (r *ContestRepository) JoinContest(contestID, userID string, teamID *string) error {
-	participantID := uuid.New().String()
-	query := `INSERT INTO contest_participants (id, contest_id, user_id, team_id, registered_at) VALUES (?, ?, ?, ?, ?)`
-
-	var userIDVal interface{}
-	var teamIDVal interface{}
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		teamIDVal = strings.TrimSpace(*teamID)
-		userIDVal = nil
-	} else {
-		userIDVal = userID
-		teamIDVal = nil
-	}
-
-	_, err := r.db.Exec(query, participantID, contestID, userIDVal, teamIDVal, time.Now())
-	if err != nil {
-		var mysqlErr *mysql.MySQLError
-		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
-			return apperr.New(apperr.ErrConflict, "已报名该赛事")
-		}
-		return fmt.Errorf("报名失败: %w", err)
-	}
-
-	return nil
-}
-
-// LeaveContest 删除报名记录。
-func (r *ContestRepository) LeaveContest(contestID, userID string, teamID *string) error {
-	var result sql.Result
-	var err error
-
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		result, err = r.db.Exec(`DELETE FROM contest_participants WHERE contest_id = ? AND team_id = ?`, contestID, strings.TrimSpace(*teamID))
-	} else {
-		result, err = r.db.Exec(`DELETE FROM contest_participants WHERE contest_id = ? AND user_id = ?`, contestID, userID)
-	}
-	if err != nil {
-		return fmt.Errorf("退赛失败: %w", err)
-	}
-
-	rows, err := result.RowsAffected()
-	if err == nil && rows == 0 {
-		return apperr.New(apperr.ErrNotFound, "未找到报名记录")
-	}
-
-	return nil
-}
-
-// IsParticipant 校验用户或团队是否已报名。
-func (r *ContestRepository) IsParticipant(contestID, userID string, teamID *string) (bool, error) {
-	var cnt int
-	var err error
-
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		err = r.db.QueryRow(`SELECT COUNT(1) FROM contest_participants WHERE contest_id = ? AND team_id = ?`, contestID, strings.TrimSpace(*teamID)).Scan(&cnt)
-	} else {
-		err = r.db.QueryRow(`SELECT COUNT(1) FROM contest_participants WHERE contest_id = ? AND user_id = ?`, contestID, userID).Scan(&cnt)
-	}
-	if err != nil {
-		return false, fmt.Errorf("查询报名状态失败: %w", err)
-	}
-
-	return cnt > 0, nil
-}
-
-// IsTeamMember 校验用户是否属于某团队。
-func (r *ContestRepository) IsTeamMember(teamID, userID string) (bool, error) {
-	var cnt int
-	err := r.db.QueryRow(`SELECT COUNT(1) FROM team_members WHERE team_id = ? AND user_id = ?`, teamID, userID).Scan(&cnt)
-	if err != nil {
-		return false, fmt.Errorf("查询团队成员关系失败: %w", err)
-	}
-	return cnt > 0, nil
-}
-
 // ListContestChallengesForUser 返回赛事题目（user 视角）。
 // current_score 由 service 层根据 solve_count + 动态参数计算并覆盖。
 func (r *ContestRepository) ListContestChallengesForUser(contestID, userID string) ([]*models.ContestChallengeView, error) {
-	query := `
+	query := `WITH solves AS (` + approvedContestSolvesQuery + `)
 		SELECT p.id, p.title, p.category, p.difficulty,
 		       cc.contest_score, cc.is_dynamic_score, cc.initial_score, cc.min_score, cc.decay_constant,
 		       cc.sort_order,
 		       (
-		           SELECT COUNT(DISTINCT COALESCE(s2.user_id, s2.team_id))
-		           FROM submissions s2
-		           WHERE s2.problem_id = p.id AND s2.contest_id = cc.contest_id AND s2.is_correct = 1
+		           SELECT COUNT(*) FROM solves WHERE solves.problem_id = p.id
 		       ) AS solve_count,
 		       (
 		           SELECT COUNT(1)
 		           FROM submissions s3
 		           WHERE s3.problem_id = p.id AND s3.contest_id = cc.contest_id
-		             AND s3.is_correct = 1 AND s3.user_id = ?
+		             AND s3.is_correct = 1
+		             AND ((viewer.team_id IS NOT NULL AND s3.team_id = viewer.team_id)
+		               OR (viewer.user_id IS NOT NULL AND s3.team_id IS NULL AND s3.user_id = viewer.user_id))
 		       ) AS my_solve
 		FROM contest_challenges cc
 		JOIN problems p ON p.id = cc.challenge_id
+		LEFT JOIN contest_roster_members roster ON roster.contest_id = cc.contest_id AND roster.user_id = ?
+		LEFT JOIN contest_participants viewer ON viewer.id = roster.participant_id AND viewer.status = 'approved'
 		WHERE cc.contest_id = ?
 		ORDER BY cc.sort_order ASC, p.id ASC
 	`
 
-	rows, err := r.db.Query(query, userID, contestID)
+	rows, err := r.db.Query(query, contestID, userID, contestID)
 	if err != nil {
 		return nil, fmt.Errorf("查询赛事题目失败: %w", err)
 	}
@@ -428,7 +368,7 @@ func (r *ContestRepository) ListContestChallengesForUser(contestID, userID strin
 			&item.Title,
 			&item.Category,
 			&item.Difficulty,
-			&item.CurrentScore,
+			&item.ContestScore,
 			&item.IsDynamicScore,
 			&initial,
 			&minScore,
@@ -443,6 +383,7 @@ func (r *ContestRepository) ListContestChallengesForUser(contestID, userID strin
 			item.ProblemID = problemIDVal.String
 		}
 		item.ID = item.ProblemID
+		item.CurrentScore = item.ContestScore
 		if initial.Valid {
 			v := int(initial.Int64)
 			item.InitialScore = &v
@@ -459,7 +400,7 @@ func (r *ContestRepository) ListContestChallengesForUser(contestID, userID strin
 		list = append(list, item)
 	}
 
-	return list, nil
+	return list, rows.Err()
 }
 
 // IsProblemInContest 校验题目是否编排在赛事中。
@@ -475,17 +416,22 @@ func (r *ContestRepository) IsProblemInContest(contestID string, problemID strin
 // GetContestChallengeScoringConfig 返回赛事题目的完整计分配置。
 // 由 service 层结合 solve_count 计算 current_score。
 func (r *ContestRepository) GetContestChallengeScoringConfig(contestID, problemID string) (*models.ContestChallenge, error) {
+	return readContestChallengeScoringConfig(contestID, problemID, r.db.QueryRow(contestChallengeScoringQuery, contestID, problemID))
+}
+
+const contestChallengeScoringQuery = `
+	SELECT contest_score, is_dynamic_score, initial_score, min_score, decay_constant, sort_order
+	FROM contest_challenges
+	WHERE contest_id = ? AND challenge_id = ?
+`
+
+func readContestChallengeScoringConfig(contestID, problemID string, row *sql.Row) (*models.ContestChallenge, error) {
 	cc := &models.ContestChallenge{
 		ContestID: contestID,
 		ProblemID: problemID,
 	}
 	var initial, minScore, decay sql.NullInt64
-	query := `
-		SELECT contest_score, is_dynamic_score, initial_score, min_score, decay_constant, sort_order
-		FROM contest_challenges
-		WHERE contest_id = ? AND challenge_id = ?
-	`
-	err := r.db.QueryRow(query, contestID, problemID).Scan(
+	err := row.Scan(
 		&cc.ContestScore,
 		&cc.IsDynamicScore,
 		&initial,
@@ -514,13 +460,22 @@ func (r *ContestRepository) GetContestChallengeScoringConfig(contestID, problemI
 	return cc, nil
 }
 
-// CountContestSolves 统计赛事中题目的去重解答数（按主体——个人或团队——去重）。
+// 赛事成绩以已批准的参赛主体为准，团队提交使用提交时记录的团队。
+const approvedContestSolvesQuery = `
+	SELECT cp.id AS participant_id, s.problem_id, MIN(s.created_at) AS solved_at
+	FROM submissions s
+	JOIN contest_challenges cc ON cc.contest_id = s.contest_id AND cc.challenge_id = s.problem_id
+	JOIN contest_participants cp ON cp.contest_id = s.contest_id AND cp.status = 'approved'
+		AND (cp.team_id = s.team_id OR (s.team_id IS NULL AND cp.team_id IS NULL AND cp.user_id = s.user_id))
+	WHERE s.contest_id = ? AND s.is_correct = 1
+	GROUP BY cp.id, s.problem_id
+`
+
+// CountContestSolves 统计赛事题目的正式解题主体数。
 func (r *ContestRepository) CountContestSolves(contestID, problemID string) (int, error) {
 	var cnt int
-	err := r.db.QueryRow(`
-		SELECT COUNT(DISTINCT COALESCE(user_id, team_id))
-		FROM submissions
-		WHERE contest_id = ? AND problem_id = ? AND is_correct = 1
+	err := r.db.QueryRow(`WITH solves AS (`+approvedContestSolvesQuery+`)
+		SELECT COUNT(*) FROM solves WHERE problem_id = ?
 	`, contestID, problemID).Scan(&cnt)
 	if err != nil {
 		return 0, fmt.Errorf("统计赛事解题数失败: %w", err)
@@ -619,75 +574,86 @@ func (r *ContestRepository) UpsertContestTeamScore(contestID, teamID string, del
 	return latest, nil
 }
 
-// GetContestUserScoreboardFromDB 从数据库查询赛事个人榜。
-func (r *ContestRepository) GetContestUserScoreboardFromDB(contestID string, limit int) ([]*models.ContestScoreboardEntry, error) {
-	query := `
-		SELECT cs.user_id, u.username, u.display_name, cs.score, cs.solved_count, cs.last_solve_time
-		FROM contest_scores cs
-		JOIN users u ON u.id = cs.user_id
-		WHERE cs.contest_id = ? AND cs.user_id IS NOT NULL
-		ORDER BY cs.score DESC, cs.last_solve_time ASC
-		LIMIT ?
+// GetContestScoreboardFromDB 按当前题分汇总所有正式参赛主体的有效解题。
+func (r *ContestRepository) GetContestScoreboardFromDB(contestID string, teamBoard bool, limit int) ([]*models.ContestScoreboardEntry, error) {
+	query := `WITH solves AS (` + approvedContestSolvesQuery + `),
+		counted_solves AS (
+			SELECT participant_id, problem_id, solved_at, COUNT(*) OVER (PARTITION BY problem_id) AS solve_count
+			FROM solves
+		)
+		SELECT cp.id, cp.user_id, cp.team_id, u.username, u.display_name, t.name,
+		       sc.problem_id, sc.solved_at, sc.solve_count,
+		       cc.contest_score, cc.is_dynamic_score, cc.initial_score, cc.min_score, cc.decay_constant
+		FROM contest_participants cp
+		LEFT JOIN users u ON u.id = cp.user_id
+		LEFT JOIN teams t ON t.id = cp.team_id
+		LEFT JOIN counted_solves sc ON sc.participant_id = cp.id
+		LEFT JOIN contest_challenges cc ON cc.contest_id = cp.contest_id AND cc.challenge_id = sc.problem_id
+		WHERE cp.contest_id = ? AND cp.status = 'approved'
+		  AND (cp.team_id IS NOT NULL) = ? AND (cp.team_id IS NOT NULL OR cp.user_id IS NOT NULL)
+		ORDER BY cp.registered_at, COALESCE(cp.team_id, cp.user_id)
 	`
-
-	rows, err := r.db.Query(query, contestID, limit)
+	rows, err := r.db.Query(query, contestID, contestID, teamBoard)
 	if err != nil {
-		return nil, fmt.Errorf("查询赛事个人榜失败: %w", err)
+		return nil, fmt.Errorf("查询赛事榜单失败: %w", err)
 	}
 	defer rows.Close()
 
 	result := make([]*models.ContestScoreboardEntry, 0)
-	rank := 1
+	entries := make(map[string]*models.ContestScoreboardEntry)
+	pointsByProblem := make(map[string]int)
 	for rows.Next() {
-		entry := &models.ContestScoreboardEntry{Rank: rank}
-		var userID string
-		var username string
-		var displayName string
-		if err := rows.Scan(&userID, &username, &displayName, &entry.Score, &entry.SolvedCount, &entry.LastSolveTime); err != nil {
-			return nil, fmt.Errorf("扫描赛事个人榜失败: %w", err)
+		var participantID string
+		var problemID *string
+		var solvedAt *time.Time
+		var solveCount, contestScore *int
+		var isDynamic *bool
+		var cfg models.ContestChallenge
+		var participant models.ContestScoreboardEntry
+		if err := rows.Scan(
+			&participantID, &participant.UserID, &participant.TeamID, &participant.Username, &participant.DisplayName,
+			&participant.Name, &problemID, &solvedAt, &solveCount, &contestScore, &isDynamic,
+			&cfg.InitialScore, &cfg.MinScore, &cfg.DecayConstant,
+		); err != nil {
+			return nil, fmt.Errorf("扫描赛事榜单失败: %w", err)
 		}
-		entry.UserID = &userID
-		entry.Username = &username
-		entry.DisplayName = &displayName
-		result = append(result, entry)
-		rank++
-	}
-
-	return result, nil
-}
-
-// GetContestTeamScoreboardFromDB 从数据库查询赛事团队榜。
-func (r *ContestRepository) GetContestTeamScoreboardFromDB(contestID string, limit int) ([]*models.ContestScoreboardEntry, error) {
-	query := `
-		SELECT cs.team_id, t.name, cs.score, cs.solved_count, cs.last_solve_time
-		FROM contest_scores cs
-		JOIN teams t ON t.id = cs.team_id
-		WHERE cs.contest_id = ? AND cs.team_id IS NOT NULL
-		ORDER BY cs.score DESC, cs.last_solve_time ASC
-		LIMIT ?
-	`
-
-	rows, err := r.db.Query(query, contestID, limit)
-	if err != nil {
-		return nil, fmt.Errorf("查询赛事团队榜失败: %w", err)
-	}
-	defer rows.Close()
-
-	result := make([]*models.ContestScoreboardEntry, 0)
-	rank := 1
-	for rows.Next() {
-		entry := &models.ContestScoreboardEntry{Rank: rank}
-		var teamID string
-		var teamName string
-		if err := rows.Scan(&teamID, &teamName, &entry.Score, &entry.SolvedCount, &entry.LastSolveTime); err != nil {
-			return nil, fmt.Errorf("扫描赛事团队榜失败: %w", err)
+		entry := entries[participantID]
+		if entry == nil {
+			entry = &participant
+			entries[participantID] = entry
+			result = append(result, entry)
 		}
-		entry.TeamID = &teamID
-		entry.Name = &teamName
-		result = append(result, entry)
-		rank++
+		if problemID == nil {
+			continue
+		}
+		points, ok := pointsByProblem[*problemID]
+		if !ok {
+			cfg.ContestScore, cfg.IsDynamicScore = *contestScore, *isDynamic
+			points = cfg.ScoreForSolveCount(*solveCount)
+			pointsByProblem[*problemID] = points
+		}
+		entry.Score += points
+		entry.SolvedCount++
+		if entry.LastSolveTime == nil || solvedAt.After(*entry.LastSolveTime) {
+			entry.LastSolveTime = solvedAt
+		}
 	}
-
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取赛事榜单失败: %w", err)
+	}
+	sort.SliceStable(result, func(i, j int) bool {
+		left, right := result[i], result[j]
+		if left.Score != right.Score {
+			return left.Score > right.Score
+		}
+		return left.LastSolveTime != nil && (right.LastSolveTime == nil || left.LastSolveTime.Before(*right.LastSolveTime))
+	})
+	if limit > 0 && len(result) > limit {
+		result = result[:limit]
+	}
+	for i, entry := range result {
+		entry.Rank = i + 1
+	}
 	return result, nil
 }
 
@@ -762,19 +728,8 @@ func (r *ContestRepository) ListAdminContests(offset, limit int, keyword, visibi
 
 // IsUserContestParticipant 校验用户是否已报名指定赛事（包含团队报名）。
 func (r *ContestRepository) IsUserContestParticipant(contestID, userID string) (bool, error) {
-	var cnt int
-	query := `
-		SELECT COUNT(1)
-		FROM contest_participants cp
-		LEFT JOIN team_members tm ON cp.team_id = tm.team_id
-		WHERE cp.contest_id = ?
-		  AND cp.status = 'approved'
-		  AND (cp.user_id = ? OR tm.user_id = ?)
-	`
-	if err := r.db.QueryRow(query, contestID, userID, userID).Scan(&cnt); err != nil {
-		return false, fmt.Errorf("查询赛事报名状态失败: %w", err)
-	}
-	return cnt > 0, nil
+	scope, err := r.GetApprovedContestScope(contestID, userID)
+	return scope != nil, err
 }
 
 // ListContestParticipants 查询赛事参赛者列表。

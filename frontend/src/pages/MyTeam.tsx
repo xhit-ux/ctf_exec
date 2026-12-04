@@ -415,7 +415,7 @@ export default function MyTeam() {
                         </div>
 
                         <div className="mt-12 flex justify-between items-center border-t pt-8">
-                            <p className="text-sm text-gray-400 italic">只有队长可以解散队伍，普通成员可以直接退出。</p>
+                            <p className="text-sm text-gray-400 italic">只有队长可以解散队伍。队伍在赛事进行期间冻结成员名单。</p>
                             {team.leader_id === user?.id ? (
                                 <button
                                     onClick={handleDissolveTeam}

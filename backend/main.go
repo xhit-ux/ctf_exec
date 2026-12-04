@@ -76,7 +76,6 @@ func main() {
 		}
 		cfg.SetRegistryInfo(regInfo.Host, regInfo.Username, regInfo.Password)
 		utils.LogSuccess("私有镜像仓库已就绪: %s", regInfo.Host)
-		utils.LogInfra("Registry 认证凭证 — 用户名: %s  密码: %s", regInfo.Username, regInfo.Password)
 		if err := k8s.ConfigureDockerInsecureRegistry(regInfo.NodePort); err != nil {
 			utils.LogWarn("Docker insecure registry 配置失败 (非致命): %v", err)
 		} else {
@@ -151,7 +150,7 @@ func main() {
 	_ = service.NewProblemService(probRepo)
 
 	leaderboardService := service.NewLeaderboardService(redisClient.Client, userRepo, teamRepo, cfg)
-	contestService := service.NewContestService(contestRepo, contestAdminRepo, teamRepo, leaderboardService)
+	contestService := service.NewContestService(contestRepo, contestAdminRepo, leaderboardService)
 	submissionService := service.NewSubmissionService(subRepo, probRepo, contestService, redisClient.Client, cfg.RateLimit.SubmissionLimit, cfg.RateLimit.WindowSeconds)
 	teamService := service.NewTeamService(teamRepo)
 
