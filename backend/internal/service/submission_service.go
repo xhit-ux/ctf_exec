@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
-	"time"
+	"unicode/utf8"
 
 	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/repository"
 	"github.com/ctf_exec/backend/internal/utils"
+	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -19,7 +19,6 @@ import (
 type SubmissionService interface {
 	SubmitFlag(userID string, problemID string, flag string, contestID *string, clientIP string) (*models.Submission, error)
 	GetMySubmissions(userID string) ([]*models.Submission, error)
-	CheckRateLimit(userID string) (bool, int64, error)
 }
 
 // SubmissionServiceImpl 提交服务实现
@@ -65,15 +64,6 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 		}
 	}
 
-	// 检查提交频率限制
-	allowed, remaining, err := s.CheckRateLimit(userID)
-	if err != nil {
-		return nil, apperr.Wrap(apperr.ErrInternal, "检查提交限制失败", err)
-	}
-	if !allowed {
-		return nil, apperr.NewWithRetryAfter(apperr.ErrTooManyRequests, fmt.Sprintf("提交过于频繁，请稍后再试 (剩余时间: %d秒)", remaining), int(remaining))
-	}
-
 	// 获取题目元数据并校验提交可见性策略。
 	problemMeta, err := s.problemRepo.GetProblemSubmissionMeta(problemID)
 	if err != nil {
@@ -93,6 +83,7 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 	}
 
 	var contestScope *models.ContestParticipantScope
+	rateKey := "submission:rate_limit:" + userID
 	if contestID != nil {
 		if s.contestSvc == nil {
 			return nil, apperr.New(apperr.ErrBadRequest, "赛事服务不可用")
@@ -102,8 +93,12 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 			return nil, err
 		}
 		contestScope = scope
+		rateKey = contestSubmissionRateKey(*contestID, userID, scope.TeamID)
 	}
 
+	if err := s.reserveSubmission(rateKey); err != nil {
+		return nil, err
+	}
 	isCorrect, evalErr := s.evaluateFlagForSubmission(userID, problemMeta, flag)
 	if evalErr != nil {
 		return nil, evalErr
@@ -129,12 +124,6 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 			return nil, err
 		}
 		return nil, apperr.Wrap(apperr.ErrInternal, "保存提交记录失败", err)
-	}
-
-	// 记录提交频率
-	err = s.recordSubmission(userID)
-	if err != nil {
-		log.Printf("[submission] 记录提交频率失败 user_id=%s err=%v", userID, err)
 	}
 
 	// 设置提交标题
@@ -203,8 +192,11 @@ func validateSubmissionInput(problemID string, flag string) error {
 	if strings.TrimSpace(problemID) == "" {
 		return apperr.New(apperr.ErrBadRequest, "无效的题目 ID")
 	}
-	if flag == "" {
+	if strings.TrimSpace(flag) == "" {
 		return apperr.New(apperr.ErrBadRequest, "Flag 不能为空")
+	}
+	if utf8.RuneCountInString(flag) > 1024 {
+		return apperr.New(apperr.ErrBadRequest, "Flag 最多为 1024 个字符")
 	}
 	return nil
 }
@@ -231,66 +223,38 @@ func (s *SubmissionServiceImpl) GetMySubmissions(userID string) ([]*models.Submi
 	return submissions, nil
 }
 
-// CheckRateLimit 检查提交频率限制
-func (s *SubmissionServiceImpl) CheckRateLimit(userID string) (bool, int64, error) {
-	ctx := context.Background()
-	key := fmt.Sprintf("submission:rate_limit:%s", userID)
-
-	// 获取当前时间戳
-	now := time.Now().Unix()
-	windowStart := now - int64(s.windowSeconds)
-
-	// 删除窗口期之前的记录
-	err := s.redisClient.ZRemRangeByScore(ctx, key, "0", fmt.Sprintf("%d", windowStart)).Err()
-	if err != nil {
-		return false, 0, apperr.Wrap(apperr.ErrInternal, "清理旧记录失败", err)
+func contestSubmissionRateKey(contestID, userID string, teamID *string) string {
+	prefix := "submission:rate_limit:contest:" + contestID
+	if teamID != nil {
+		return prefix + ":team:" + *teamID
 	}
-
-	// 获取窗口期内的提交数量
-	count, err := s.redisClient.ZCount(ctx, key, fmt.Sprintf("%d", windowStart), "+inf").Result()
-	if err != nil {
-		return false, 0, apperr.Wrap(apperr.ErrInternal, "获取提交数量失败", err)
-	}
-
-	// 检查是否超过限制
-	if count >= int64(s.rateLimit) {
-		// 获取最早提交的时间
-		oldest, err := s.redisClient.ZRangeWithScores(ctx, key, 0, 0).Result()
-		if err != nil || len(oldest) == 0 {
-			return false, int64(s.windowSeconds), nil
-		}
-		// 计算剩余时间
-		remaining := int64(s.windowSeconds) - (now - int64(oldest[0].Score))
-		if remaining < 0 {
-			remaining = 0
-		}
-		return false, remaining, nil
-	}
-
-	return true, 0, nil
+	return prefix + ":user:" + userID
 }
 
-// recordSubmission 记录提交
-func (s *SubmissionServiceImpl) recordSubmission(userID string) error {
-	ctx := context.Background()
-	key := fmt.Sprintf("submission:rate_limit:%s", userID)
-	now := time.Now().Unix()
+var reserveSubmissionScript = redis.NewScript(`
+	local clock = redis.call('TIME')
+	local now = tonumber(clock[1]) + tonumber(clock[2]) / 1000000
+	local window = tonumber(ARGV[1])
+	local limit = tonumber(ARGV[2])
+	redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now - window)
+	if redis.call('ZCARD', KEYS[1]) >= limit then
+		local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+		return math.max(1, math.ceil(tonumber(oldest[2]) + window - now))
+	end
+	redis.call('ZADD', KEYS[1], now, ARGV[3])
+	redis.call('EXPIRE', KEYS[1], window)
+	return 0
+`)
 
-	// 添加当前时间戳到有序集合
-	err := s.redisClient.ZAdd(ctx, key, redis.Z{
-		Score:  float64(now),
-		Member: now,
-	}).Err()
+func (s *SubmissionServiceImpl) reserveSubmission(key string) error {
+	remaining, err := reserveSubmissionScript.Run(context.Background(), s.redisClient, []string{key},
+		s.windowSeconds, s.rateLimit, uuid.NewString()).Int()
 	if err != nil {
-		return apperr.Wrap(apperr.ErrInternal, "记录提交失败", err)
+		return apperr.Wrap(apperr.ErrInternal, "记录提交频率失败", err)
 	}
-
-	// 设置键的过期时间
-	expireTime := time.Duration(s.windowSeconds+60) * time.Second // 额外60秒缓冲
-	err = s.redisClient.Expire(ctx, key, expireTime).Err()
-	if err != nil {
-		return apperr.Wrap(apperr.ErrInternal, "设置过期时间失败", err)
+	if remaining > 0 {
+		return apperr.NewWithRetryAfter(apperr.ErrTooManyRequests,
+			fmt.Sprintf("提交过于频繁，请在 %d 秒后重试", remaining), remaining)
 	}
-
 	return nil
 }
