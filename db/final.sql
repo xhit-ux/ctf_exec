@@ -51,6 +51,7 @@ DROP TABLE IF EXISTS problem_prerequisites;
 DROP TABLE IF EXISTS problem_tags;
 DROP TABLE IF EXISTS challenge_tags;
 DROP TABLE IF EXISTS submissions;
+DROP TABLE IF EXISTS problem_publish_receipts;
 DROP TABLE IF EXISTS problems;
 DROP TABLE IF EXISTS user_follows;
 DROP TABLE IF EXISTS team_members;
@@ -289,6 +290,13 @@ CREATE TABLE problems (
 CREATE INDEX idx_problems_status   ON problems(status);
 CREATE INDEX idx_problems_category ON problems(category);
 CREATE INDEX idx_problems_created  ON problems(created_by);
+
+CREATE TABLE problem_publish_receipts (
+    draft_problem_id     CHAR(36) NOT NULL PRIMARY KEY,
+    published_problem_id CHAR(36) NOT NULL,
+    FOREIGN KEY fk_problem_publish_receipts_target (published_problem_id)
+        REFERENCES problems(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 
 -- ----------------------------------------------------------
 -- 5.1 Problem Flags — 三正交维度

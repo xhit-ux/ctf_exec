@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { useProblemPublish } from '../ProblemPublishContext';
 import { useNavigate } from 'react-router-dom';
 import { IconCheck, IconClose, IconWarn } from '../icons';
-import { deleteProblemDraft, fetchProblemBuildTask, publishProblem } from '../../../utils/problemPublishApi';
+import { fetchProblemBuildTask, fetchProblemPublishStatus, publishProblem } from '../../../utils/problemPublishApi';
 
 const STEP_PROGRESS: Record<string, number> = {
   pending: 5,
@@ -124,11 +124,17 @@ export default function Step6Review() {
     }
   };
 
-  const rollbackDraft = async (problemID: string) => {
+  const checkPublishResult = async (problemID: string, error: unknown) => {
+    const message = error instanceof Error ? error.message : '发布请求失败';
     try {
-      await deleteProblemDraft(problemID);
+      const result = await fetchProblemPublishStatus(problemID);
+      if (result.status === 'published') {
+        navigate(`/problems/${result.problem_id}`);
+        return;
+      }
+      setBuildingHint(`${message}。当前状态为${result.status === 'draft' ? '草稿' : '隐藏'}，可在题目管理中查看。`);
     } catch {
-      // noop: rollback best effort
+      setBuildingHint(`${message}。暂时无法确认发布结果，请在题目管理中查看。`);
     }
   };
 
@@ -162,9 +168,7 @@ export default function Step6Review() {
           stopPolling();
           setPublishing(false);
           setModalOpen(false);
-          await rollbackDraft(problemID);
           setBuildingHint('镜像构建失败，请根据错误日志修复后重试发布。');
-          window.alert('发布失败，草稿与上传内容已清理');
           return;
         }
         if (task.status === 'success') {
@@ -174,16 +178,16 @@ export default function Step6Review() {
           if (!finalized) {
             setPublishing(false);
             setModalOpen(false);
-            await rollbackDraft(problemID);
-            window.alert('发布失败，草稿与上传内容已清理');
+            setBuildingHint('镜像仍在构建，请在题目管理中查看当前任务。');
           } else {
             setModalOpen(false);
           }
         }
-      } catch {
+      } catch (err) {
         stopPolling();
         setPublishing(false);
         setModalOpen(false);
+        await checkPublishResult(problemID, err);
       }
     }, 2000);
   };
@@ -195,6 +199,7 @@ export default function Step6Review() {
     }
     setPublishing(true);
     setModalOpen(true);
+    setBuildingHint('');
     try {
       const result = await publishProblem(state.problemId);
       if (result.published) {
@@ -209,12 +214,11 @@ export default function Step6Review() {
         return;
       }
       setPublishing(false);
+      setModalOpen(false);
     } catch (err) {
       setPublishing(false);
       setModalOpen(false);
-      await rollbackDraft(state.problemId);
-      const msg = err instanceof Error ? err.message : '发布失败';
-      window.alert(`${msg}；草稿与上传内容已清理`);
+      await checkPublishResult(state.problemId, err);
     }
   };
 

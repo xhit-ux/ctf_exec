@@ -181,6 +181,11 @@ type CreateProblemDraftRequest struct {
 	SourceProblemID *string `json:"source_problem_id,omitempty"`
 }
 
+type ProblemPublishStatus struct {
+	ProblemID string `json:"problem_id"`
+	Status    string `json:"status"`
+}
+
 // UpdateProblemBasicRequest Step1 基本信息保存。
 // 注意：不再接受 contest_score —— 那是赛事 scope 的字段，由
 // PUT /api/admin/contests/{cid}/challenges/{id} 配置。
