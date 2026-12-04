@@ -3,6 +3,7 @@ import { Navigate, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { useAuth } from '../../context/AuthContext'
 import { useProblemPublish, ProblemPublishProvider } from './ProblemPublishContext'
 import { initialProblemState } from './types'
+import ContainerPublishGuide from './ContainerPublishGuide'
 import Step1BasicInfo from './steps/Step1BasicInfo'
 import Step2FlagConfig from './steps/Step2FlagConfig'
 import Step3Attachments from './steps/Step3Attachments'
@@ -106,6 +107,9 @@ function WizardSteps() {
           <div className="page-header__main">
             <h1>{state.isEditingExisting ? '编辑题目草稿' : '题目发布向导'}</h1>
             <p>{state.isEditingExisting ? '已加载原题内容到草稿中，完成修改后直接发布回原题。' : '按步骤完成题目配置，支持草稿式编辑与发布前守卫检查。'}</p>
+          </div>
+          <div className="page-header__actions">
+            <ContainerPublishGuide />
           </div>
         </div>
 
