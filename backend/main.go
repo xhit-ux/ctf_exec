@@ -284,7 +284,7 @@ func main() {
 
 		// 任务状态轮询（需登录）
 		tasks := api.Group("/tasks")
-		tasks.Use(middleware.GinAuthMiddleware())
+		tasks.Use(middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore))
 		tasks.GET(":id/status", taskHandler.GetTaskStatusGin)
 
 		contests := api.Group("/contests")
