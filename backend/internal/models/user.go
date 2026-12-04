@@ -147,7 +147,7 @@ type UpdateUserRoleRequest struct {
 
 // UpdateUserActiveRequest 管理端更新用户激活状态。
 type UpdateUserActiveRequest struct {
-	IsActive bool   `json:"is_active"`
+	IsActive *bool  `json:"is_active"`
 	Reason   string `json:"reason"`
 }
 

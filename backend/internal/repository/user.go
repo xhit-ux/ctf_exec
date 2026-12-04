@@ -22,6 +22,10 @@ type UserRepository struct {
 
 // UpdateUserRole root 更新用户角色并写入审计日志。
 func (r *UserRepository) UpdateUserRole(operatorID, targetUserID, newRole, reason, ipAddress string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return apperr.New(apperr.ErrBadRequest, "请填写角色变更原因")
+	}
 	tx, err := r.db.Begin()
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
@@ -44,6 +48,10 @@ func (r *UserRepository) UpdateUserRole(operatorID, targetUserID, newRole, reaso
 		return err
 	}
 
+	if models.NormalizeRole(oldRole) == models.RoleRoot {
+		err = apperr.New(apperr.ErrForbidden, "无法修改 root 账号角色")
+		return err
+	}
 	if oldRole == newRole {
 		err = apperr.New(apperr.ErrBadRequest, "角色未发生变化")
 		return err
@@ -85,6 +93,13 @@ func (r *UserRepository) UpdateUserRole(operatorID, targetUserID, newRole, reaso
 
 // UpdateUserActiveStatus 管理端更新用户激活状态并写入审计日志。
 func (r *UserRepository) UpdateUserActiveStatus(operatorID, targetUserID string, isActive bool, reason, ipAddress string) error {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return apperr.New(apperr.ErrBadRequest, "请填写状态变更原因")
+	}
+	if operatorID == targetUserID {
+		return apperr.New(apperr.ErrForbidden, "无法修改自己的账号状态")
+	}
 	tx, err := r.db.Begin()
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
@@ -97,9 +112,15 @@ func (r *UserRepository) UpdateUserActiveStatus(operatorID, targetUserID string,
 	}()
 
 	var oldActive bool
-	var targetRole string
-	query := `SELECT is_active, role FROM users WHERE id = ? FOR UPDATE`
-	if scanErr := tx.QueryRow(query, targetUserID).Scan(&oldActive, &targetRole); scanErr != nil {
+	var targetRole, actorRole string
+	query := `
+		SELECT target.is_active, target.role, actor.role
+		FROM users AS target
+		JOIN users AS actor ON actor.id = ? AND actor.is_active = 1
+		WHERE target.id = ?
+		FOR UPDATE
+	`
+	if scanErr := tx.QueryRow(query, operatorID, targetUserID).Scan(&oldActive, &targetRole, &actorRole); scanErr != nil {
 		if scanErr == sql.ErrNoRows {
 			err = apperr.New(apperr.ErrNotFound, "目标用户不存在")
 			return err
@@ -108,8 +129,8 @@ func (r *UserRepository) UpdateUserActiveStatus(operatorID, targetUserID string,
 		return err
 	}
 
-	if models.NormalizeRole(targetRole) == models.RoleRoot {
-		err = apperr.New(apperr.ErrForbidden, "禁止修改 root 账号状态")
+	if !models.CanManageUserStatus(actorRole, targetRole) {
+		err = apperr.New(apperr.ErrForbidden, "无权修改目标账号状态")
 		return err
 	}
 
@@ -1195,7 +1216,7 @@ func (r *UserRepository) ListRoleChangeLogs(offset int, limit int) ([]*models.Ad
 		LEFT JOIN users op ON op.id = l.user_id
 		LEFT JOIN users tg ON tg.id = l.target_id
 		WHERE l.action_type = 'role_change'
-		ORDER BY l.created_at DESC
+		ORDER BY l.created_at DESC, l.id DESC
 		LIMIT ? OFFSET ?
 	`
 
