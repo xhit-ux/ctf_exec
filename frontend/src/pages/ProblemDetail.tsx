@@ -5,6 +5,7 @@ import { apiUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
 import { readSafeErrorMessage } from '../utils/error'
 import { useAuth } from '../context/AuthContext'
+import ProblemMarkdown from '../components/problem/ProblemMarkdown'
 import {
   categoryLabel,
   difficultyLabel,
@@ -548,9 +549,9 @@ export default function ProblemDetail() {
 
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-5">
         <section className="space-y-5">
-          <div className="prose max-w-none text-gray-700 bg-white rounded-xl shadow-sm p-5">
-            <h3>题目描述</h3>
-            <p>{problem.description || '暂无题目描述。'}</p>
+          <div className="min-w-0 space-y-3 rounded-xl bg-white p-5 text-gray-700 shadow-sm">
+            <h3 className="font-semibold">题目描述</h3>
+            <ProblemMarkdown source={problem.description} emptyText="暂无题目描述。" />
           </div>
 
           <div className="bg-white p-5 rounded-xl shadow-sm space-y-4">
