@@ -13,7 +13,12 @@ export type Contest = {
   scoring_type?: string
   created_at?: string
   updated_at?: string
+  is_participant: boolean
+  admin_role?: 'admin' | 'observer'
+  summary_only?: boolean
 }
+
+export type ContestStatus = 'upcoming' | 'running' | 'ended'
 
 // v3.0：赛事题目实例（contest_challenges 行）。current_score 由后端按多项式实时计算。
 export type ContestChallenge = {
@@ -22,6 +27,7 @@ export type ContestChallenge = {
   title: string
   category?: string
   difficulty?: string
+  contest_score: number
   current_score: number
   is_dynamic_score: boolean
   initial_score?: number | null
@@ -167,11 +173,15 @@ async function mustOK(response: Response, fallback: string): Promise<void> {
   throw new Error(message)
 }
 
+export async function fetchContests(page: number, keyword: string, status: ContestStatus | '') {
+  const params = new URLSearchParams({ page: String(page), keyword: keyword.trim(), status })
+  const response = await apiFetch(apiUrl(`/api/contests?${params}`))
+  await mustOK(response, '获取赛事列表失败')
+  return { items: await response.json() as Contest[], hasMore: response.headers.get('X-Has-More') === 'true' }
+}
+
 export async function fetchContestDetail(contestID: string): Promise<Contest> {
-  const response = await apiFetch(apiUrl(`/api/contests/${contestID}`), undefined, {
-    disableAuth: true,
-    disableRetry401: true,
-  })
+  const response = await apiFetch(apiUrl(`/api/contests/${contestID}`))
   await mustOK(response, '获取赛事详情失败')
   return await response.json() as Contest
 }
@@ -183,10 +193,7 @@ export async function fetchContestChallenges(contestID: string): Promise<Contest
 }
 
 export async function fetchContestScoreboard(contestID: string, type: 'user' | 'team'): Promise<ContestScoreboardEntry[]> {
-  const response = await apiFetch(apiUrl(`/api/contests/${contestID}/scoreboard?type=${type}&limit=50`), undefined, {
-    disableAuth: true,
-    disableRetry401: true,
-  })
+  const response = await apiFetch(apiUrl(`/api/contests/${contestID}/scoreboard?type=${type}&limit=50`))
   await mustOK(response, '获取赛事榜单失败')
   return asArray<ContestScoreboardEntry>(await response.json())
 }

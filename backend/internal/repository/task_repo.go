@@ -3,12 +3,14 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/google/uuid"
 )
@@ -17,6 +19,8 @@ import (
 type TaskRepository struct {
 	db *sql.DB
 }
+
+var errTaskFinished = errors.New("任务已进入终态")
 
 // NewTaskRepository 构造函数。
 func NewTaskRepository(db *sql.DB) *TaskRepository {
@@ -165,6 +169,17 @@ func (r *TaskRepository) TransitionTask(taskID, newStatus, stage, level, message
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
 	defer tx.Rollback()
+
+	var status string
+	if err := tx.QueryRow(`SELECT status FROM task_instances WHERE id = ? FOR UPDATE`, taskID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperr.New(apperr.ErrNotFound, "任务不存在")
+		}
+		return fmt.Errorf("读取任务状态失败: %w", err)
+	}
+	if models.IsTaskTerminal(status) {
+		return errTaskFinished
+	}
 
 	now := time.Now().Format("2006-01-02 15:04:05")
 

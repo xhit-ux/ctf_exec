@@ -1,6 +1,9 @@
 package models
 
-import "time"
+import (
+	"math/big"
+	"time"
+)
 
 // Contest 赛事模型。
 type Contest struct {
@@ -81,6 +84,32 @@ type ContestChallenge struct {
 	UpdatedAt      time.Time `json:"updated_at"`
 }
 
+// ScoreForSolveCount 返回当前解题主体总数对应的题分。
+func (c *ContestChallenge) ScoreForSolveCount(solveCount int) int {
+	if c == nil {
+		return 0
+	}
+	if !c.IsDynamicScore || c.InitialScore == nil || c.MinScore == nil || c.DecayConstant == nil {
+		return c.ContestScore
+	}
+
+	initial, minimum, decay := *c.InitialScore, *c.MinScore, *c.DecayConstant
+	if solveCount <= 0 || decay <= 0 {
+		return initial
+	}
+	if solveCount >= decay {
+		return minimum
+	}
+	// 对分值向上取整等价于对扣减分向下取整。整数运算可保留恰好整除的结果。
+	count := big.NewInt(int64(solveCount))
+	denominator := big.NewInt(int64(decay))
+	count.Mul(count, count)
+	denominator.Mul(denominator, denominator)
+	discount := big.NewInt(int64(initial - minimum))
+	discount.Mul(discount, count).Quo(discount, denominator)
+	return initial - int(discount.Int64())
+}
+
 // ContestChallengeBindRequest 赛事题目编排（绑定）请求。
 // v2.1：用 5 个独立字段替代旧 score_override 单一字段。
 type ContestChallengeBindRequest struct {
@@ -120,6 +149,7 @@ type ContestChallengeView struct {
 	Title          string `json:"title"`
 	Category       string `json:"category"`
 	Difficulty     string `json:"difficulty"`
+	ContestScore   int    `json:"contest_score"`
 	CurrentScore   int    `json:"current_score"`
 	IsDynamicScore bool   `json:"is_dynamic_score"`
 	InitialScore   *int   `json:"initial_score,omitempty"`

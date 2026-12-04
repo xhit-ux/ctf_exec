@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/config"
 	"github.com/ctf_exec/backend/internal/k8s"
 	"github.com/ctf_exec/backend/internal/models"
@@ -59,17 +61,29 @@ func NewProvisionerWorker(
 func (pw *ProvisionerWorker) Start(ctx context.Context) error {
 	log.Printf("[Provisioner:%s] 启动 concurrency=%d timeout=%v", pw.workerID, pw.concurrency, pw.timeout)
 
-	deliveries, err := pw.mq.ConsumeTasks(ctx, pw.cfg.RabbitMQ.QueueChallenge, pw.concurrency)
-	if err != nil {
-		return fmt.Errorf("Provisioner 消费启动失败: %w", err)
+	delay := time.Duration(pw.cfg.RabbitMQ.ReconnectDelay) * time.Second
+	if delay <= 0 {
+		delay = time.Second
 	}
+	for ctx.Err() == nil {
+		deliveries, channel, err := pw.mq.ConsumeTasks(ctx, pw.cfg.RabbitMQ.QueueChallenge, pw.concurrency)
+		if err != nil {
+			log.Printf("[Provisioner:%s] 订阅队列失败: %v", pw.workerID, err)
+		} else {
+			for i := 0; i < pw.concurrency; i++ {
+				pw.wg.Add(1)
+				go pw.workerLoop(ctx, deliveries, i)
+			}
+			pw.wg.Wait()
+			_ = channel.Close()
+		}
 
-	for i := 0; i < pw.concurrency; i++ {
-		pw.wg.Add(1)
-		go pw.workerLoop(ctx, deliveries, i)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay):
+		}
 	}
-
-	pw.wg.Wait()
 	return nil
 }
 
@@ -106,8 +120,11 @@ func (pw *ProvisionerWorker) processDelivery(ctx context.Context, delivery amqp.
 
 	log.Printf("[Provisioner:%s:%d] 处理任务 %s", pw.workerID, idx, msg.TaskID)
 
-	pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusProvisioning,
-		"PROVISIONING_START", "info", "Worker 开始创建 k8s 资源", nil)
+	if err := pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusProvisioning,
+		"PROVISIONING_START", "info", "Worker 开始创建 k8s 资源", nil); err != nil {
+		pw.finishDelivery(ctx, delivery, err)
+		return
+	}
 	pw.pushTaskWS(msg.TaskID, msg.UserID, models.TaskStatusProvisioning, "Worker 开始创建 k8s 资源", nil, nil, nil)
 
 	accessURL, instID, err := pw.doProvision(ctx, msg.TaskID, msg.UserID, msg.ProblemID)
@@ -115,20 +132,37 @@ func (pw *ProvisionerWorker) processDelivery(ctx context.Context, delivery amqp.
 	if err != nil {
 		log.Printf("[Provisioner:%s:%d] 失败 task=%s: %v", pw.workerID, idx, msg.TaskID, err)
 		errStr := err.Error()
-		pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusFailed,
+		err = pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusFailed,
 			"FAILED", "error", errStr,
 			map[string]interface{}{"error_message": errStr})
-		pw.pushTaskWS(msg.TaskID, msg.UserID, models.TaskStatusFailed, errStr, nil, &errStr, nil)
-		_ = delivery.Ack(false)
+		if err == nil {
+			pw.pushTaskWS(msg.TaskID, msg.UserID, models.TaskStatusFailed, errStr, nil, &errStr, nil)
+		}
+		pw.finishDelivery(ctx, delivery, err)
 		return
 	}
 
-	pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusReady,
+	err = pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusReady,
 		"DONE", "info", "实例就绪: "+accessURL,
 		map[string]interface{}{"access_url": accessURL, "instance_id": instID})
-	pw.pushTaskWS(msg.TaskID, msg.UserID, models.TaskStatusReady, "实例就绪: "+accessURL, &accessURL, nil, nil)
-	_ = delivery.Ack(false)
-	log.Printf("[Provisioner:%s:%d] 完成 task=%s url=%s", pw.workerID, idx, msg.TaskID, accessURL)
+	if err == nil {
+		pw.pushTaskWS(msg.TaskID, msg.UserID, models.TaskStatusReady, "实例就绪: "+accessURL, &accessURL, nil, nil)
+		log.Printf("[Provisioner:%s:%d] 完成 task=%s url=%s", pw.workerID, idx, msg.TaskID, accessURL)
+	}
+	pw.finishDelivery(ctx, delivery, err)
+}
+
+func (pw *ProvisionerWorker) finishDelivery(ctx context.Context, delivery amqp.Delivery, stateErr error) {
+	if stateErr == nil || errors.Is(stateErr, errTaskFinished) || errors.Is(stateErr, apperr.ErrNotFound) {
+		_ = delivery.Ack(false)
+		return
+	}
+	log.Printf("[Provisioner:%s] 保存任务状态失败，将重投消息: %v", pw.workerID, stateErr)
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+	}
+	_ = delivery.Nack(false, true)
 }
 
 // doProvision 执行完整的 k8s 资源创建 + Pod 就绪等待。
@@ -147,7 +181,9 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 	// 先写入 challenge_instances 记录（pending），刷新页面可看到状态
 	flagStr, flagEnvVars, _ := pw.problemRepo.resolveAndInjectFlag(problemID, userID)
 	ttl := resolveGlobalContainerTTL(pw.cfg.Container.DefaultContainerTTL)
-	_ = pw.problemRepo.upsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flagStr, ttl)
+	if err := pw.problemRepo.upsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flagStr, ttl); err != nil {
+		return "", "", err
+	}
 
 	// Create Namespace
 	pw.taskRepo.WriteEventLog(taskID, "CREATING_NS", "info", "创建 Namespace: "+namespace)
@@ -175,6 +211,7 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 
 	// Create Ingress / NodePort
 	accessURL := ""
+	var nodePort *int
 	if spec.ProblemType == "container_web" {
 		pw.taskRepo.WriteEventLog(taskID, "CREATING_INGRESS", "info", "创建 Ingress")
 		host := renderIngressHost(spec.IngressHostTpl, pw.cfg.Ingress.DomainTemplate, instanceID, problemID, userID, podName)
@@ -197,6 +234,7 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 		if npErr != nil {
 			return "", "", fmt.Errorf("读取 NodePort 失败: %w", npErr)
 		}
+		nodePort = &np
 		accessURL = fmt.Sprintf("%s:%d", pw.problemRepo.resolveNodeHost(), np)
 	}
 
@@ -217,7 +255,10 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 	}
 
 	// Write challenge_instances
-	_ = pw.problemRepo.markChallengeInstanceRunning(userID, problemID, accessURL, nil)
+	if err := pw.problemRepo.markChallengeInstanceRunning(userID, problemID, accessURL, nodePort); err != nil {
+		_ = pw.problemRepo.destroyK8sResources(namespace, podName, serviceName, ingressName, userID, problemID)
+		return "", "", err
+	}
 
 	return accessURL, instanceID, nil
 }
@@ -271,15 +312,16 @@ func (pw *ProvisionerWorker) watchUntilReady(ctx context.Context, namespace, pod
 func (pw *ProvisionerWorker) transitionOnWatch(taskID, userID, phase, reason string) {
 	status := mapPodPhaseToStatus(phase, reason)
 	message := fmt.Sprintf("Pod: phase=%s reason=%s", phase, reason)
-	pw.taskRepo.TransitionTask(taskID, status, "WATCHING", "info", message,
-		map[string]interface{}{"k8s_reason": reason})
+	if models.IsTaskTerminal(status) {
+		return
+	}
+	if err := pw.taskRepo.TransitionTask(taskID, status, "WATCHING", "info", message,
+		map[string]interface{}{"k8s_reason": reason}); err != nil {
+		return
+	}
 
 	// 推送 WebSocket
-	errMsg := (*string)(nil)
-	if status == models.TaskStatusFailed {
-		errMsg = &reason
-	}
-	pw.pushTaskWS(taskID, userID, status, message, nil, errMsg, &reason)
+	pw.pushTaskWS(taskID, userID, status, message, nil, nil, &reason)
 }
 
 // pushTaskWS 推送任务状态变更到 WebSocket。

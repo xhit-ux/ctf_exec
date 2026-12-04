@@ -11,13 +11,7 @@ import (
 const contestViewerQuery = `
 	SELECT c.id, c.title, COALESCE(c.description, '') AS description, COALESCE(c.cover_image, '') AS cover_image,
 	       c.visibility, c.created_by, c.start_time, c.end_time, c.scoring_type, c.created_at, c.updated_at,
-	       EXISTS (
-	           SELECT 1
-	           FROM contest_participants cp
-	           LEFT JOIN team_members tm ON tm.team_id = cp.team_id AND tm.user_id = ?
-	           WHERE cp.contest_id = c.id AND cp.status = 'approved'
-	             AND ((cp.team_id IS NULL AND cp.user_id = ?) OR tm.user_id IS NOT NULL)
-	       ) AS is_participant,
+	       EXISTS (SELECT 1 ` + approvedContestRosterQuery + ` AND roster.contest_id = c.id) AS is_participant,
 	       CASE WHEN ? THEN 'admin' ELSE COALESCE(ca.role, '') END AS admin_role
 	FROM contests c
 	LEFT JOIN contest_admins ca ON ca.contest_id = c.id AND ca.user_id = ?
@@ -25,7 +19,7 @@ const contestViewerQuery = `
 
 func contestViewerArgs(userID, role string) []any {
 	globalAdmin := userID != "" && (role == models.RoleRoot || role == models.RoleSiteAdmin)
-	return []any{userID, userID, globalAdmin, userID}
+	return []any{userID, globalAdmin, userID}
 }
 
 func scanContestView(row interface{ Scan(...any) error }) (*models.ContestView, error) {
