@@ -22,14 +22,6 @@ type ContestListItem = {
   end_time?: string | null
 }
 
-type ProblemListItem = {
-  id: number
-  title: string
-  category: string
-  points: number
-  difficulty: string
-}
-
 type AdminProblemItem = {
   id: string
   title: string
@@ -119,7 +111,7 @@ export default function Admin() {
   const [successHint, setSuccessHint] = useState('')
 
   const [contests, setContests] = useState<ContestListItem[]>([])
-  const [problems, setProblems] = useState<ProblemListItem[]>([])
+  const [problemTotal, setProblemTotal] = useState(0)
 
   const [adminProblems, setAdminProblems] = useState<AdminProblemItem[]>([])
   const [adminProblemKeyword, setAdminProblemKeyword] = useState('')
@@ -184,7 +176,7 @@ export default function Admin() {
             disableAuth: true,
             disableRetry401: true,
           }),
-          apiFetch(apiUrl('/api/problems')),
+          apiFetch(apiUrl('/api/problems?page=1&page_size=1')),
         ])
 
         if (contestRes.status === 401 || problemRes.status === 401) {
@@ -199,11 +191,11 @@ export default function Admin() {
         }
 
         const contestData = await contestRes.json()
-        const problemData = await problemRes.json()
+        const problemData = await problemRes.json() as { total: number }
 
         if (!canceled) {
           setContests(Array.isArray(contestData) ? contestData : [])
-          setProblems(Array.isArray(problemData) ? problemData : [])
+          setProblemTotal(problemData.total)
         }
       } catch (err) {
         if (!canceled) {
@@ -442,11 +434,11 @@ export default function Admin() {
 
   const statCards = useMemo(() => {
     return [
-      { title: '公开题目总数', value: String(problems.length), hint: '题目发布请走独立发布页' },
+      { title: '公开题目总数', value: String(problemTotal), hint: '题目发布请走独立发布页' },
       { title: '近期赛事条目', value: String(contests.length), hint: '含未开始 / 进行中 / 已结束' },
       { title: '当前角色', value: user?.role || '-', hint: isRoot ? 'root 拥有最高权限' : 'site_admin 负责站点管理' },
     ]
-  }, [problems.length, contests.length, user?.role, isRoot])
+  }, [problemTotal, contests.length, user?.role, isRoot])
 
   const deleteProblem = async (problemID: string, title: string) => {
     if (!window.confirm(`确定要删除题目「${title}」吗？此操作不可撤销。`)) return

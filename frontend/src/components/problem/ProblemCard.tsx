@@ -2,7 +2,7 @@ import React from 'react'
 import { categoryLabel } from '../../utils/problemView'
 import type { ProblemView } from '../../utils/problemView'
 
-export default function ProblemCard({ p }: { p: ProblemView }) {
+export default function ProblemCard({ p, showProgress }: { p: ProblemView; showProgress: boolean }) {
   const tags = p.tags
 
   const difficultyColor = {
@@ -52,6 +52,9 @@ export default function ProblemCard({ p }: { p: ProblemView }) {
         <span className="text-xs font-medium text-gray-600 uppercase tracking-wider">
           {categoryLabel(p.category)}
         </span>
+        <span className="text-xs text-gray-600">
+          {p.type === 'container_web' ? 'Web 容器' : p.type === 'container_tcp' ? 'TCP 容器' : '静态题'}
+        </span>
         <span
           className={`text-xs font-semibold px-2 py-1 rounded-full ${difficultyColor}`}
         >
@@ -83,7 +86,9 @@ export default function ProblemCard({ p }: { p: ProblemView }) {
       {/* Footer: Points */}
       <div className="mt-auto pt-3 relative z-10 flex items-center justify-between border-t border-gray-100">
         <div className={`text-xs font-semibold text-gray-500 uppercase tracking-wider ${p.is_solved ? 'text-green-600' : ''}`}>
-          {p.is_solved ? '✓ 已解决' : '未解决'}
+          {showProgress && (p.is_solved ? '已解' : p.is_locked ? '待完成前置题' : '未解')}
+          {showProgress && ' · '}
+          {p.solves_count ?? 0} 人解出
         </div>
         <div className={`text-base font-bold px-4 py-2 rounded-lg ${
           p.is_solved ? 'bg-green-100 text-green-700' : 'bg-amber-100 text-amber-800'

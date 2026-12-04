@@ -1,8 +1,7 @@
 import React from 'react';
 import { useProblemPublish } from '../ProblemPublishContext';
 import { ProblemCategory, DIFFICULTY_SCORE_RANGE, Difficulty } from '../types';
-import ReactMarkdown from 'react-markdown';
-import remarkGfm from 'remark-gfm';
+import ProblemMarkdown from '../../../components/problem/ProblemMarkdown';
 import { IconChip, IconGlobe, IconKey, IconPuzzle, IconTerminal } from '../icons';
 import { createProblemDraft, saveProblemBasic } from '../../../utils/problemPublishApi';
 
@@ -209,11 +208,7 @@ export default function Step1BasicInfo() {
           <div>
             <p className="text-xs text-gray-500 mb-1">预览区</p>
             <div className="min-h-[286px] rounded-xl border border-gray-200 bg-white px-4 py-3 text-sm leading-6 text-gray-700 overflow-auto">
-              <div className="space-y-2 [&_h1]:text-xl [&_h1]:font-semibold [&_h1]:mb-2 [&_h2]:text-lg [&_h2]:font-semibold [&_h2]:mb-2 [&_h3]:text-base [&_h3]:font-semibold [&_p]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5 [&_ol]:list-decimal [&_ol]:pl-5 [&_code]:bg-amber-50 [&_code]:px-1 [&_code]:rounded [&_pre]:bg-gray-900 [&_pre]:text-gray-100 [&_pre]:p-3 [&_pre]:rounded-lg">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                  {state.description || '在左侧输入 Markdown 内容，这里实时预览效果。'}
-                </ReactMarkdown>
-              </div>
+              <ProblemMarkdown source={state.description} emptyText="输入 Markdown 后查看预览。" />
             </div>
           </div>
         </div>
