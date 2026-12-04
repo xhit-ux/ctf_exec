@@ -152,7 +152,7 @@ func main() {
 
 	leaderboardService := service.NewLeaderboardService(redisClient.Client, userRepo, teamRepo, cfg)
 	contestService := service.NewContestService(contestRepo, contestAdminRepo, teamRepo, leaderboardService)
-	submissionService := service.NewSubmissionService(subRepo, probRepo, userRepo, contestService, redisClient.Client, cfg.RateLimit.SubmissionLimit, cfg.RateLimit.WindowSeconds)
+	submissionService := service.NewSubmissionService(subRepo, probRepo, contestService, redisClient.Client, cfg.RateLimit.SubmissionLimit, cfg.RateLimit.WindowSeconds)
 	teamService := service.NewTeamService(teamRepo)
 
 	// Handler
@@ -284,7 +284,7 @@ func main() {
 
 		// 任务状态轮询（需登录）
 		tasks := api.Group("/tasks")
-		tasks.Use(middleware.GinAuthMiddleware())
+		tasks.Use(middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore))
 		tasks.GET(":id/status", taskHandler.GetTaskStatusGin)
 
 		contests := api.Group("/contests")
@@ -386,7 +386,7 @@ func main() {
 		}
 	}
 
-	r.Static("/static", cfg.Upload.StaticPath)
+	handler.RegisterPublicStaticRoutes(r, cfg.Upload.StaticPath)
 	leaderboardService.StartSnapshotScheduler(5 * time.Minute)
 
 	// ============================================================

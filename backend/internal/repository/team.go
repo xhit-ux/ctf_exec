@@ -38,6 +38,16 @@ func (r *TeamRepository) GenerateInviteCode() string {
 	return string(code)
 }
 
+// lockTeamUser 串行化同一用户的创建和加入操作。
+func lockTeamUser(tx *sql.Tx, userID string) error {
+	var id string
+	err := tx.QueryRow("SELECT id FROM users WHERE id = ? FOR UPDATE", userID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return apperr.New(apperr.ErrNotFound, "用户不存在")
+	}
+	return err
+}
+
 // CreateTeam 创建队伍
 func (r *TeamRepository) CreateTeam(userID string, name string) (*models.Team, error) {
 	tx, err := r.db.Begin()
@@ -45,6 +55,9 @@ func (r *TeamRepository) CreateTeam(userID string, name string) (*models.Team, e
 		return nil, err
 	}
 	defer tx.Rollback()
+	if err = lockTeamUser(tx, userID); err != nil {
+		return nil, err
+	}
 
 	// 1. 检查用户是否已在队伍中
 	var memberCount int
@@ -164,10 +177,13 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := lockTeamUser(tx, userID); err != nil {
+		return err
+	}
 
-	// 1. 获取队伍信息
+	// 1. 锁定队伍直到成员写入完成，避免并发请求同时使用最后一个名额。
 	var teamID string
-	err = tx.QueryRow("SELECT id FROM teams WHERE invite_code = ?", inviteCode).Scan(&teamID)
+	err = tx.QueryRow("SELECT id FROM teams WHERE invite_code = ? FOR UPDATE", inviteCode).Scan(&teamID)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return apperr.New(apperr.ErrBadRequest, "无效的邀请码")
@@ -356,7 +372,7 @@ func (r *TeamRepository) KickMember(teamID string, userID string) error {
 	}
 
 	// 2. 删除成员记录
-	_, err = tx.Exec("DELETE FROM team_members WHERE user_id = ?", userID)
+	_, err = tx.Exec("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", teamID, userID)
 	if err != nil {
 		return err
 	}
@@ -385,7 +401,7 @@ func (r *TeamRepository) LeaveTeam(userID string) error {
 	}
 
 	// 2. 删除成员记录
-	_, err = tx.Exec("DELETE FROM team_members WHERE user_id = ?", userID)
+	_, err = tx.Exec("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", teamID, userID)
 	if err != nil {
 		return err
 	}
@@ -409,14 +425,8 @@ func (r *TeamRepository) DissolveTeam(userID string) error {
 		return apperr.New(apperr.ErrForbidden, "仅队长可以解散队伍")
 	}
 
-	// 2. 删除所有成员记录
-	_, err = tx.Exec("DELETE FROM team_members WHERE team_id = ?", teamID)
-	if err != nil {
-		return err
-	}
-
-	// 3. 删除队伍记录
-	_, err = tx.Exec("DELETE FROM teams WHERE id = ?", teamID)
+	// 先锁定队伍行，由外键级联删除成员。
+	_, err = tx.Exec("DELETE FROM teams WHERE id = ? AND leader_id = ?", teamID, userID)
 	if err != nil {
 		return err
 	}

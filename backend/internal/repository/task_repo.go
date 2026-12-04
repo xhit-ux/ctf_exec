@@ -240,6 +240,9 @@ func (r *TaskRepository) GetTaskEvents(taskID string) ([]models.TaskEventLog, er
 		}
 		events = append(events, e)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取事件日志失败: %w", err)
+	}
 	return events, nil
 }
 
