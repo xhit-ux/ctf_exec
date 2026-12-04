@@ -86,6 +86,11 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 	if err := validateProblemSubmissionPolicy(problemMeta, contestID); err != nil {
 		return nil, err
 	}
+	if contestID == nil || strings.TrimSpace(*contestID) == "" {
+		if err := s.problemRepo.RequirePracticeProblemAccess(problemID, userID, true); err != nil {
+			return nil, err
+		}
+	}
 
 	// 按 flag_type/flag_rule 执行判题。
 	// dynamic：取该用户当前实例的 flag_value 即席比对；

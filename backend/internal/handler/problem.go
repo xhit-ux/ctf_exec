@@ -414,6 +414,14 @@ func (h *ProblemHandler) GetProblemAttachmentDownloadGin(c *gin.Context) {
 		writeBadRequest(c, "无效的题目ID")
 		return
 	}
+	userID := ""
+	if claims, err := middleware.GetClaims(c); err == nil {
+		userID = claims.UserID
+	}
+	if err := h.repo.RequirePracticeProblemAccess(id, userID, true); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
 
 	attachment, err := h.repo.GetProblemAttachment(id)
 	if err != nil {
@@ -538,6 +546,10 @@ func (h *ProblemHandler) StartProblemInstanceGin(c *gin.Context) {
 	problemID := strings.TrimSpace(c.Param("id"))
 	if problemID == "" {
 		writeBadRequest(c, "无效的题目ID")
+		return
+	}
+	if err := h.repo.RequirePracticeProblemAccess(problemID, claims.UserID, true); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
 
@@ -910,6 +922,10 @@ func (h *ProblemHandler) ListProblemPrerequisitesGin(c *gin.Context) {
 	userID := ""
 	if claims, err := middleware.GetClaims(c); err == nil {
 		userID = claims.UserID
+	}
+	if err := h.repo.RequirePracticeProblemAccess(problemID, userID, false); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
 	}
 	items, err := h.repo.ListProblemPrerequisites(problemID, userID)
 	if err != nil {
