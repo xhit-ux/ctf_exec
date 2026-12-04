@@ -100,45 +100,6 @@ func (r *ContestRepository) GetContestByID(contestID string) (*models.Contest, e
 	return contest, nil
 }
 
-func (r *ContestRepository) ListContests(limit int) ([]*models.Contest, error) {
-	query := `
-		SELECT id, title, COALESCE(description, ''), COALESCE(cover_image, ''), visibility, created_by, start_time, end_time, scoring_type, created_at, updated_at
-		FROM contests
-		WHERE visibility IN ('public', 'invite_only')
-		ORDER BY created_at DESC
-		LIMIT ?
-	`
-
-	rows, err := r.db.Query(query, limit)
-	if err != nil {
-		return nil, fmt.Errorf("查询赛事列表失败: %w", err)
-	}
-	defer rows.Close()
-
-	contests := make([]*models.Contest, 0)
-	for rows.Next() {
-		contest := &models.Contest{}
-		if err := rows.Scan(
-			&contest.ID,
-			&contest.Title,
-			&contest.Description,
-			&contest.CoverImage,
-			&contest.Visibility,
-			&contest.CreatedBy,
-			&contest.StartTime,
-			&contest.EndTime,
-			&contest.ScoringType,
-			&contest.CreatedAt,
-			&contest.UpdatedAt,
-		); err != nil {
-			return nil, fmt.Errorf("扫描赛事失败: %w", err)
-		}
-		contests = append(contests, contest)
-	}
-
-	return contests, nil
-}
-
 func (r *ContestRepository) UpdateContest(contestID string, req *models.UpdateContestRequest) error {
 	query := `
 		UPDATE contests

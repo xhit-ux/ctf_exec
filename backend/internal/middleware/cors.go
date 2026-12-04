@@ -30,7 +30,7 @@ func GinCORSMiddleware(allowedOrigins []string) gin.HandlerFunc {
 		}
 		c.Writer.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		c.Writer.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		c.Writer.Header().Set("Access-Control-Expose-Headers", "X-Access-Expires-In-Secs")
+		c.Writer.Header().Set("Access-Control-Expose-Headers", "X-Access-Expires-In-Secs, X-Has-More")
 		c.Writer.Header().Set("Access-Control-Allow-Credentials", "true")
 
 		if c.Request.Method == http.MethodOptions {

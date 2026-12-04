@@ -1,0 +1,226 @@
+//go:build integration
+
+package handler
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ctf_exec/backend/internal/authsession"
+	"github.com/ctf_exec/backend/internal/config"
+	"github.com/ctf_exec/backend/internal/middleware"
+	"github.com/ctf_exec/backend/internal/models"
+	"github.com/ctf_exec/backend/internal/repository"
+	"github.com/ctf_exec/backend/internal/service"
+	"github.com/ctf_exec/backend/internal/utils"
+	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestContestVisibility(t *testing.T) {
+	dsn, err := mysql.ParseDSN(os.Getenv("CTF_TEST_MYSQL"))
+	redisAddr := os.Getenv("CTF_TEST_REDIS")
+	if err != nil || dsn.Net != "tcp" || dsn.DBName != "ctf_exec" || redisAddr == "" {
+		t.Fatal("请配置独立的 MySQL 和 Redis 测试服务")
+	}
+	for _, addr := range []string{dsn.Addr, redisAddr} {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			t.Fatal("测试服务必须绑定本机回环地址")
+		}
+	}
+	db, err := sql.Open("mysql", dsn.FormatDSN())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	redisClient := redis.NewClient(&redis.Options{Addr: redisAddr})
+	defer redisClient.Close()
+	sessions := authsession.NewStore(redisClient, db)
+	utils.InitJWTConfig(config.JWTConfig{Secret: uuid.NewString() + uuid.NewString(), AccessExpiration: time.Minute})
+
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := db.ExecContext(t.Context(), query, args...)
+		must(err)
+	}
+	users := repository.NewUserRepository(db)
+	contests := repository.NewContestRepository(db)
+	admins := repository.NewContestAdminRepository(db)
+	teams := repository.NewTeamRepository(db)
+	passwordHash, err := utils.HashPassword(uuid.NewString())
+	must(err)
+	newAccount := func(role string) (id, token string) {
+		t.Helper()
+		username := "access_" + uuid.NewString()[:8]
+		user, err := users.CreateUser(&models.RegisterRequest{Username: username, Email: username + "@example.invalid"}, passwordHash, "127.0.0.1")
+		must(err)
+		exec("UPDATE users SET role = ? WHERE id = ?", role, user.ID)
+		token, claims, err := utils.GenerateAccessToken(user.ID, user.Username, role)
+		must(err)
+		must(sessions.CreateSession(t.Context(), claims))
+		return user.ID, token
+	}
+
+	adminID, adminToken := newAccount(models.RoleSiteAdmin)
+	observerID, observerToken := newAccount(models.RoleUser)
+	otherAdminID, otherAdminToken := newAccount(models.RoleUser)
+	playerID, playerToken := newAccount(models.RoleUser)
+	pendingID, pendingToken := newAccount(models.RoleUser)
+	captainID, _ := newAccount(models.RoleUser)
+	_, outsiderToken := newAccount(models.RoleUser)
+	prefix := "Contest access " + uuid.NewString()[:8]
+	start := time.Now().Add(time.Hour).Truncate(time.Second)
+	end := start.Add(time.Hour)
+	newContest := func(title, visibility string) string {
+		t.Helper()
+		contest, err := contests.CreateContest(&models.CreateContestRequest{
+			Title: prefix + " " + title, Visibility: visibility, Description: prefix + " " + title + " description",
+			CoverImage: "/uploads/test-cover.png", StartTime: &start, EndTime: &end, ScoringType: "dynamic",
+		}, adminID)
+		must(err)
+		return contest.ID
+	}
+	publicID := newContest("public", "public")
+	inviteID := newContest("invite", "invite_only")
+	privateID := newContest("private", "public")
+	must(admins.AddContestAdmin(observerID, inviteID, models.ContestAdminRoleObserver, adminID))
+	must(admins.AddContestAdmin(otherAdminID, publicID, models.ContestAdminRoleAdmin, adminID))
+	team, err := teams.CreateTeam(captainID, uuid.NewString()[:16])
+	must(err)
+	must(teams.JoinTeam(playerID, team.InviteCode))
+	must(contests.JoinContest(privateID, captainID, &team.ID))
+	exec("UPDATE contests SET visibility = 'private' WHERE id = ?", privateID)
+	pendingParticipant := uuid.NewString()
+	exec("INSERT INTO contest_participants (id, contest_id, user_id, status) VALUES (?, ?, ?, 'pending')", pendingParticipant, inviteID, pendingID)
+	exec("INSERT INTO contest_roster_members (contest_id, user_id, participant_id) VALUES (?, ?, ?)", inviteID, pendingID, pendingParticipant)
+
+	const origin = "http://localhost:5173"
+	router := gin.New()
+	router.Use(middleware.GinCORSMiddleware([]string{origin}))
+	handler := NewContestHandler(contests, users, admins, service.NewContestService(contests, admins, nil))
+	routes := router.Group("/api/contests")
+	routes.Use(middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions))
+	routes.GET("", handler.ListContestsGin)
+	routes.GET("/:id", handler.GetContestDetailGin)
+	routes.GET("/:id/scoreboard", handler.GetContestScoreboardGin)
+	authenticated := routes.Group("", middleware.GinAuthMiddlewareWithRepo(users, sessions))
+	authenticated.GET("/:id/challenges", handler.GetContestChallengesGin)
+	authenticated.GET("/:id/participants", handler.GetContestParticipantsGin)
+	authenticated.GET("/:id/my-submissions", handler.GetContestMySubmissionsGin)
+	authenticated.POST("/:id/join", handler.JoinContestGin)
+	authenticated.POST("/:id/leave", handler.LeaveContestGin)
+	request := func(method, path, token string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/api/contests"+path, nil)
+		req.Header.Set("Origin", origin)
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "ctf_access_token", Value: token})
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != want {
+			t.Fatalf("%s %s 返回 HTTP %d，预期 %d，响应 %s", method, path, response.Code, want, response.Body)
+		}
+		return response
+	}
+	list := func(token, keyword, extra string) ([]models.ContestView, bool) {
+		t.Helper()
+		response := request(http.MethodGet, "?keyword="+url.QueryEscape(keyword)+extra, token, http.StatusOK)
+		if !strings.Contains(response.Header().Get("Access-Control-Expose-Headers"), "X-Has-More") ||
+			response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("列表响应头缺少分页或缓存控制")
+		}
+		var views []models.ContestView
+		must(json.Unmarshal(response.Body.Bytes(), &views))
+		return views, response.Header().Get("X-Has-More") == "true"
+	}
+	detail := func(token, contestID string) models.ContestView {
+		t.Helper()
+		response := request(http.MethodGet, "/"+contestID, token, http.StatusOK)
+		var view models.ContestView
+		must(json.Unmarshal(response.Body.Bytes(), &view))
+		return view
+	}
+
+	anonymous, more := list("", prefix, "&status=upcoming&limit=1")
+	second, secondMore := list("", prefix, "&status=upcoming&limit=1&page=2")
+	if len(anonymous) != 1 || len(second) != 1 || !more || secondMore || anonymous[0].ID == second[0].ID {
+		t.Fatalf("匿名分页错误，第 1 页 %+v，第 2 页 %+v", anonymous, second)
+	}
+	for _, view := range []models.ContestView{anonymous[0], second[0]} {
+		if view.ID != publicID && view.ID != inviteID {
+			t.Fatal("匿名列表展示了私有赛事")
+		}
+	}
+	results, _ := list("", prefix, "&status=running")
+	if len(results) != 0 {
+		t.Fatal("未开始赛事出现在进行中列表")
+	}
+	results, _ = list(outsiderToken, prefix+" invite description", "")
+	if len(results) != 0 {
+		t.Fatal("未授权用户可以搜索邀请制赛事的描述")
+	}
+	results, _ = list(observerToken, prefix+" invite description", "")
+	if len(results) != 1 || results[0].ID != inviteID {
+		t.Fatal("赛事观察员无法搜索已获授权的邀请制赛事")
+	}
+	for _, token := range []string{"", outsiderToken, pendingToken, otherAdminToken} {
+		view := detail(token, inviteID)
+		if !view.SummaryOnly || view.Description != "" || view.CoverImage != "" || view.ScoringType != "" ||
+			view.CreatedBy != nil || view.IsParticipant || view.AdminRole != "" {
+			t.Fatalf("邀请制赛事摘要公开了受限内容 %+v", view)
+		}
+		request(http.MethodGet, "/"+privateID, token, http.StatusForbidden)
+		request(http.MethodGet, "/"+inviteID+"/scoreboard", token, http.StatusForbidden)
+	}
+	if view := detail(observerToken, inviteID); view.SummaryOnly || view.AdminRole != models.ContestAdminRoleObserver || view.Description == "" {
+		t.Fatalf("赛事观察员访问状态错误 %+v", view)
+	}
+	if view := detail(adminToken, privateID); view.AdminRole != models.ContestAdminRoleAdmin {
+		t.Fatalf("站点管理员访问状态错误 %+v", view)
+	}
+	if view := detail(playerToken, privateID); !view.IsParticipant {
+		t.Fatal("赛前已报名选手缺少参赛身份")
+	}
+	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusForbidden)
+	request(http.MethodGet, "/"+inviteID+"/challenges", observerToken, http.StatusOK)
+	request(http.MethodGet, "/"+inviteID+"/participants", pendingToken, http.StatusForbidden)
+	request(http.MethodGet, "/"+inviteID+"/my-submissions", pendingToken, http.StatusForbidden)
+	request(http.MethodGet, "/"+publicID+"/scoreboard", "", http.StatusOK)
+	request(http.MethodPost, "/"+inviteID+"/join", outsiderToken, http.StatusForbidden)
+	request(http.MethodPost, "/"+privateID+"/join", outsiderToken, http.StatusForbidden)
+	request(http.MethodPost, "/"+publicID+"/join", outsiderToken, http.StatusOK)
+	request(http.MethodPost, "/"+publicID+"/leave", outsiderToken, http.StatusOK)
+	request(http.MethodPost, "/"+inviteID+"/leave", pendingToken, http.StatusOK)
+
+	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 1 MINUTE WHERE id = ?", privateID)
+	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusOK)
+	request(http.MethodGet, "/"+privateID+"/challenges", outsiderToken, http.StatusForbidden)
+	request(http.MethodGet, "/"+privateID+"/participants", playerToken, http.StatusOK)
+	request(http.MethodGet, "/"+privateID+"/my-submissions", playerToken, http.StatusOK)
+
+	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP WHERE id = ?", privateID)
+	must(teams.DissolveTeam(captainID))
+	if view := detail(playerToken, privateID); !view.IsParticipant {
+		t.Fatal("队伍解散后冻结名单丢失了参赛身份")
+	}
+	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusForbidden)
+	request(http.MethodGet, "/"+privateID+"/scoreboard?type=team", playerToken, http.StatusOK)
+}
