@@ -151,7 +151,7 @@ func main() {
 	_ = service.NewProblemService(probRepo)
 
 	leaderboardService := service.NewLeaderboardService(redisClient.Client, userRepo, teamRepo, cfg)
-	contestService := service.NewContestService(contestRepo, contestAdminRepo, teamRepo, leaderboardService)
+	contestService := service.NewContestService(contestRepo, contestAdminRepo, leaderboardService)
 	submissionService := service.NewSubmissionService(subRepo, probRepo, userRepo, contestService, redisClient.Client, cfg.RateLimit.SubmissionLimit, cfg.RateLimit.WindowSeconds)
 	teamService := service.NewTeamService(teamRepo)
 

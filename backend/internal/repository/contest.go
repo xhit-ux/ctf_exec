@@ -2,14 +2,12 @@ package repository
 
 import (
 	"database/sql"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/models"
-	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 )
 
@@ -311,82 +309,6 @@ func (r *ContestRepository) RemoveChallengeFromContest(contestID string, challen
 	return nil
 }
 
-// JoinContest 写入报名记录（个人或团队）。
-func (r *ContestRepository) JoinContest(contestID, userID string, teamID *string) error {
-	participantID := uuid.New().String()
-	query := `INSERT INTO contest_participants (id, contest_id, user_id, team_id, registered_at) VALUES (?, ?, ?, ?, ?)`
-
-	var userIDVal interface{}
-	var teamIDVal interface{}
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		teamIDVal = strings.TrimSpace(*teamID)
-		userIDVal = nil
-	} else {
-		userIDVal = userID
-		teamIDVal = nil
-	}
-
-	_, err := r.db.Exec(query, participantID, contestID, userIDVal, teamIDVal, time.Now())
-	if err != nil {
-		var mysqlErr *mysql.MySQLError
-		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
-			return apperr.New(apperr.ErrConflict, "已报名该赛事")
-		}
-		return fmt.Errorf("报名失败: %w", err)
-	}
-
-	return nil
-}
-
-// LeaveContest 删除报名记录。
-func (r *ContestRepository) LeaveContest(contestID, userID string, teamID *string) error {
-	var result sql.Result
-	var err error
-
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		result, err = r.db.Exec(`DELETE FROM contest_participants WHERE contest_id = ? AND team_id = ?`, contestID, strings.TrimSpace(*teamID))
-	} else {
-		result, err = r.db.Exec(`DELETE FROM contest_participants WHERE contest_id = ? AND user_id = ?`, contestID, userID)
-	}
-	if err != nil {
-		return fmt.Errorf("退赛失败: %w", err)
-	}
-
-	rows, err := result.RowsAffected()
-	if err == nil && rows == 0 {
-		return apperr.New(apperr.ErrNotFound, "未找到报名记录")
-	}
-
-	return nil
-}
-
-// IsParticipant 校验用户或团队是否已报名。
-func (r *ContestRepository) IsParticipant(contestID, userID string, teamID *string) (bool, error) {
-	var cnt int
-	var err error
-
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		err = r.db.QueryRow(`SELECT COUNT(1) FROM contest_participants WHERE contest_id = ? AND team_id = ?`, contestID, strings.TrimSpace(*teamID)).Scan(&cnt)
-	} else {
-		err = r.db.QueryRow(`SELECT COUNT(1) FROM contest_participants WHERE contest_id = ? AND user_id = ?`, contestID, userID).Scan(&cnt)
-	}
-	if err != nil {
-		return false, fmt.Errorf("查询报名状态失败: %w", err)
-	}
-
-	return cnt > 0, nil
-}
-
-// IsTeamMember 校验用户是否属于某团队。
-func (r *ContestRepository) IsTeamMember(teamID, userID string) (bool, error) {
-	var cnt int
-	err := r.db.QueryRow(`SELECT COUNT(1) FROM team_members WHERE team_id = ? AND user_id = ?`, teamID, userID).Scan(&cnt)
-	if err != nil {
-		return false, fmt.Errorf("查询团队成员关系失败: %w", err)
-	}
-	return cnt > 0, nil
-}
-
 // ListContestChallengesForUser 返回赛事题目（user 视角）。
 // current_score 由 service 层根据 solve_count + 动态参数计算并覆盖。
 func (r *ContestRepository) ListContestChallengesForUser(contestID, userID string) ([]*models.ContestChallengeView, error) {
@@ -403,10 +325,14 @@ func (r *ContestRepository) ListContestChallengesForUser(contestID, userID strin
 		           SELECT COUNT(1)
 		           FROM submissions s3
 		           WHERE s3.problem_id = p.id AND s3.contest_id = cc.contest_id
-		             AND s3.is_correct = 1 AND s3.user_id = ?
+		             AND s3.is_correct = 1
+		             AND ((viewer.team_id IS NOT NULL AND s3.team_id = viewer.team_id)
+		               OR (viewer.user_id IS NOT NULL AND s3.team_id IS NULL AND s3.user_id = viewer.user_id))
 		       ) AS my_solve
 		FROM contest_challenges cc
 		JOIN problems p ON p.id = cc.challenge_id
+		LEFT JOIN contest_roster_members roster ON roster.contest_id = cc.contest_id AND roster.user_id = ?
+		LEFT JOIN contest_participants viewer ON viewer.id = roster.participant_id AND viewer.status = 'approved'
 		WHERE cc.contest_id = ?
 		ORDER BY cc.sort_order ASC, p.id ASC
 	`
@@ -762,19 +688,8 @@ func (r *ContestRepository) ListAdminContests(offset, limit int, keyword, visibi
 
 // IsUserContestParticipant 校验用户是否已报名指定赛事（包含团队报名）。
 func (r *ContestRepository) IsUserContestParticipant(contestID, userID string) (bool, error) {
-	var cnt int
-	query := `
-		SELECT COUNT(1)
-		FROM contest_participants cp
-		LEFT JOIN team_members tm ON cp.team_id = tm.team_id
-		WHERE cp.contest_id = ?
-		  AND cp.status = 'approved'
-		  AND (cp.user_id = ? OR tm.user_id = ?)
-	`
-	if err := r.db.QueryRow(query, contestID, userID, userID).Scan(&cnt); err != nil {
-		return false, fmt.Errorf("查询赛事报名状态失败: %w", err)
-	}
-	return cnt > 0, nil
+	scope, err := r.GetApprovedContestScope(contestID, userID)
+	return scope != nil, err
 }
 
 // ListContestParticipants 查询赛事参赛者列表。
