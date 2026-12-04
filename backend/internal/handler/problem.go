@@ -2,6 +2,7 @@ package handler
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -10,31 +11,25 @@ import (
 	"path/filepath"
 	"strings"
 
-	"context"
-	"time"
-
 	"github.com/ctf_exec/backend/internal/config"
 	"github.com/ctf_exec/backend/internal/middleware"
 	minio "github.com/ctf_exec/backend/internal/minio"
 	"github.com/ctf_exec/backend/internal/models"
-	"github.com/ctf_exec/backend/internal/rabbitmq"
 	"github.com/ctf_exec/backend/internal/repository"
+	"github.com/ctf_exec/backend/internal/service"
 	"github.com/ctf_exec/backend/internal/utils"
 	"github.com/gin-gonic/gin"
 )
 
 type ProblemHandler struct {
-	repo             *repository.ProblemRepository
-	contestRepo      *repository.ContestRepository
-	contestAdminRepo repository.ContestAdminRepository
-	taskRepo         *repository.TaskRepository
-	mq               *rabbitmq.Client
-	minioClient      *minio.Client
-	cfg              *config.Config
+	repo        *repository.ProblemRepository
+	problems    *service.ProblemService
+	minioClient *minio.Client
+	cfg         *config.Config
 }
 
-func NewProblemHandler(repo *repository.ProblemRepository, contestRepo *repository.ContestRepository, contestAdminRepo repository.ContestAdminRepository, taskRepo *repository.TaskRepository, mq *rabbitmq.Client, minioClient *minio.Client, cfg *config.Config) *ProblemHandler {
-	return &ProblemHandler{repo: repo, contestRepo: contestRepo, contestAdminRepo: contestAdminRepo, taskRepo: taskRepo, mq: mq, minioClient: minioClient, cfg: cfg}
+func NewProblemHandler(repo *repository.ProblemRepository, problems *service.ProblemService, minioClient *minio.Client, cfg *config.Config) *ProblemHandler {
+	return &ProblemHandler{repo: repo, problems: problems, minioClient: minioClient, cfg: cfg}
 }
 
 func (h *ProblemHandler) CreateProblemDraftGin(c *gin.Context) {
@@ -42,28 +37,12 @@ func (h *ProblemHandler) CreateProblemDraftGin(c *gin.Context) {
 	if !ok {
 		return
 	}
-	role := models.NormalizeRole(claims.Role)
-	if role != models.RoleRoot && role != models.RoleSiteAdmin {
-		writeForbidden(c, "仅 site_admin/root 可创建草稿")
-		return
-	}
-
 	var req models.CreateProblemDraftRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		writeBadRequest(c, "请求体格式错误")
 		return
 	}
-	req.Category = normalizeProblemCategory(req.Category)
-	if req.Category == "" {
-		writeBadRequest(c, "category 不能为空")
-		return
-	}
-	req.Type = normalizeProblemType(req.Type)
-	if req.Type == "" {
-		writeBadRequest(c, "type 仅支持 static/container_web/container_tcp")
-		return
-	}
-	id, err := h.repo.CreateProblemDraft(&req, claims.UserID)
+	id, err := h.problems.CreateDraft(claims.UserID, claims.Role, req)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
@@ -82,32 +61,7 @@ func (h *ProblemHandler) SaveProblemBasicGin(c *gin.Context) {
 		writeBadRequest(c, "请求体格式错误")
 		return
 	}
-	req.Type = normalizeProblemType(req.Type)
-	req.DeployMode = normalizeDeployMode(req.DeployMode)
-	req.Category = normalizeProblemCategory(req.Category)
-	if req.Type == "" || req.DeployMode == "" || req.Category == "" {
-		writeBadRequest(c, "type/deploy_mode 不合法")
-		return
-	}
-	if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Category) == "" || strings.TrimSpace(req.Difficulty) == "" {
-		writeBadRequest(c, "title/category/difficulty 不能为空")
-		return
-	}
-	difficulty := strings.ToLower(strings.TrimSpace(req.Difficulty))
-	rng, ok := models.GetDifficultyRange(difficulty)
-	if !ok {
-		writeBadRequest(c, "difficulty 仅支持 easy/medium/hard/expert")
-		return
-	}
-	req.Difficulty = difficulty
-	if req.PlatformScore < rng.Min || req.PlatformScore > rng.Max {
-		writeBadRequest(c, fmt.Sprintf("platform_score 必须在 [%d,%d] 区间内（难度=%s）", rng.Min, rng.Max, difficulty))
-		return
-	}
-	if len(req.Tags) == 0 && req.Category != "" {
-		req.Tags = []string{req.Category}
-	}
-	if err := h.repo.UpdateProblemBasic(id, &req); err != nil {
+	if err := h.problems.SaveBasic(id, req); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
@@ -125,40 +79,7 @@ func (h *ProblemHandler) SaveProblemFlagGin(c *gin.Context) {
 		writeBadRequest(c, "请求体格式错误")
 		return
 	}
-	req.FlagRule = normalizeFlagRule(req.FlagRule)
-	req.FlagType = normalizeFlagFlagType(req.FlagType)
-	req.FlagInject = normalizeFlagInject(req.FlagInject)
-	if req.FlagRule == "" || req.FlagType == "" || req.FlagInject == "" {
-		writeBadRequest(c, "flag_rule/flag_type/flag_inject 不合法")
-		return
-	}
-	// flag_mode_explain.md Part 4：dynamic 不允许 regex/contains。
-	if req.FlagType == "dynamic" {
-		if req.FlagRule == utils.FlagRuleRegex || req.FlagRule == utils.FlagRuleContains {
-			writeBadRequest(c, "dynamic flag 不支持 regex/contains 规则")
-			return
-		}
-	}
-	flagValue := strings.TrimSpace(req.FlagValue)
-	switch req.FlagType {
-	case "static":
-		if flagValue == "" {
-			writeBadRequest(c, "static flag 必须提供 flag_value")
-			return
-		}
-		// regex/contains 校验 pattern 长度 + 可编译。
-		if req.FlagRule == utils.FlagRuleRegex || req.FlagRule == utils.FlagRuleContains {
-			if err := utils.ValidateFlagPattern(req.FlagRule, flagValue); err != nil {
-				writeBadRequest(c, err.Error())
-				return
-			}
-		}
-		req.FlagValue = flagValue
-	case "dynamic":
-		// dynamic 不在此层提供 flag_value（运行期由实例生成）。
-		req.FlagValue = ""
-	}
-	if err := h.repo.UpsertProblemFlag(id, &req); err != nil {
+	if err := h.problems.SaveFlag(id, req); err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
@@ -176,22 +97,7 @@ func (h *ProblemHandler) SaveProblemContainerGin(c *gin.Context) {
 		writeBadRequest(c, "请求体格式错误")
 		return
 	}
-	if strings.TrimSpace(req.ImageName) == "" {
-		writeBadRequest(c, "image_name 不能为空")
-		return
-	}
-	if req.ChallengePort <= 0 {
-		writeBadRequest(c, "challenge_port 必须大于 0")
-		return
-	}
-	// sidecar 可选：要么两者都给，要么两者都为空。
-	hasSidecarImage := req.SidecarImage != nil && strings.TrimSpace(*req.SidecarImage) != ""
-	hasSidecarPort := req.SidecarPort != nil && *req.SidecarPort > 0
-	if hasSidecarImage != hasSidecarPort {
-		writeBadRequest(c, "sidecar 已默认注入 nginx:alpine，不再接受自定义配置")
-		return
-	}
-	if err := h.repo.UpsertProblemContainer(id, &req); err != nil {
+	if err := h.problems.SaveContainer(id, req); err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
@@ -199,7 +105,7 @@ func (h *ProblemHandler) SaveProblemContainerGin(c *gin.Context) {
 }
 
 func (h *ProblemHandler) GetProblemPublishStatusGin(c *gin.Context) {
-	result, err := h.repo.GetProblemPublishStatus(c.Param("id"))
+	result, err := h.problems.GetPublishStatus(c.Param("id"))
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
@@ -213,9 +119,9 @@ func (h *ProblemHandler) PublishProblemGin(c *gin.Context) {
 		writeBadRequest(c, "无效的题目ID")
 		return
 	}
-	started, startErr := h.repo.StartImageBuildPipelineForProblem(id)
-	if startErr != nil {
-		writeError(c, startErr, http.StatusBadRequest)
+	started, err := h.problems.PublishProblem(id)
+	if err != nil {
+		writeError(c, err, http.StatusBadRequest)
 		return
 	}
 	if started {
@@ -223,10 +129,6 @@ func (h *ProblemHandler) PublishProblemGin(c *gin.Context) {
 			"message": "镜像构建任务已启动，请等待完成后再次点击发布",
 			"status":  "building",
 		})
-		return
-	}
-	if err := h.repo.PublishProblem(id); err != nil {
-		writeError(c, err, http.StatusBadRequest)
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "题目发布成功", "status": "published"})
@@ -555,51 +457,20 @@ func (h *ProblemHandler) StartProblemInstanceGin(c *gin.Context) {
 		writeBadRequest(c, "无效的题目ID")
 		return
 	}
-	if err := h.repo.RequirePracticeProblemAccess(problemID, claims.UserID, true); err != nil {
-		writeError(c, err, http.StatusInternalServerError)
-		return
-	}
-
-	// 1. 并发控制：检查是否有进行中的任务
-	existing, _ := h.taskRepo.GetTaskByUserAndProblem(claims.UserID, problemID)
-	if existing != nil && !models.IsTaskTerminal(existing.Status) {
-		c.JSON(http.StatusOK, models.TaskAcceptedResponse{
-			TaskID:  existing.ID,
-			Status:  existing.Status,
-			Message: "已有进行中的创建任务",
-		})
-		return
-	}
-
-	// 2. 创建任务记录
-	task, err := h.taskRepo.CreateTask(claims.UserID, problemID)
+	result, created, err := h.problems.StartInstance(c.Request.Context(), problemID, claims.UserID)
 	if err != nil {
-		writeError(c, err, http.StatusInternalServerError)
+		status := http.StatusInternalServerError
+		if errors.Is(err, service.ErrProblemQueueUnavailable) {
+			status = http.StatusServiceUnavailable
+		}
+		writeError(c, err, status)
 		return
 	}
-
-	// 3. 发布到 RabbitMQ
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-	defer cancel()
-
-	if err := h.mq.PublishTask(ctx, h.cfg.RabbitMQ.QueueChallenge, map[string]string{
-		"task_id":    task.ID,
-		"user_id":    claims.UserID,
-		"problem_id": problemID,
-	}); err != nil {
-		// MQ 发布失败：标记任务失败，返回错误
-		h.taskRepo.TransitionTask(task.ID, models.TaskStatusFailed,
-			"FAILED", "error", "MQ 发布失败: "+err.Error(),
-			map[string]interface{}{"error_message": "消息队列不可用，请稍后重试"})
-		writeError(c, fmt.Errorf("任务队列繁忙，请稍后重试"), http.StatusServiceUnavailable)
+	if created {
+		c.JSON(http.StatusAccepted, result)
 		return
 	}
-
-	c.JSON(http.StatusAccepted, models.TaskAcceptedResponse{
-		TaskID:  task.ID,
-		Status:  models.TaskStatusPending,
-		Message: "任务已提交，正在等待调度",
-	})
+	c.JSON(http.StatusOK, result)
 }
 
 func (h *ProblemHandler) DestroyProblemInstanceGin(c *gin.Context) {
@@ -746,7 +617,7 @@ func (h *ProblemHandler) GetProblemDetailGin(c *gin.Context) {
 		userID = claims.UserID
 	}
 
-	item, err := h.repo.GetProblemByIDForUser(id, userID)
+	item, err := h.problems.GetProblemDetail(id, userID)
 	if err != nil {
 		writeError(c, err, http.StatusNotFound)
 		return
@@ -923,27 +794,6 @@ func (h *ProblemHandler) ListProblemPrerequisitesGin(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"prerequisites": items})
 }
 
-func normalizeProblemType(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "static", "container_web", "container_tcp":
-		return strings.ToLower(strings.TrimSpace(raw))
-	default:
-		return ""
-	}
-}
-
-func normalizeProblemCategory(raw string) string {
-	v := strings.ToLower(strings.TrimSpace(raw))
-	switch v {
-	case "web", "pwn", "crypto", "reverse", "misc":
-		return v
-	case "rev":
-		return "reverse"
-	default:
-		return ""
-	}
-}
-
 func normalizeAttachmentCategory(raw string) string {
 	v := strings.ToLower(strings.TrimSpace(raw))
 	switch v {
@@ -975,41 +825,6 @@ func resolveAttachmentFSPath(staticRoot, objectKey string) string {
 		return ""
 	}
 	return filepath.Join(staticRoot, cleanKey)
-}
-
-func normalizeDeployMode(raw string) string {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "shared", "per_user":
-		return strings.ToLower(strings.TrimSpace(raw))
-	default:
-		return ""
-	}
-}
-
-func normalizeFlagRule(raw string) string {
-	return utils.NormalizeFlagRule(raw)
-}
-
-func normalizeFlagFlagType(raw string) string {
-	v := strings.ToLower(strings.TrimSpace(raw))
-	if v == "" {
-		return "static"
-	}
-	if v == "static" || v == "dynamic" {
-		return v
-	}
-	return ""
-}
-
-func normalizeFlagInject(raw string) string {
-	v := strings.ToLower(strings.TrimSpace(raw))
-	if v == "" {
-		return "env"
-	}
-	if v == "env" || v == "sidecar" {
-		return v
-	}
-	return ""
 }
 
 func normalizeProblemStatus(raw string) string {

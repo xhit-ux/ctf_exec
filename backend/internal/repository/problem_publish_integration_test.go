@@ -65,4 +65,44 @@ func TestProblemPublishResultSurvivesDraftRemoval(t *testing.T) {
 	if _, err := repo.GetProblemPublishStatus(uuid.NewString()); !errors.Is(err, apperr.ErrNotFound) {
 		t.Fatalf("未知题目不应返回成功发布状态: %v", err)
 	}
+
+	t.Run("并发领取构建任务", func(t *testing.T) {
+		taskID := uuid.NewString()
+		exec(`INSERT INTO image_build_tasks (id, problem_id, file_path, file_size, status, current_step)
+			VALUES (?, ?, 'catalog.tar', 1, 'pending', 'uploaded')`, taskID, source)
+		type outcome struct {
+			claimed bool
+			err     error
+		}
+		start := make(chan struct{})
+		results := make(chan outcome, 12)
+		for range cap(results) {
+			go func() {
+				<-start
+				claimed, err := repo.ClaimImageBuildTask(taskID)
+				results <- outcome{claimed, err}
+			}()
+		}
+		close(start)
+		var claimed int
+		for range cap(results) {
+			result := <-results
+			if result.err != nil {
+				t.Fatal(result.err)
+			}
+			if result.claimed {
+				claimed++
+			}
+		}
+		if claimed != 1 {
+			t.Fatalf("同一构建任务应只领取一次，实际 %d 次", claimed)
+		}
+		var status, step string
+		if err := db.QueryRow(`SELECT status, current_step FROM image_build_tasks WHERE id = ?`, taskID).Scan(&status, &step); err != nil {
+			t.Fatal(err)
+		}
+		if status != "running" || step != "queued" {
+			t.Fatalf("构建任务的持久状态为 %s/%s，预期 running/queued", status, step)
+		}
+	})
 }
