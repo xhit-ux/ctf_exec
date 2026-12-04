@@ -18,6 +18,8 @@ type TeamRepository struct {
 	db *sql.DB
 }
 
+const maxTeamMembers = 5
+
 func NewTeamRepository(db *sql.DB) *TeamRepository {
 	return &TeamRepository{db: db}
 }
@@ -120,7 +122,7 @@ func (r *TeamRepository) GetTeamByID(teamID string) (*models.Team, error) {
 		FROM teams t
 		LEFT JOIN team_members tm ON t.id = tm.team_id
 		LEFT JOIN users u ON tm.user_id = u.id
-		WHERE t.id = ?
+		WHERE t.id = ? AND t.dissolved_at IS NULL
 		GROUP BY t.id
 	`, teamID).Scan(
 		&team.ID, &team.Name, &team.InviteCode, &team.LeaderID,
@@ -183,11 +185,14 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 
 	// 1. 锁定队伍直到成员写入完成，避免并发请求同时使用最后一个名额。
 	var teamID string
-	err = tx.QueryRow("SELECT id FROM teams WHERE invite_code = ? FOR UPDATE", inviteCode).Scan(&teamID)
+	err = tx.QueryRow("SELECT id FROM teams WHERE invite_code = ? AND dissolved_at IS NULL FOR UPDATE", inviteCode).Scan(&teamID)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return apperr.New(apperr.ErrBadRequest, "无效的邀请码")
 		}
+		return err
+	}
+	if err := ensureTeamRosterCanChange(tx, teamID); err != nil {
 		return err
 	}
 
@@ -197,7 +202,7 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 	if err != nil {
 		return err
 	}
-	if memberCount >= 5 {
+	if memberCount >= maxTeamMembers {
 		return apperr.New(apperr.ErrConflict, "队伍已满 (上限 5 人)")
 	}
 
@@ -219,6 +224,16 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 	`, teamID, userID, "member", now)
 	if err != nil {
 		return err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO contest_roster_members (contest_id, user_id, participant_id)
+		SELECT cp.contest_id, ?, cp.id FROM contest_participants cp
+		JOIN contests c ON c.id = cp.contest_id
+		WHERE cp.team_id = ? AND cp.status IN ('pending', 'approved')
+		  AND (c.start_time IS NULL OR c.start_time > CURRENT_TIMESTAMP)
+		  AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP)
+	`, userID, teamID); err != nil {
+		return contestRegistrationError(err)
 	}
 
 	return tx.Commit()
@@ -327,6 +342,7 @@ func (r *TeamRepository) RefreshGlobalTeamLeaderboardSnapshot(snapshotAt time.Ti
 			JOIN team_members tm ON t.id = tm.team_id
 			JOIN users u ON tm.user_id = u.id AND u.is_active = 1
 			JOIN (SELECT @rn := 0) r
+			WHERE t.dissolved_at IS NULL
 			GROUP BY t.id, t.name
 			ORDER BY avg_score DESC, total_score DESC, t.id ASC
 		) ranked
@@ -345,7 +361,11 @@ func (r *TeamRepository) RefreshGlobalTeamLeaderboardSnapshot(snapshotAt time.Ti
 
 // UpdateTeam 更新队伍信息
 func (r *TeamRepository) UpdateTeam(teamID string, name string) error {
-	_, err := r.db.Exec("UPDATE teams SET name = ?, updated_at = ? WHERE id = ?", name, time.Now(), teamID)
+	_, err := r.db.Exec("UPDATE teams SET name = ?, updated_at = ? WHERE id = ? AND dissolved_at IS NULL", name, time.Now(), teamID)
+	var duplicate *mysql.MySQLError
+	if errors.As(err, &duplicate) && duplicate.Number == 1062 {
+		return apperr.New(apperr.ErrConflict, "队伍名称已存在")
+	}
 	return err
 }
 
@@ -356,13 +376,19 @@ func (r *TeamRepository) KickMember(teamID string, userID string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := lockMutableTeamRoster(tx, teamID); err != nil {
+		return err
+	}
 
 	// 1. 检查被踢用户是否在队伍中
 	var memberTeamID string
 	var role string
 	err = tx.QueryRow("SELECT team_id, role_in_team FROM team_members WHERE user_id = ?", userID).Scan(&memberTeamID, &role)
-	if err != nil {
+	if err == sql.ErrNoRows {
 		return apperr.New(apperr.ErrNotFound, "成员不存在或不在队伍中")
+	}
+	if err != nil {
+		return err
 	}
 	if memberTeamID != teamID {
 		return apperr.New(apperr.ErrForbidden, "该成员不属于你的队伍")
@@ -371,9 +397,7 @@ func (r *TeamRepository) KickMember(teamID string, userID string) error {
 		return apperr.New(apperr.ErrBadRequest, "不能踢出队长")
 	}
 
-	// 2. 删除成员记录
-	_, err = tx.Exec("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", teamID, userID)
-	if err != nil {
+	if err := removeTeamMember(tx, teamID, userID); err != nil {
 		return err
 	}
 
@@ -382,27 +406,37 @@ func (r *TeamRepository) KickMember(teamID string, userID string) error {
 
 // LeaveTeam 退出队伍
 func (r *TeamRepository) LeaveTeam(userID string) error {
+	var teamID string
+	err := r.db.QueryRow("SELECT team_id FROM team_members WHERE user_id = ?", userID).Scan(&teamID)
+	if err == sql.ErrNoRows {
+		return apperr.New(apperr.ErrNotFound, "你不在任何队伍中")
+	}
+	if err != nil {
+		return err
+	}
 	tx, err := r.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := lockMutableTeamRoster(tx, teamID); err != nil {
+		return err
+	}
 
-	// 1. 获取队伍信息和角色
-	var teamID string
 	var role string
-	err = tx.QueryRow("SELECT team_id, role_in_team FROM team_members WHERE user_id = ?", userID).Scan(&teamID, &role)
-	if err != nil {
+	err = tx.QueryRow("SELECT role_in_team FROM team_members WHERE team_id = ? AND user_id = ?", teamID, userID).Scan(&role)
+	if err == sql.ErrNoRows {
 		return apperr.New(apperr.ErrNotFound, "你不在任何队伍中")
+	}
+	if err != nil {
+		return err
 	}
 
 	if role == "leader" {
 		return apperr.New(apperr.ErrBadRequest, "队长不能直接退出，请先解散队伍或转让队长")
 	}
 
-	// 2. 删除成员记录
-	_, err = tx.Exec("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", teamID, userID)
-	if err != nil {
+	if err := removeTeamMember(tx, teamID, userID); err != nil {
 		return err
 	}
 
@@ -417,21 +451,103 @@ func (r *TeamRepository) DissolveTeam(userID string) error {
 	}
 	defer tx.Rollback()
 
-	// 1. 验证是否是队长
 	var teamID string
-	var role string
-	err = tx.QueryRow("SELECT team_id, role_in_team FROM team_members WHERE user_id = ?", userID).Scan(&teamID, &role)
-	if err != nil || role != "leader" {
+	err = tx.QueryRow("SELECT id FROM teams WHERE leader_id = ? AND dissolved_at IS NULL FOR UPDATE", userID).Scan(&teamID)
+	if err == sql.ErrNoRows {
 		return apperr.New(apperr.ErrForbidden, "仅队长可以解散队伍")
 	}
-
-	// 先锁定队伍行，由外键级联删除成员。
-	_, err = tx.Exec("DELETE FROM teams WHERE id = ? AND leader_id = ?", teamID, userID)
 	if err != nil {
+		return err
+	}
+	if err := ensureTeamRosterCanChange(tx, teamID); err != nil {
+		return err
+	}
+	// 撤销未开始赛事的报名，保留已经结束的赛事名单和成绩。
+	if _, err := tx.Exec(`
+		DELETE cs FROM contest_scores cs
+		JOIN contests c ON c.id = cs.contest_id
+		WHERE cs.team_id = ? AND cs.score = 0 AND cs.solved_count = 0
+		  AND (c.start_time IS NULL OR c.start_time > CURRENT_TIMESTAMP)
+		  AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP)
+	`, teamID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+		DELETE cp FROM contest_participants cp
+		JOIN contests c ON c.id = cp.contest_id
+		WHERE cp.team_id = ?
+		  AND (c.start_time IS NULL OR c.start_time > CURRENT_TIMESTAMP)
+		  AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP)
+	`, teamID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM team_members WHERE team_id = ?", teamID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE teams SET dissolved_at = CURRENT_TIMESTAMP WHERE id = ?", teamID); err != nil {
 		return err
 	}
 
 	return tx.Commit()
+}
+
+func lockMutableTeamRoster(tx *sql.Tx, teamID string) error {
+	var id string
+	err := tx.QueryRow("SELECT id FROM teams WHERE id = ? AND dissolved_at IS NULL FOR UPDATE", teamID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return apperr.New(apperr.ErrNotFound, "队伍不存在")
+	}
+	if err != nil {
+		return err
+	}
+	return ensureTeamRosterCanChange(tx, teamID)
+}
+
+func ensureTeamRosterCanChange(tx *sql.Tx, teamID string) error {
+	var frozen bool
+	if err := tx.QueryRow(`
+		SELECT EXISTS(SELECT 1 FROM contest_participants cp
+			JOIN contests c ON c.id = cp.contest_id
+			WHERE cp.team_id = ? AND cp.status = 'approved'
+			  AND c.start_time <= CURRENT_TIMESTAMP
+			  AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP))
+	`, teamID).Scan(&frozen); err != nil {
+		return err
+	}
+	if frozen {
+		return apperr.New(apperr.ErrConflict, "队伍正在参加赛事，成员名单已冻结")
+	}
+	return nil
+}
+
+func removeTeamMember(tx *sql.Tx, teamID, userID string) error {
+	var mustKeepMember bool
+	if err := tx.QueryRow(`
+		SELECT COUNT(*) <= 2 AND EXISTS (
+			SELECT 1 FROM contest_participants cp JOIN contests c ON c.id = cp.contest_id
+			WHERE cp.team_id = ? AND cp.status IN ('pending', 'approved')
+			  AND (c.start_time IS NULL OR c.start_time > CURRENT_TIMESTAMP)
+			  AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP)
+		)
+		FROM team_members WHERE team_id = ?
+	`, teamID, teamID).Scan(&mustKeepMember); err != nil {
+		return err
+	}
+	if mustKeepMember {
+		return apperr.New(apperr.ErrConflict, "参赛队伍至少需要 2 人，请先取消赛事报名")
+	}
+	if _, err := tx.Exec("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", teamID, userID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`
+		DELETE roster FROM contest_roster_members roster
+		JOIN contest_participants cp ON cp.id = roster.participant_id
+		JOIN contests c ON c.id = cp.contest_id
+		WHERE cp.team_id = ? AND roster.user_id = ?
+		  AND (c.start_time IS NULL OR c.start_time > CURRENT_TIMESTAMP)
+		  AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP)
+	`, teamID, userID)
+	return err
 }
 
 // GetTeamByUserID 获取用户所属的队伍
@@ -472,6 +588,7 @@ func (r *TeamRepository) GetAllTeams() ([]*models.Team, error) {
 		FROM teams t
 		LEFT JOIN team_members tm ON t.id = tm.team_id
 		LEFT JOIN users u ON tm.user_id = u.id
+		WHERE t.dissolved_at IS NULL
 		GROUP BY t.id
 		ORDER BY total_score DESC, total_solved DESC
 	`

@@ -1,0 +1,35 @@
+services:
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: ${CTF_TEST_DB_PASSWORD:?}
+    ports: ['127.0.0.1::3306']
+    tmpfs: [/var/lib/mysql]
+    volumes:
+      - ../../db/final.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: [CMD-SHELL, 'MYSQL_PWD="$$MYSQL_ROOT_PASSWORD" mysql -h 127.0.0.1 -uroot ctf_exec -e "SELECT 1 FROM users LIMIT 1"']
+      interval: 2s
+      timeout: 3s
+      retries: 50
+
+  redis:
+    image: redis:7-alpine
+    ports: ['127.0.0.1::6379']
+    healthcheck:
+      test: [CMD, redis-cli, ping]
+      interval: 2s
+      timeout: 3s
+      retries: 25
+
+  rabbitmq:
+    image: rabbitmq:4.2-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ctf_test
+      RABBITMQ_DEFAULT_PASS: ${CTF_TEST_MQ_PASSWORD:?}
+    ports: ['127.0.0.1::5672']
+    healthcheck:
+      test: [CMD, rabbitmq-diagnostics, -q, check_port_connectivity]
+      interval: 3s
+      timeout: 5s
+      retries: 40

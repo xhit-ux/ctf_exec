@@ -236,7 +236,7 @@ export default function ContestAdmin() {
       open: true,
       target: item,
       form: {
-        contest_score: item.current_score,
+        contest_score: item.contest_score,
         is_dynamic_score: item.is_dynamic_score,
         initial_score: item.initial_score ?? null,
         min_score: item.min_score ?? null,

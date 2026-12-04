@@ -19,9 +19,9 @@ import (
 )
 
 func TestTeamMembershipConcurrency(t *testing.T) {
-	dsn, err := mysql.ParseDSN(os.Getenv("CTF_TEAM_TEST_MYSQL"))
+	dsn, err := mysql.ParseDSN(os.Getenv("CTF_TEST_MYSQL"))
 	if err != nil || dsn.Net != "tcp" || dsn.DBName != "ctf_exec" {
-		t.Fatal("请配置独立的 MySQL 测试数据库 CTF_TEAM_TEST_MYSQL")
+		t.Fatal("请配置独立的 MySQL 测试数据库 CTF_TEST_MYSQL")
 	}
 	host, _, err := net.SplitHostPort(dsn.Addr)
 	if err != nil || !net.ParseIP(host).IsLoopback() {

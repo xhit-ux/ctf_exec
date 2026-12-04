@@ -22,6 +22,7 @@ export type ContestChallenge = {
   title: string
   category?: string
   difficulty?: string
+  contest_score: number
   current_score: number
   is_dynamic_score: boolean
   initial_score?: number | null

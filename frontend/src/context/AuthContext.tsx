@@ -1,6 +1,6 @@
 import React, { createContext, useEffect, useRef, useState, ReactNode } from 'react'
 import { apiUrl } from '../utils/api'
-import { AUTH_REFRESH_FAILED_EVENT, apiFetch, clearAuthTokens, refreshAccessTokenWithLock, setAuthTokens, shouldPreRefreshBeforeBootstrap } from '../utils/authClient'
+import { AUTH_REFRESH_FAILED_EVENT, REFRESHED_ACCESS_EXPIRES_AT_KEY, apiFetch, clearAuthTokens, refreshAccessTokenWithLock, setAuthTokens, shouldPreRefreshBeforeBootstrap } from '../utils/authClient'
 import { readSafeErrorMessage } from '../utils/error'
 import { publishGlobalHttpError } from '../utils/globalErrorBus'
 import { wsHeartbeat } from '../utils/wsHeartbeat'
@@ -83,10 +83,17 @@ export const AuthProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
       clearAuthState()
       window.location.replace('/login')
     }
+    const onStorageChange = (event: StorageEvent) => {
+      if (event.key === REFRESHED_ACCESS_EXPIRES_AT_KEY && Number(event.newValue) > Date.now()) {
+        wsHeartbeat.reconnectWithCurrentSession()
+      }
+    }
 
     window.addEventListener(AUTH_REFRESH_FAILED_EVENT, onRefreshFailed)
+    window.addEventListener('storage', onStorageChange)
     return () => {
       window.removeEventListener(AUTH_REFRESH_FAILED_EVENT, onRefreshFailed)
+      window.removeEventListener('storage', onStorageChange)
     }
   }, [])
 

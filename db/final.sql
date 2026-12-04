@@ -33,6 +33,7 @@ DROP TABLE IF EXISTS contest_admins;
 DROP TABLE IF EXISTS user_activity_logs;
 DROP TABLE IF EXISTS contest_leaderboards;
 DROP TABLE IF EXISTS contest_scores;
+DROP TABLE IF EXISTS contest_roster_members;
 DROP TABLE IF EXISTS contest_participants;
 DROP TABLE IF EXISTS contest_challenges;
 DROP TABLE IF EXISTS leaderboard_global;
@@ -181,9 +182,11 @@ CREATE TABLE teams (
     created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
                                   ON UPDATE CURRENT_TIMESTAMP,
+    dissolved_at DATETIME     NULL,
+    active_name  VARCHAR(100) GENERATED ALWAYS AS (IF(dissolved_at IS NULL, name, NULL)) STORED,
 
     PRIMARY KEY (id),
-    UNIQUE KEY uniq_teams_name        (name),
+    UNIQUE KEY uniq_teams_name        (active_name),
     UNIQUE KEY uniq_teams_invite_code (invite_code),
 
     FOREIGN KEY fk_teams_leader (leader_id)
@@ -660,7 +663,7 @@ CREATE TABLE contest_challenges (
         OR (
             is_dynamic_score = 1
             AND initial_score  IS NOT NULL AND initial_score  > 0
-            AND min_score      IS NOT NULL AND min_score      > 0
+            AND min_score      IS NOT NULL AND min_score      >= 0
             AND decay_constant IS NOT NULL AND decay_constant > 0
             AND min_score < initial_score
         )
@@ -697,6 +700,16 @@ CREATE TABLE contest_participants (
 
 CREATE UNIQUE INDEX uniq_cp_contest_user ON contest_participants(contest_id, user_id);
 CREATE UNIQUE INDEX uniq_cp_contest_team ON contest_participants(contest_id, team_id);
+
+CREATE TABLE contest_roster_members (
+    contest_id     CHAR(36) NOT NULL,
+    user_id        CHAR(36) NOT NULL,
+    participant_id CHAR(36) NOT NULL,
+
+    PRIMARY KEY (contest_id, user_id),
+    CONSTRAINT fk_roster_contest FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE CASCADE,
+    CONSTRAINT fk_roster_participant FOREIGN KEY (participant_id) REFERENCES contest_participants(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 
 -- ==========================================================
 -- 13. Contest Scores

@@ -831,14 +831,10 @@ func (r *UserRepository) GetContestsParticipatedCount(userID string) (int, error
 	query := `
 		SELECT COUNT(DISTINCT cp.contest_id)
 		FROM contest_participants cp
-		WHERE cp.user_id = ?
-			OR cp.team_id IN (
-				SELECT tm.team_id
-				FROM team_members tm
-				WHERE tm.user_id = ?
-			)
+		JOIN contest_roster_members roster ON roster.participant_id = cp.id
+		WHERE roster.user_id = ? AND cp.status = 'approved'
 	`
-	if err := r.db.QueryRow(query, userID, userID).Scan(&count); err != nil {
+	if err := r.db.QueryRow(query, userID).Scan(&count); err != nil {
 		return 0, fmt.Errorf("查询参与赛事数量失败: %w", err)
 	}
 	return count, nil
