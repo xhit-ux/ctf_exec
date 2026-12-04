@@ -118,6 +118,13 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 			t.Fatalf("任务状态或事件不正确 %+v", got)
 		}
 	}
+	final := extract(query(ownerToken, task.ID, http.StatusOK))
+	if err := tasks.TransitionTask(task.ID, models.TaskStatusStarting, "STATUS", "info", "延迟到达的事件", nil); err == nil {
+		t.Fatal("终态任务不能被延迟事件改回启动状态")
+	}
+	if got := extract(query(ownerToken, task.ID, http.StatusOK)); got.Status != final.Status || len(got.Events) != len(final.Events) {
+		t.Fatalf("终态或事件记录被延迟更新改写 %+v", got)
+	}
 	query("", task.ID, http.StatusUnauthorized)
 	missing := query(ownerToken, uuid.NewString(), http.StatusNotFound)
 	unowned := query(otherToken, task.ID, http.StatusNotFound)
