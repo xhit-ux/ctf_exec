@@ -167,6 +167,11 @@ func (r *ProblemRepository) UnlockHint(userID, hintID string, contestID *string)
 	if !hint.IsVisible {
 		return nil, false, apperr.New(apperr.ErrForbidden, "提示已隐藏")
 	}
+	if contestID == nil || strings.TrimSpace(*contestID) == "" {
+		if err := r.RequirePracticeProblemAccess(hint.ProblemID, userID, true); err != nil {
+			return nil, false, err
+		}
+	}
 
 	var contestArg interface{}
 	if contestID != nil && strings.TrimSpace(*contestID) != "" {
@@ -229,7 +234,7 @@ func (r *ProblemRepository) ListProblemPrerequisites(problemID, userID string) (
 		            ELSE EXISTS(
 		                SELECT 1 FROM submissions s
 		                WHERE s.problem_id = pr.prerequisite_id
-		                  AND s.user_id = ? AND s.is_correct = 1
+		                  AND s.user_id = ? AND s.is_correct = 1 AND s.contest_id IS NULL
 		            )
 		       END AS is_solved
 		FROM problem_prerequisites pr
@@ -252,7 +257,7 @@ func (r *ProblemRepository) ListProblemPrerequisites(problemID, userID string) (
 		ref.IsSolved = solved == 1
 		out = append(out, ref)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // SetProblemPrerequisites 全量替换某题目的前置题目集合。会做循环依赖检测。
@@ -344,9 +349,6 @@ func (r *ProblemRepository) hasPrerequisiteCycle(startID, targetID string) (bool
 // AreAllPrerequisitesSolvedByUser 用于 is_locked 计算：
 // 当前用户是否已通过该题目的全部前置题目（platform scope）。
 func (r *ProblemRepository) AreAllPrerequisitesSolvedByUser(problemID, userID string) (bool, error) {
-	if strings.TrimSpace(userID) == "" {
-		return false, nil
-	}
 	var unsolved int
 	err := r.db.QueryRow(`
 		SELECT COUNT(*) FROM problem_prerequisites pr
@@ -354,11 +356,34 @@ func (r *ProblemRepository) AreAllPrerequisitesSolvedByUser(problemID, userID st
 		  AND NOT EXISTS (
 		      SELECT 1 FROM submissions s
 		      WHERE s.problem_id = pr.prerequisite_id
-		        AND s.user_id = ? AND s.is_correct = 1
+		        AND s.user_id = ? AND s.is_correct = 1 AND s.contest_id IS NULL
 		  )
 	`, strings.TrimSpace(problemID), strings.TrimSpace(userID)).Scan(&unsolved)
 	if err != nil {
 		return false, fmt.Errorf("查询前置完成情况失败: %w", err)
 	}
 	return unsolved == 0, nil
+}
+
+// RequirePracticeProblemAccess 校验练习题发布状态及操作所需的前置题。
+func (r *ProblemRepository) RequirePracticeProblemAccess(problemID, userID string, requirePrerequisites bool) error {
+	var exists bool
+	if err := r.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM problems WHERE id = ? AND status = 'ready')`,
+		problemID).Scan(&exists); err != nil {
+		return fmt.Errorf("查询练习题发布状态失败: %w", err)
+	}
+	if !exists {
+		return apperr.New(apperr.ErrNotFound, "题目不存在")
+	}
+	if !requirePrerequisites {
+		return nil
+	}
+	unlocked, err := r.AreAllPrerequisitesSolvedByUser(problemID, userID)
+	if err != nil {
+		return err
+	}
+	if !unlocked {
+		return apperr.New(apperr.ErrForbidden, "请先完成前置题目")
+	}
+	return nil
 }
