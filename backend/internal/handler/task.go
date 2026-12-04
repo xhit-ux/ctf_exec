@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/ctf_exec/backend/internal/middleware"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/repository"
 	"github.com/gin-gonic/gin"
@@ -22,19 +23,31 @@ func NewTaskHandler(taskRepo *repository.TaskRepository) *TaskHandler {
 // GetTaskStatusGin 获取任务状态（前端轮询）。
 // GET /api/tasks/:id/status
 func (h *TaskHandler) GetTaskStatusGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
 	taskID := strings.TrimSpace(c.Param("id"))
 	if taskID == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "无效的任务ID"})
+		writeBadRequest(c, "无效的任务 ID")
 		return
 	}
 
 	task, err := h.taskRepo.GetTaskByID(taskID)
 	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "任务不存在"})
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	if task == nil || task.UserID != claims.UserID {
+		writeNotFound(c, "任务不存在")
 		return
 	}
 
-	events, _ := h.taskRepo.GetTaskEvents(taskID)
+	events, err := h.taskRepo.GetTaskEvents(taskID)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
 	eventEntries := make([]models.TaskEventLogEntry, 0, len(events))
 	for _, e := range events {
 		eventEntries = append(eventEntries, models.TaskEventLogEntry{
