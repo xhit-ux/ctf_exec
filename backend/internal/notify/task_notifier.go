@@ -2,7 +2,10 @@
 // 独立包，不依赖 repository / middleware / ws，避免循环引用。
 package notify
 
-import "sync"
+import (
+	"slices"
+	"sync"
+)
 
 // TaskStatusEvent 任务状态变更事件。
 type TaskStatusEvent struct {
@@ -47,7 +50,11 @@ func (n *TaskNotifier) Unsubscribe(userID string, ch <-chan TaskStatusEvent) {
 	chs := n.subscribers[userID]
 	for i, c := range chs {
 		if c == ch {
-			n.subscribers[userID] = append(chs[:i], chs[i+1:]...)
+			if len(chs) == 1 {
+				delete(n.subscribers, userID)
+			} else {
+				n.subscribers[userID] = slices.Delete(chs, i, i+1)
+			}
 			close(c)
 			return
 		}
@@ -57,9 +64,8 @@ func (n *TaskNotifier) Unsubscribe(userID string, ch <-chan TaskStatusEvent) {
 // Publish 向指定用户推送事件（非阻塞）。
 func (n *TaskNotifier) Publish(event TaskStatusEvent) {
 	n.mu.RLock()
-	chs := n.subscribers[event.UserID]
-	n.mu.RUnlock()
-	for _, ch := range chs {
+	defer n.mu.RUnlock()
+	for _, ch := range n.subscribers[event.UserID] {
 		select {
 		case ch <- event:
 		default:
