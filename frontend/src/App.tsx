@@ -83,14 +83,7 @@ export default function App() {
         <Routes>
           <Route path="/" element={<MainLayout />}>
             <Route index element={<Index />} />
-            <Route
-              path="problems"
-              element={
-                <RequiresDesktop>
-                  <Problems />
-                </RequiresDesktop>
-              }
-            />
+            <Route path="problems" element={<Problems />} />
             <Route path="problem" element={<LegacyProblemListRedirect />} />
             <Route
               path="problems/new"
@@ -116,9 +109,7 @@ export default function App() {
               path="problems/:problemId"
               element={
                 <ProtectedRoute>
-                  <RequiresDesktop>
-                    <ProblemDetail />
-                  </RequiresDesktop>
+                  <ProblemDetail />
                 </ProtectedRoute>
               }
             />

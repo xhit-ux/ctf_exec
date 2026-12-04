@@ -722,25 +722,6 @@ func (h *ProblemHandler) GetAdminProblemDetailGin(c *gin.Context) {
 	c.JSON(http.StatusOK, item)
 }
 
-func (h *ProblemHandler) GetProblemsGin(c *gin.Context) {
-	if claims, err := middleware.GetClaims(c); err == nil {
-		items, qErr := h.repo.GetProblemsWithStatus(claims.UserID)
-		if qErr != nil {
-			writeInternal(c, "获取题目列表失败")
-			return
-		}
-		c.JSON(http.StatusOK, items)
-		return
-	}
-
-	items, err := h.repo.GetProblems()
-	if err != nil {
-		writeInternal(c, "获取题目列表失败")
-		return
-	}
-	c.JSON(http.StatusOK, items)
-}
-
 func (h *ProblemHandler) GetProblemDetailGin(c *gin.Context) {
 	id := strings.TrimSpace(c.Query("id"))
 	if id == "" {

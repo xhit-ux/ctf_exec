@@ -22,14 +22,6 @@ type ContestListItem = {
   end_time?: string | null
 }
 
-type ProblemListItem = {
-  id: number
-  title: string
-  category: string
-  points: number
-  difficulty: string
-}
-
 type AdminProblemItem = {
   id: string
   title: string
@@ -119,7 +111,7 @@ export default function Admin() {
   const [successHint, setSuccessHint] = useState('')
 
   const [contests, setContests] = useState<ContestListItem[]>([])
-  const [problems, setProblems] = useState<ProblemListItem[]>([])
+  const [problemTotal, setProblemTotal] = useState(0)
 
   const [adminProblems, setAdminProblems] = useState<AdminProblemItem[]>([])
   const [adminProblemKeyword, setAdminProblemKeyword] = useState('')
@@ -184,7 +176,7 @@ export default function Admin() {
             disableAuth: true,
             disableRetry401: true,
           }),
-          apiFetch(apiUrl('/api/problems')),
+          apiFetch(apiUrl('/api/problems?page=1&page_size=1')),
         ])
 
         if (contestRes.status === 401 || problemRes.status === 401) {
@@ -199,11 +191,11 @@ export default function Admin() {
         }
 
         const contestData = await contestRes.json()
-        const problemData = await problemRes.json()
+        const problemData = await problemRes.json() as { total: number }
 
         if (!canceled) {
           setContests(Array.isArray(contestData) ? contestData : [])
-          setProblems(Array.isArray(problemData) ? problemData : [])
+          setProblemTotal(problemData.total)
         }
       } catch (err) {
         if (!canceled) {
@@ -442,11 +434,11 @@ export default function Admin() {
 
   const statCards = useMemo(() => {
     return [
-      { title: '公开题目总数', value: String(problems.length), hint: '题目发布请走独立发布页' },
+      { title: '公开题目总数', value: String(problemTotal), hint: '题目发布请走独立发布页' },
       { title: '近期赛事条目', value: String(contests.length), hint: '含未开始 / 进行中 / 已结束' },
       { title: '当前角色', value: user?.role || '-', hint: isRoot ? 'root 拥有最高权限' : 'site_admin 负责站点管理' },
     ]
-  }, [problems.length, contests.length, user?.role, isRoot])
+  }, [problemTotal, contests.length, user?.role, isRoot])
 
   const deleteProblem = async (problemID: string, title: string) => {
     if (!window.confirm(`确定要删除题目「${title}」吗？此操作不可撤销。`)) return
@@ -556,8 +548,12 @@ export default function Admin() {
     }
   }
 
+  const canUpdateUserStatus = (target: AdminUserListItem) =>
+    target.id !== user?.id && target.role !== 'root' && (isRoot || target.role === 'user')
+
   const updateUserActiveStatus = async (target: AdminUserListItem, nextActive: boolean) => {
     const reason = (statusReasonDraft[target.id] || '').trim()
+    if (!canUpdateUserStatus(target) || !reason) return
 
     setStatusUpdatingUserID(target.id)
     setError('')
@@ -588,16 +584,7 @@ export default function Admin() {
   const updateUserRole = async (target: AdminUserListItem) => {
     const nextRole = roleDraft[target.id] || target.role
     const reason = (roleReasonDraft[target.id] || '').trim()
-
-    if (target.id === user?.id && nextRole !== 'root') {
-      const confirmed = window.confirm('你正在尝试降低自己的 root 权限，这会导致当前账户失去最高权限。确认继续吗？')
-      if (!confirmed) return
-    }
-
-    if (target.role === 'root' && nextRole !== 'root') {
-      const confirmed = window.confirm('你正在降级一个 root 账户。请再次确认该操作。')
-      if (!confirmed) return
-    }
+    if (!isRoot || target.role === 'root' || target.id === user?.id || nextRole === target.role || !reason) return
 
     setUpdatingRoleUserID(target.id)
     setError('')
@@ -873,9 +860,9 @@ export default function Admin() {
                           </td>
                           <td className="px-3 py-3"><span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-semibold ${roleBadgeClass(item.role)}`}>{item.role}</span></td>
                           <td className="px-3 py-3">{item.is_active ? <span className="text-emerald-700">启用</span> : <span className="text-red-700">封禁</span>}</td>
-                          <td className="px-3 py-3"><input value={statusReasonDraft[item.id] || ''} onChange={(e) => setStatusReasonDraft((prev) => ({ ...prev, [item.id]: e.target.value }))} placeholder="可选原因" className="glass-input w-52" /></td>
+                          <td className="px-3 py-3"><input value={statusReasonDraft[item.id] || ''} onChange={(e) => setStatusReasonDraft((prev) => ({ ...prev, [item.id]: e.target.value }))} placeholder="必填原因" disabled={!canUpdateUserStatus(item)} className="glass-input w-52" /></td>
                           <td className="px-3 py-3">
-                            <button onClick={() => updateUserActiveStatus(item, !item.is_active)} disabled={statusUpdatingUserID === item.id} className={`px-3 py-1.5 rounded-md text-xs font-semibold text-white ${item.is_active ? 'bg-red-600 hover:bg-red-700' : 'bg-emerald-600 hover:bg-emerald-700'} disabled:opacity-60`}>
+                            <button onClick={() => updateUserActiveStatus(item, !item.is_active)} disabled={statusUpdatingUserID === item.id || !canUpdateUserStatus(item) || !statusReasonDraft[item.id]?.trim()} className={`px-3 py-1.5 rounded-md text-xs font-semibold text-white ${item.is_active ? 'bg-red-600 hover:bg-red-700' : 'bg-emerald-600 hover:bg-emerald-700'} disabled:opacity-60`}>
                               {statusUpdatingUserID === item.id ? '提交中...' : (item.is_active ? '封禁' : '解封')}
                             </button>
                           </td>
@@ -926,13 +913,14 @@ export default function Admin() {
                           </td>
                           <td className="px-3 py-3"><span className={`inline-flex px-2 py-0.5 rounded-full text-xs font-semibold ${roleBadgeClass(item.role)}`}>{item.role}</span></td>
                           <td className="px-3 py-3">
-                            <select value={roleDraft[item.id] || item.role} onChange={(e) => setRoleDraft((prev) => ({ ...prev, [item.id]: e.target.value }))} className="glass-input !w-auto !py-1">
+                            <select value={roleDraft[item.id] || item.role} onChange={(e) => setRoleDraft((prev) => ({ ...prev, [item.id]: e.target.value }))} disabled={item.role === 'root'} className="glass-input !w-auto !py-1">
+                              {item.role === 'root' && <option value="root">root</option>}
                               <option value="site_admin">site_admin</option>
                               <option value="user">user</option>
                             </select>
                           </td>
-                          <td className="px-3 py-3"><input value={roleReasonDraft[item.id] || ''} onChange={(e) => setRoleReasonDraft((prev) => ({ ...prev, [item.id]: e.target.value }))} placeholder="可选原因" className="glass-input w-52 !py-1" /></td>
-                          <td className="px-3 py-3"><button onClick={() => updateUserRole(item)} disabled={updatingRoleUserID === item.id} className="px-3 py-1.5 rounded-md bg-red-600 text-white text-xs font-semibold hover:bg-red-700 disabled:opacity-60">{updatingRoleUserID === item.id ? '提交中...' : '更新角色'}</button></td>
+                          <td className="px-3 py-3"><input value={roleReasonDraft[item.id] || ''} onChange={(e) => setRoleReasonDraft((prev) => ({ ...prev, [item.id]: e.target.value }))} placeholder="必填原因" disabled={item.role === 'root'} className="glass-input w-52 !py-1" /></td>
+                          <td className="px-3 py-3"><button onClick={() => updateUserRole(item)} disabled={updatingRoleUserID === item.id || item.role === 'root' || !roleDraft[item.id] || roleDraft[item.id] === item.role || !roleReasonDraft[item.id]?.trim()} className="px-3 py-1.5 rounded-md bg-red-600 text-white text-xs font-semibold hover:bg-red-700 disabled:opacity-60">{updatingRoleUserID === item.id ? '提交中...' : '更新角色'}</button></td>
                         </tr>
                       ))}
                     </tbody>

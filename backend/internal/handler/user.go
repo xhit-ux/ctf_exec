@@ -140,7 +140,11 @@ func (h *UserHandler) PatchUserActiveGin(c *gin.Context) {
 		return
 	}
 
-	if err := h.userRepo.UpdateUserActiveStatus(claims.UserID, targetUserID, req.IsActive, req.Reason, realClientIP(c)); err != nil {
+	if req.IsActive == nil {
+		writeBadRequest(c, "缺少用户状态")
+		return
+	}
+	if err := h.userRepo.UpdateUserActiveStatus(claims.UserID, targetUserID, *req.IsActive, req.Reason, realClientIP(c)); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
@@ -151,7 +155,7 @@ func (h *UserHandler) PatchUserActiveGin(c *gin.Context) {
 	}
 
 	statusText := "已封禁"
-	if req.IsActive {
+	if *req.IsActive {
 		statusText = "已解封"
 	}
 

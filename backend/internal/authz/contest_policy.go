@@ -67,15 +67,5 @@ func CanOperateUser(actor, target *models.User) bool {
 		return false
 	}
 
-	targetRole := models.NormalizeRole(target.Role)
-	if targetRole == models.RoleRoot {
-		return false
-	}
-
-	actorRole := models.NormalizeRole(actor.Role)
-	if actorRole == models.RoleRoot {
-		return true
-	}
-
-	return actorRole == models.RoleSiteAdmin && targetRole == models.RoleUser
+	return models.CanManageUserStatus(actor.Role, target.Role)
 }
