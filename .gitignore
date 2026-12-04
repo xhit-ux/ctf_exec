@@ -41,6 +41,7 @@ dist/
 *.tar.gz
 
 # k3s and container related
+/deployments/
 kubeconfig
 kubeconfig.yaml
 *.kubeconfig
