@@ -197,6 +197,7 @@ CREATE TABLE team_members (
     joined_at    DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     PRIMARY KEY (team_id, user_id),
+    UNIQUE KEY uniq_team_member_user (user_id),
 
     FOREIGN KEY fk_team_members_team (team_id)
         REFERENCES teams(id) ON DELETE CASCADE,
