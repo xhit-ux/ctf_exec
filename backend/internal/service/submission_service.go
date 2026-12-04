@@ -92,27 +92,21 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 		}
 	}
 
-	// 按 flag_type/flag_rule 执行判题。
-	// dynamic：取该用户当前实例的 flag_value 即席比对；
-	// static + (exact|case_insensitive)：使用 flag_hash；
-	// static + (regex|contains)：使用 flag_pattern。
-	isCorrect, evalErr := s.evaluateFlagForSubmission(userID, problemMeta, flag)
-	if evalErr != nil {
-		return nil, evalErr
-	}
-
 	var contestScope *models.ContestParticipantScope
-	var contestScore int
-	if contestID != nil && *contestID != "" {
+	if contestID != nil {
 		if s.contestSvc == nil {
 			return nil, apperr.New(apperr.ErrBadRequest, "赛事服务不可用")
 		}
-		scope, score, err := s.contestSvc.ValidateContestSubmission(*contestID, userID, problemID)
+		scope, err := s.contestSvc.ValidateContestSubmission(*contestID, userID, problemID)
 		if err != nil {
 			return nil, err
 		}
 		contestScope = scope
-		contestScore = score
+	}
+
+	isCorrect, evalErr := s.evaluateFlagForSubmission(userID, problemMeta, flag)
+	if evalErr != nil {
+		return nil, evalErr
 	}
 
 	// 创建提交请求
@@ -131,17 +125,10 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 	// 保存提交记录
 	submission, err := s.submissionRepo.CreateSubmission(userID, req, problemMeta.PlatformScore)
 	if err != nil {
-		if errors.Is(err, apperr.ErrConflict) || errors.Is(err, apperr.ErrForbidden) {
+		if errors.Is(err, apperr.ErrConflict) || errors.Is(err, apperr.ErrForbidden) || errors.Is(err, apperr.ErrNotFound) {
 			return nil, err
 		}
 		return nil, apperr.Wrap(apperr.ErrInternal, "保存提交记录失败", err)
-	}
-
-	if isCorrect && contestID != nil {
-		err = s.contestSvc.ApplyContestSolve(*contestID, contestScope, contestScore, time.Now())
-		if err != nil {
-			log.Printf("[submission] 更新赛事榜失败 user_id=%s contest_id=%s problem_id=%s err=%v", userID, *contestID, problemID, err)
-		}
 	}
 
 	// 记录提交频率

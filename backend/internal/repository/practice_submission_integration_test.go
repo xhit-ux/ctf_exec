@@ -46,6 +46,14 @@ func TestPracticeSubmissionAwardsOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := NewSubmissionRepository(db)
+	contests := NewContestRepository(db)
+	if err := contests.JoinContest(contestID, user.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	contestPoints := points
+	if err := contests.AddChallengeToContest(contestID, problemID, &models.ContestChallengeBindRequest{ContestScore: &contestPoints}); err != nil {
+		t.Fatal(err)
+	}
 	contest := models.CreateSubmissionRequest{ProblemID: problemID, ContestID: &contestID, IsCorrect: true}
 	if _, err := repo.CreateSubmission(user.ID, &contest, points); err != nil {
 		t.Fatal(err)

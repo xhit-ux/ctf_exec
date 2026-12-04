@@ -374,12 +374,6 @@ func (r *ContestRepository) IsProblemInContest(contestID string, problemID strin
 	return cnt > 0, nil
 }
 
-// GetContestChallengeScoringConfig 返回赛事题目的完整计分配置。
-// 由 service 层结合 solve_count 计算 current_score。
-func (r *ContestRepository) GetContestChallengeScoringConfig(contestID, problemID string) (*models.ContestChallenge, error) {
-	return readContestChallengeScoringConfig(contestID, problemID, r.db.QueryRow(contestChallengeScoringQuery, contestID, problemID))
-}
-
 const contestChallengeScoringQuery = `
 	SELECT contest_score, is_dynamic_score, initial_score, min_score, decay_constant, sort_order
 	FROM contest_challenges
@@ -432,33 +426,15 @@ const approvedContestSolvesQuery = `
 	GROUP BY cp.id, s.problem_id
 `
 
-// CountContestSolves 统计赛事题目的正式解题主体数。
-func (r *ContestRepository) CountContestSolves(contestID, problemID string) (int, error) {
+const contestSolveCountQuery = `WITH solves AS (` + approvedContestSolvesQuery + `)
+	SELECT COUNT(*) FROM solves WHERE problem_id = ?`
+
+func readContestSolveCount(row *sql.Row) (int, error) {
 	var cnt int
-	err := r.db.QueryRow(`WITH solves AS (`+approvedContestSolvesQuery+`)
-		SELECT COUNT(*) FROM solves WHERE problem_id = ?
-	`, contestID, problemID).Scan(&cnt)
-	if err != nil {
+	if err := row.Scan(&cnt); err != nil {
 		return 0, fmt.Errorf("统计赛事解题数失败: %w", err)
 	}
 	return cnt, nil
-}
-
-// HasSolvedInContest 校验主体在赛事中是否已正确解过该题。
-func (r *ContestRepository) HasSolvedInContest(contestID string, problemID string, userID string, teamID *string) (bool, error) {
-	var cnt int
-	var err error
-
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		err = r.db.QueryRow(`SELECT COUNT(1) FROM submissions WHERE contest_id = ? AND problem_id = ? AND team_id = ? AND is_correct = 1`, contestID, problemID, strings.TrimSpace(*teamID)).Scan(&cnt)
-	} else {
-		err = r.db.QueryRow(`SELECT COUNT(1) FROM submissions WHERE contest_id = ? AND problem_id = ? AND user_id = ? AND is_correct = 1`, contestID, problemID, userID).Scan(&cnt)
-	}
-	if err != nil {
-		return false, fmt.Errorf("查询赛事解题状态失败: %w", err)
-	}
-
-	return cnt > 0, nil
 }
 
 // EnsureContestUserScore 初始化个人赛分数行。
@@ -487,52 +463,6 @@ func (r *ContestRepository) EnsureContestTeamScore(contestID, teamID string) err
 		return fmt.Errorf("初始化赛事团队分数失败: %w", err)
 	}
 	return nil
-}
-
-// UpsertContestUserScore 正确提交后更新个人赛分数并返回最新分数。
-func (r *ContestRepository) UpsertContestUserScore(contestID, userID string, delta int, solveTime time.Time) (int, error) {
-	query := `
-		INSERT INTO contest_scores (id, contest_id, user_id, score, solved_count, last_solve_time, updated_at)
-		VALUES (?, ?, ?, ?, 1, ?, NOW())
-		ON DUPLICATE KEY UPDATE
-			score = score + VALUES(score),
-			solved_count = solved_count + 1,
-			last_solve_time = VALUES(last_solve_time),
-			updated_at = NOW()
-	`
-	if _, err := r.db.Exec(query, uuid.New().String(), contestID, userID, delta, solveTime); err != nil {
-		return 0, fmt.Errorf("更新赛事个人分数失败: %w", err)
-	}
-
-	var latest int
-	if err := r.db.QueryRow(`SELECT score FROM contest_scores WHERE contest_id = ? AND user_id = ?`, contestID, userID).Scan(&latest); err != nil {
-		return 0, fmt.Errorf("查询赛事个人最新分数失败: %w", err)
-	}
-
-	return latest, nil
-}
-
-// UpsertContestTeamScore 正确提交后更新团队赛分数并返回最新分数。
-func (r *ContestRepository) UpsertContestTeamScore(contestID, teamID string, delta int, solveTime time.Time) (int, error) {
-	query := `
-		INSERT INTO contest_scores (id, contest_id, team_id, score, solved_count, last_solve_time, updated_at)
-		VALUES (?, ?, ?, ?, 1, ?, NOW())
-		ON DUPLICATE KEY UPDATE
-			score = score + VALUES(score),
-			solved_count = solved_count + 1,
-			last_solve_time = VALUES(last_solve_time),
-			updated_at = NOW()
-	`
-	if _, err := r.db.Exec(query, uuid.New().String(), contestID, teamID, delta, solveTime); err != nil {
-		return 0, fmt.Errorf("更新赛事团队分数失败: %w", err)
-	}
-
-	var latest int
-	if err := r.db.QueryRow(`SELECT score FROM contest_scores WHERE contest_id = ? AND team_id = ?`, contestID, teamID).Scan(&latest); err != nil {
-		return 0, fmt.Errorf("查询赛事团队最新分数失败: %w", err)
-	}
-
-	return latest, nil
 }
 
 // GetContestScoreboardFromDB 按当前题分汇总所有正式参赛主体的有效解题。

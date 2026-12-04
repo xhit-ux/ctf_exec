@@ -114,7 +114,7 @@ func TestContestVisibility(t *testing.T) {
 	const origin = "http://localhost:5173"
 	router := gin.New()
 	router.Use(middleware.GinCORSMiddleware([]string{origin}))
-	handler := NewContestHandler(contests, users, admins, service.NewContestService(contests, admins, nil))
+	handler := NewContestHandler(contests, users, admins, service.NewContestService(contests, admins))
 	routes := router.Group("/api/contests")
 	routes.Use(middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions))
 	routes.GET("", handler.ListContestsGin)
