@@ -1,7 +1,6 @@
 package service
 
 import (
-	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -126,21 +125,18 @@ func (s *ContestServiceImpl) GetContestChallengesForUser(contestID, userID, user
 		return nil, err
 	}
 	// 对动态计分题目：用 CTFd 公式覆盖 current_score。
-	// repo 阶段返回的 CurrentScore=contest_score（占位），这里精确计算。
 	for _, it := range items {
 		if it == nil {
 			continue
 		}
-		if it.IsDynamicScore && it.InitialScore != nil && it.MinScore != nil && it.DecayConstant != nil {
-			cfg := &models.ContestChallenge{
-				IsDynamicScore: true,
-				ContestScore:   it.CurrentScore,
-				InitialScore:   it.InitialScore,
-				MinScore:       it.MinScore,
-				DecayConstant:  it.DecayConstant,
-			}
-			it.CurrentScore = ComputeContestCurrentScore(cfg, it.SolveCount)
+		cfg := &models.ContestChallenge{
+			IsDynamicScore: it.IsDynamicScore,
+			ContestScore:   it.ContestScore,
+			InitialScore:   it.InitialScore,
+			MinScore:       it.MinScore,
+			DecayConstant:  it.DecayConstant,
 		}
+		it.CurrentScore = ComputeContestCurrentScore(cfg, it.SolveCount)
 	}
 	return items, nil
 }
@@ -154,40 +150,7 @@ func (s *ContestServiceImpl) GetContestScoreboard(contestID, boardType string, l
 		limit = 50
 	}
 
-	if boardType == "team" {
-		if s.leaderboardSvc != nil {
-			redisRows, err := s.leaderboardSvc.GetContestTeamTopN(context.Background(), contestID, int64(limit))
-			if err == nil && len(redisRows) > 0 {
-				result := make([]*models.ContestScoreboardEntry, 0, len(redisRows))
-				for i, row := range redisRows {
-					member := fmt.Sprintf("%v", row.Member)
-					score := int(row.Score)
-					entry := &models.ContestScoreboardEntry{Rank: i + 1, Score: score}
-					entry.TeamID = &member
-					result = append(result, entry)
-				}
-				return result, nil
-			}
-		}
-		return s.contestRepo.GetContestTeamScoreboardFromDB(contestID, limit)
-	}
-
-	if s.leaderboardSvc != nil {
-		redisRows, err := s.leaderboardSvc.GetContestUserTopN(context.Background(), contestID, int64(limit))
-		if err == nil && len(redisRows) > 0 {
-			result := make([]*models.ContestScoreboardEntry, 0, len(redisRows))
-			for i, row := range redisRows {
-				member := fmt.Sprintf("%v", row.Member)
-				score := int(row.Score)
-				entry := &models.ContestScoreboardEntry{Rank: i + 1, Score: score}
-				entry.UserID = &member
-				result = append(result, entry)
-			}
-			return result, nil
-		}
-	}
-
-	return s.contestRepo.GetContestUserScoreboardFromDB(contestID, limit)
+	return s.contestRepo.GetContestScoreboardFromDB(contestID, boardType == "team", limit)
 }
 
 func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID string, problemID string) (*models.ContestParticipantScope, int, error) {
@@ -271,34 +234,7 @@ func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID string,
 // 其中 N 为该题已解题主体数（含本次提交）。
 // 当 is_dynamic_score = false 时，固定返回 contest_score。
 func ComputeContestCurrentScore(cfg *models.ContestChallenge, solveCount int) int {
-	if cfg == nil {
-		return 0
-	}
-	if !cfg.IsDynamicScore {
-		return cfg.ContestScore
-	}
-	if cfg.InitialScore == nil || cfg.MinScore == nil || cfg.DecayConstant == nil {
-		return cfg.ContestScore
-	}
-	if solveCount <= 0 {
-		return *cfg.InitialScore
-	}
-	initial := float64(*cfg.InitialScore)
-	minScore := float64(*cfg.MinScore)
-	decay := float64(*cfg.DecayConstant)
-	if decay <= 0 {
-		return *cfg.InitialScore
-	}
-	n := float64(solveCount)
-	current := (minScore-initial)/(decay*decay)*n*n + initial
-	rounded := int(current) // 向下取整
-	if rounded < *cfg.MinScore {
-		rounded = *cfg.MinScore
-	}
-	if rounded > *cfg.InitialScore {
-		rounded = *cfg.InitialScore
-	}
-	return rounded
+	return cfg.ScoreForSolveCount(solveCount)
 }
 
 func (s *ContestServiceImpl) ApplyContestSolve(contestID string, scope *models.ContestParticipantScope, score int, solvedAt time.Time) error {
