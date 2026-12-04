@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -636,92 +635,67 @@ func (s *AuthServiceImpl) RevokeUserSessions(userID string) error {
 	return nil
 }
 
-// verifyPasswordResetCode 校验密码重置验证码。
-//
-// 防暴力破解：失败计数器与 code key 同生命周期，达到 EmailCfg.VerifyFailLimit 时立即作废
-// code key，要求重新申请。计数器在比较失败「之后」累加，在比较成功后随 code key 一并删除。
+// verifyPasswordResetCode 校验并消费密码重置验证码。
 func (s *AuthServiceImpl) verifyPasswordResetCode(email, rawCode string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	codeKey := cache.GetPasswordResetCodeKey(email)
-	storedHash, err := s.redisClient.Get(ctx, codeKey).Result()
-	if err == redis.Nil {
-		return apperr.New(apperr.ErrBadRequest, "验证码已过期或不存在，请重新获取")
-	}
-	if err != nil {
-		return wrapServiceError("验证码校验失败", err)
-	}
-
-	computedHash := s.hashPasswordResetCode(email, strings.TrimSpace(rawCode))
-	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(computedHash)) != 1 {
-		return s.handleEmailCodeMismatch(ctx, codeKey, cache.GetPasswordResetVerifyFailKey(email))
-	}
-
-	pipe := s.redisClient.Pipeline()
-	pipe.Del(ctx, codeKey)
-	pipe.Del(ctx, cache.GetPasswordResetVerifyFailKey(email))
-	if _, err := pipe.Exec(ctx); err != nil {
-		return wrapServiceError("验证码状态更新失败", err)
-	}
-
-	return nil
+	return s.consumeEmailCode(cache.GetPasswordResetCodeKey(email), cache.GetPasswordResetVerifyFailKey(email),
+		s.hashPasswordResetCode(email, strings.TrimSpace(rawCode)))
 }
 
-// verifyEmailCode 校验注册验证码，与密码重置共享暴力破解防护逻辑。
+// verifyEmailCode 校验并消费注册验证码。
 func (s *AuthServiceImpl) verifyEmailCode(email, rawCode string) error {
+	return s.consumeEmailCode(cache.GetEmailVerifyCodeKey(email), cache.GetEmailVerifyFailKey(email),
+		s.hashEmailCode(email, strings.TrimSpace(rawCode)))
+}
+
+// 在同一条 Redis 命令中完成比较、消费及失败次数限制，避免并发请求重复使用验证码。
+var consumeEmailCodeScript = redis.NewScript(`
+local codeKey, failKey = KEYS[1], KEYS[2]
+local candidate, limit = ARGV[1], tonumber(ARGV[2])
+local stored = redis.call('GET', codeKey)
+local ttl = redis.call('PTTL', codeKey)
+if not stored or ttl <= 0 then
+    return 0
+end
+
+local difference = bit.bxor(#stored, #candidate)
+for index = 1, #candidate do
+    difference = bit.bor(difference, bit.bxor(string.byte(stored, index) or 0, string.byte(candidate, index)))
+end
+if difference == 0 then
+    redis.call('DEL', codeKey, failKey)
+    return 1
+end
+
+local count = redis.call('INCR', failKey)
+if limit > 0 and count >= limit then
+    redis.call('DEL', codeKey, failKey)
+    return 3
+end
+redis.call('PEXPIRE', failKey, ttl)
+return 2
+`)
+
+func (s *AuthServiceImpl) consumeEmailCode(codeKey, failCounterKey, computedHash string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	codeKey := cache.GetEmailVerifyCodeKey(email)
-	storedHash, err := s.redisClient.Get(ctx, codeKey).Result()
-	if err == redis.Nil {
-		return apperr.New(apperr.ErrBadRequest, "验证码已过期或不存在，请重新获取")
-	}
+	result, err := consumeEmailCodeScript.Run(ctx, s.redisClient, []string{codeKey, failCounterKey},
+		computedHash, s.emailCfg.VerifyFailLimit).Int()
 	if err != nil {
 		return wrapServiceError("验证码校验失败", err)
 	}
-
-	computedHash := s.hashEmailCode(email, strings.TrimSpace(rawCode))
-	if subtle.ConstantTimeCompare([]byte(storedHash), []byte(computedHash)) != 1 {
-		return s.handleEmailCodeMismatch(ctx, codeKey, cache.GetEmailVerifyFailKey(email))
-	}
-
-	pipe := s.redisClient.Pipeline()
-	pipe.Del(ctx, codeKey)
-	pipe.Del(ctx, cache.GetEmailVerifyFailKey(email))
-	if _, err := pipe.Exec(ctx); err != nil {
-		return wrapServiceError("验证码状态更新失败", err)
-	}
-
-	return nil
-}
-
-// handleEmailCodeMismatch 在哈希比对失败时累加失败计数，超阈值即作废验证码并返回统一错误。
-//
-// 失败计数 TTL 与验证码 TTL 同步（不超过验证码生命周期），保证计数器随 code 一同消亡。
-func (s *AuthServiceImpl) handleEmailCodeMismatch(ctx context.Context, codeKey, failCounterKey string) error {
-	codeTTL, _ := s.redisClient.TTL(ctx, codeKey).Result()
-	count, err := s.redisClient.Incr(ctx, failCounterKey).Result()
-	if err == nil && count == 1 {
-		expire := codeTTL
-		if expire <= 0 {
-			expire = time.Duration(s.emailCfg.VerificationCodeTTLSeconds) * time.Second
-		}
-		_ = s.redisClient.Expire(ctx, failCounterKey, expire).Err()
-	}
-
-	limit := s.emailCfg.VerifyFailLimit
-	if err == nil && limit > 0 && int(count) >= limit {
-		// 达到阈值：作废验证码并清理计数器，强制用户重新发码。
-		pipe := s.redisClient.Pipeline()
-		pipe.Del(ctx, codeKey)
-		pipe.Del(ctx, failCounterKey)
-		_, _ = pipe.Exec(ctx)
+	switch result {
+	case 0:
+		return apperr.New(apperr.ErrBadRequest, "验证码已过期或不存在，请重新获取")
+	case 1:
+		return nil
+	case 2:
+		return apperr.New(apperr.ErrBadRequest, "邮箱验证码错误")
+	case 3:
 		return apperr.New(apperr.ErrTooManyRequests, "验证码错误次数过多，请重新获取验证码")
+	default:
+		return wrapServiceError("验证码校验失败", fmt.Errorf("无法识别 Redis 返回值 %d", result))
 	}
-
-	return apperr.New(apperr.ErrBadRequest, "邮箱验证码错误")
 }
 
 func (s *AuthServiceImpl) checkPasswordResetDailyLimit(ctx context.Context, email string) error {
