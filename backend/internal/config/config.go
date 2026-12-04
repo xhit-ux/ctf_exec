@@ -641,8 +641,11 @@ func loadUploadConfig() (*UploadConfig, error) {
 
 // loadRateLimitConfig 加载限流配置
 func loadRateLimitConfig() (*RateLimitConfig, error) {
-	limit := getEnvInt("SUBMISSION_RATE_LIMIT", 10)
+	limit := getEnvInt("SUBMISSION_RATE_LIMIT", 20)
 	windowSeconds := getEnvInt("SUBMISSION_RATE_WINDOW_SECONDS", 60)
+	if limit <= 0 || windowSeconds <= 0 {
+		return nil, fmt.Errorf("提交次数和限流窗口必须为正整数")
+	}
 
 	return &RateLimitConfig{
 		SubmissionLimit: limit,
