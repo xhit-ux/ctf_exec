@@ -68,6 +68,15 @@ export type PublishProblemResult = {
   message: string
 }
 
+export async function fetchProblemPublishStatus(problemID: string): Promise<{
+  problem_id: string
+  status: 'published' | 'draft' | 'hidden'
+}> {
+  const response = await apiFetch(apiUrl(`/api/admin/problems/${encodeURIComponent(problemID)}/publish-result`))
+  await mustOK(response, '查询题目发布结果失败')
+  return await response.json()
+}
+
 export type AttachmentUploadResult = {
   id: string
   file_name: string
@@ -235,11 +244,4 @@ export async function publishProblem(problemID: string): Promise<PublishProblemR
     building: false,
     message: body.message || '题目发布成功',
   }
-}
-
-export async function deleteProblemDraft(problemID: string): Promise<void> {
-  const response = await apiFetch(apiUrl(`/api/admin/problems/${problemID}`), {
-    method: 'DELETE',
-  })
-  await mustOK(response, '删除草稿失败')
 }

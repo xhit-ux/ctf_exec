@@ -340,6 +340,7 @@ func main() {
 				adminProblems.POST(":id/attachment", middleware.RequireSiteAdminOrRoot(), probHandler.SaveProblemAttachmentGin)
 				adminProblems.GET(":id/build-task", middleware.RequireSiteAdminOrRoot(), probHandler.GetProblemBuildTaskGin)
 				adminProblems.POST(":id/publish", middleware.RequireSiteAdminOrRoot(), probHandler.PublishProblemGin)
+				adminProblems.GET(":id/publish-result", middleware.RequireSiteAdminOrRoot(), probHandler.GetProblemPublishStatusGin)
 				adminProblems.PATCH(":id/visibility", middleware.RequireSiteAdminOrRoot(), probHandler.ToggleProblemVisibilityGin)
 				adminProblems.DELETE(":id", middleware.RequireSiteAdminOrRoot(), probHandler.DeleteProblemGin)
 				adminProblems.POST(":id/hints", middleware.RequireSiteAdminOrRoot(), probHandler.CreateProblemHintGin)

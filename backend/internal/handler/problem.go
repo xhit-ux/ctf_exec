@@ -198,6 +198,15 @@ func (h *ProblemHandler) SaveProblemContainerGin(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "容器配置保存成功"})
 }
 
+func (h *ProblemHandler) GetProblemPublishStatusGin(c *gin.Context) {
+	result, err := h.repo.GetProblemPublishStatus(c.Param("id"))
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
 func (h *ProblemHandler) PublishProblemGin(c *gin.Context) {
 	id := strings.TrimSpace(c.Param("id"))
 	if id == "" {

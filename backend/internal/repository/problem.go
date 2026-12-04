@@ -1462,6 +1462,22 @@ func (r *ProblemRepository) UpsertProblemContainer(problemID string, req *models
 	return nil
 }
 
+func (r *ProblemRepository) GetProblemPublishStatus(problemID string) (*models.ProblemPublishStatus, error) {
+	var result models.ProblemPublishStatus
+	err := r.db.QueryRow(`
+		SELECT published_problem_id, 'published' FROM problem_publish_receipts WHERE draft_problem_id = ?
+		UNION ALL
+		SELECT id, IF(status = 'ready', 'published', status) FROM problems WHERE id = ?
+	`, problemID, problemID).Scan(&result.ProblemID, &result.Status)
+	if err == sql.ErrNoRows {
+		return nil, apperr.New(apperr.ErrNotFound, "题目或发布记录不存在")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("查询题目发布状态失败: %w", err)
+	}
+	return &result, nil
+}
+
 // PublishProblem 校验并发布题目。校验清单见 v3.0 Part 7.4：
 //  1. title / description / category / difficulty 完整
 //  2. platform_score 落在难度区间
@@ -1555,9 +1571,17 @@ func (r *ProblemRepository) PublishProblem(problemID string) error {
 		return r.publishDraftToSource(detail, strings.TrimSpace(*detail.SourceProblemID))
 	}
 
-	_, err = r.db.Exec(`UPDATE problems SET status = 'ready', updated_at = NOW() WHERE id = ?`, strings.TrimSpace(problemID))
+	res, err := r.db.Exec(`UPDATE problems SET status = 'ready', updated_at = NOW() WHERE id = ?`, strings.TrimSpace(problemID))
 	if err != nil {
 		return fmt.Errorf("发布题目失败: %w", err)
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		_, err = r.GetProblemPublishStatus(problemID)
+		return err
 	}
 	return nil
 }
@@ -1592,11 +1616,18 @@ func (r *ProblemRepository) publishDraftToSource(detail *models.Problem, sourceI
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.Rollback()
+	var draftStatus string
+	err = tx.QueryRow(`SELECT status FROM problems WHERE id = ? FOR UPDATE`, cleanDraftID).Scan(&draftStatus)
+	if err == sql.ErrNoRows {
+		return apperr.New(apperr.ErrNotFound, "草稿不存在")
+	}
+	if err != nil {
+		return fmt.Errorf("锁定发布草稿失败: %w", err)
+	}
+	if draftStatus != "draft" {
+		return apperr.New(apperr.ErrConflict, "只有草稿可发布到源题目")
+	}
 
 	var sourceExists int
 	if err = tx.QueryRow(`SELECT COUNT(1) FROM problems WHERE id = ?`, cleanSourceID).Scan(&sourceExists); err != nil {
@@ -1648,6 +1679,11 @@ func (r *ProblemRepository) publishDraftToSource(detail *models.Problem, sourceI
 		}
 	}
 
+	if _, err = tx.Exec(`
+		INSERT INTO problem_publish_receipts (draft_problem_id, published_problem_id) VALUES (?, ?)
+	`, cleanDraftID, cleanSourceID); err != nil {
+		return fmt.Errorf("保存草稿发布记录失败: %w", err)
+	}
 	if _, err = tx.Exec(`DELETE FROM problems WHERE id = ?`, cleanDraftID); err != nil {
 		return fmt.Errorf("删除草稿失败: %w", err)
 	}
