@@ -59,17 +59,29 @@ func NewProvisionerWorker(
 func (pw *ProvisionerWorker) Start(ctx context.Context) error {
 	log.Printf("[Provisioner:%s] 启动 concurrency=%d timeout=%v", pw.workerID, pw.concurrency, pw.timeout)
 
-	deliveries, err := pw.mq.ConsumeTasks(ctx, pw.cfg.RabbitMQ.QueueChallenge, pw.concurrency)
-	if err != nil {
-		return fmt.Errorf("Provisioner 消费启动失败: %w", err)
+	delay := time.Duration(pw.cfg.RabbitMQ.ReconnectDelay) * time.Second
+	if delay <= 0 {
+		delay = time.Second
 	}
+	for ctx.Err() == nil {
+		deliveries, channel, err := pw.mq.ConsumeTasks(ctx, pw.cfg.RabbitMQ.QueueChallenge, pw.concurrency)
+		if err != nil {
+			log.Printf("[Provisioner:%s] 订阅队列失败: %v", pw.workerID, err)
+		} else {
+			for i := 0; i < pw.concurrency; i++ {
+				pw.wg.Add(1)
+				go pw.workerLoop(ctx, deliveries, i)
+			}
+			pw.wg.Wait()
+			_ = channel.Close()
+		}
 
-	for i := 0; i < pw.concurrency; i++ {
-		pw.wg.Add(1)
-		go pw.workerLoop(ctx, deliveries, i)
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay):
+		}
 	}
-
-	pw.wg.Wait()
 	return nil
 }
 
