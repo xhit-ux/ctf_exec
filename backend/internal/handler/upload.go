@@ -1,6 +1,9 @@
 package handler
 
 import (
+	"errors"
+	"mime/multipart"
+	"net/http"
 	"path/filepath"
 
 	"github.com/ctf_exec/backend/internal/config"
@@ -27,6 +30,30 @@ func NewUploadHandler(userRepo *repository.UserRepository) *UploadHandler {
 	return &UploadHandler{userRepo: userRepo}
 }
 
+func parseUploadForm(c *gin.Context, maxFileBytes int64) bool {
+	const formOverhead = 1 << 20
+	limit := maxFileBytes + formOverhead
+	if maxFileBytes <= 0 || limit < maxFileBytes {
+		writeInternal(c, "上传限制配置无效")
+		return false
+	}
+	if c.Request.ContentLength > limit {
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "上传请求超过大小限制"})
+		return false
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+	if err := c.Request.ParseMultipartForm(min(maxFileBytes, 32<<20)); err != nil {
+		var exceeded *http.MaxBytesError
+		if errors.As(err, &exceeded) || errors.Is(err, multipart.ErrMessageTooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "上传请求超过大小限制"})
+			return false
+		}
+		writeBadRequest(c, "解析表单失败")
+		return false
+	}
+	return true
+}
+
 // UploadAvatarGin Gin 版本的上传用户头像
 func (h *UploadHandler) UploadAvatarGin(c *gin.Context) {
 	// 从 Gin 上下文中获取 claims
@@ -42,8 +69,7 @@ func (h *UploadHandler) UploadAvatarGin(c *gin.Context) {
 	}
 
 	// 解析 multipart form
-	if err := c.Request.ParseMultipartForm(cfg.Upload.MaxImageSize); err != nil {
-		writeBadRequest(c, "解析表单失败")
+	if !parseUploadForm(c, cfg.Upload.MaxImageSize) {
 		return
 	}
 
@@ -106,8 +132,7 @@ func (h *UploadHandler) UploadContestCoverGin(c *gin.Context) {
 	}
 
 	// 解析 multipart form
-	if err := c.Request.ParseMultipartForm(cfg.Upload.MaxImageSize); err != nil {
-		writeBadRequest(c, "解析表单失败")
+	if !parseUploadForm(c, cfg.Upload.MaxImageSize) {
 		return
 	}
 

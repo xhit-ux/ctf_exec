@@ -236,8 +236,7 @@ func (h *ProblemHandler) SaveProblemImageGin(c *gin.Context) {
 		return
 	}
 
-	if err := c.Request.ParseMultipartForm(cfg.Upload.MaxImagePackageSize); err != nil {
-		writeBadRequest(c, "解析表单失败")
+	if !parseUploadForm(c, cfg.Upload.MaxImagePackageSize) {
 		return
 	}
 
@@ -307,8 +306,7 @@ func (h *ProblemHandler) SaveProblemAttachmentGin(c *gin.Context) {
 		return
 	}
 
-	if err := c.Request.ParseMultipartForm(h.cfg.Upload.MaxAttachmentSize); err != nil {
-		writeBadRequest(c, "解析表单失败")
+	if !parseUploadForm(c, h.cfg.Upload.MaxAttachmentSize) {
 		return
 	}
 
