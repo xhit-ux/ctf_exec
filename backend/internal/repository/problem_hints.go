@@ -129,24 +129,41 @@ func (r *ProblemRepository) UpdateHint(hintID string, req *models.UpdateHintRequ
 
 // DeleteHint 删除提示。
 func (r *ProblemRepository) DeleteHint(hintID string) error {
-	res, err := r.db.Exec(`DELETE FROM problem_hints WHERE id = ?`, strings.TrimSpace(hintID))
+	tx, err := r.db.Begin()
 	if err != nil {
+		return fmt.Errorf("开启提示删除事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	hint, err := readProblemHint(tx.QueryRow(problemHintQuery+" FOR UPDATE", strings.TrimSpace(hintID)))
+	if err != nil {
+		return err
+	}
+	var used bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM hint_unlocks WHERE hint_id = ?)`, hint.ID).Scan(&used); err != nil {
+		return fmt.Errorf("查询提示历史失败: %w", err)
+	}
+	if used {
+		return apperr.New(apperr.ErrConflict, "已有用户解锁此提示，可以隐藏提示")
+	}
+	if _, err := tx.Exec(`DELETE FROM problem_hints WHERE id = ?`, hint.ID); err != nil {
 		return fmt.Errorf("删除提示失败: %w", err)
 	}
-	rows, _ := res.RowsAffected()
-	if rows == 0 {
-		return apperr.New(apperr.ErrNotFound, "提示不存在")
-	}
-	return nil
+	return tx.Commit()
 }
+
+const problemHintQuery = `
+	SELECT id, problem_id, content, cost, sort_order, is_visible, created_at
+	FROM problem_hints WHERE id = ?
+`
 
 // GetHint 单条提示查询。
 func (r *ProblemRepository) GetHint(hintID string) (*models.ProblemHint, error) {
+	return readProblemHint(r.db.QueryRow(problemHintQuery, strings.TrimSpace(hintID)))
+}
+
+func readProblemHint(row *sql.Row) (*models.ProblemHint, error) {
 	h := &models.ProblemHint{}
-	err := r.db.QueryRow(`
-		SELECT id, problem_id, content, cost, sort_order, is_visible, created_at
-		FROM problem_hints WHERE id = ?
-	`, strings.TrimSpace(hintID)).Scan(&h.ID, &h.ProblemID, &h.Content, &h.Cost, &h.SortOrder, &h.IsVisible, &h.CreatedAt)
+	err := row.Scan(&h.ID, &h.ProblemID, &h.Content, &h.Cost, &h.SortOrder, &h.IsVisible, &h.CreatedAt)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, apperr.New(apperr.ErrNotFound, "提示不存在")
@@ -160,65 +177,74 @@ func (r *ProblemRepository) GetHint(hintID string) (*models.ProblemHint, error) 
 // 已解锁返回 (hint, false, nil)；新解锁返回 (hint, true, nil)。
 // contestID 为 nil 表示 platform scope。
 func (r *ProblemRepository) UnlockHint(userID, hintID string, contestID *string) (*models.ProblemHint, bool, error) {
-	hint, err := r.GetHint(hintID)
-	if err != nil {
-		return nil, false, err
-	}
-	if !hint.IsVisible {
-		return nil, false, apperr.New(apperr.ErrForbidden, "提示已隐藏")
-	}
-	if contestID == nil || strings.TrimSpace(*contestID) == "" {
-		if err := r.RequirePracticeProblemAccess(hint.ProblemID, userID, true); err != nil {
-			return nil, false, err
-		}
-	}
-
-	var contestArg interface{}
+	userID, hintID = strings.TrimSpace(userID), strings.TrimSpace(hintID)
+	var contestArg any
 	if contestID != nil && strings.TrimSpace(*contestID) != "" {
 		contestArg = strings.TrimSpace(*contestID)
 	} else {
-		contestArg = nil
+		hint, err := r.GetHint(hintID)
+		if err != nil {
+			return nil, false, err
+		}
+		if err := r.RequirePracticeProblemAccess(hint.ProblemID, userID, true); err != nil {
+			return nil, false, err
+		}
 	}
 
 	tx, err := r.db.Begin()
 	if err != nil {
 		return nil, false, fmt.Errorf("开启事务失败: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
-
-	// 已解锁则直接返回。
-	var existsCount int
+	defer tx.Rollback()
 	if contestArg == nil {
-		err = tx.QueryRow(`SELECT COUNT(*) FROM hint_unlocks WHERE user_id = ? AND hint_id = ? AND contest_id IS NULL`,
-			strings.TrimSpace(userID), strings.TrimSpace(hintID)).Scan(&existsCount)
-	} else {
-		err = tx.QueryRow(`SELECT COUNT(*) FROM hint_unlocks WHERE user_id = ? AND hint_id = ? AND contest_id = ?`,
-			strings.TrimSpace(userID), strings.TrimSpace(hintID), contestArg).Scan(&existsCount)
+		if err := lockPracticeUser(tx, userID); err != nil {
+			return nil, false, err
+		}
 	}
+	hint, err := readProblemHint(tx.QueryRow(problemHintQuery+" FOR UPDATE", hintID))
 	if err != nil {
+		return nil, false, err
+	}
+	var originalCost int
+	err = tx.QueryRow(`
+		SELECT cost_at_unlock FROM hint_unlocks
+		WHERE user_id = ? AND hint_id = ? AND contest_id <=> ?
+		ORDER BY unlocked_at, id LIMIT 1
+	`, userID, hintID, contestArg).Scan(&originalCost)
+	if err == nil {
+		hint.IsUnlocked = true
+		hint.Cost = originalCost
+		return hint, false, nil
+	}
+	if err != sql.ErrNoRows {
 		return nil, false, fmt.Errorf("查询解锁状态失败: %w", err)
 	}
-	if existsCount > 0 {
-		_ = tx.Commit()
-		hint.IsUnlocked = true
-		return hint, false, nil
+	if !hint.IsVisible {
+		return nil, false, apperr.New(apperr.ErrForbidden, "提示已隐藏")
+	}
+	cost := hint.Cost
+	if contestArg == nil {
+		solved, err := practiceProblemSolved(tx, userID, hint.ProblemID)
+		if err != nil {
+			return nil, false, err
+		}
+		if solved {
+			cost = 0
+		}
 	}
 
 	id := uuid.New().String()
 	if _, err = tx.Exec(`
 		INSERT INTO hint_unlocks (id, user_id, hint_id, contest_id, cost_at_unlock)
 		VALUES (?, ?, ?, ?, ?)
-	`, id, strings.TrimSpace(userID), strings.TrimSpace(hintID), contestArg, hint.Cost); err != nil {
+	`, id, userID, hintID, contestArg, cost); err != nil {
 		return nil, false, fmt.Errorf("解锁提示失败: %w", err)
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, false, fmt.Errorf("提交事务失败: %w", err)
 	}
 	hint.IsUnlocked = true
+	hint.Cost = cost
 	return hint, true, nil
 }
 

@@ -2,6 +2,7 @@ package repository
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -35,34 +36,37 @@ func (r *SubmissionRepository) CreateSubmission(userID string, req *models.Creat
 		}
 		defer tx.Rollback()
 
-		// 更新用户行会串行化同一用户的练习授分，重复解题时撤销这次更新。
-		result, err := tx.Exec(`
-			UPDATE users SET score = score + ?, solved_count = solved_count + 1, updated_at = NOW()
-			WHERE id = ? AND is_active = 1
-		`, platformScore, userID)
-		if err != nil {
-			return nil, fmt.Errorf("更新练习积分失败: %w", err)
-		}
-		affected, err := result.RowsAffected()
-		if err != nil {
+		if err := lockPracticeUser(tx, userID); err != nil {
 			return nil, err
 		}
-		if affected != 1 {
-			return nil, apperr.New(apperr.ErrForbidden, "当前用户无法提交")
-		}
-
-		var solved bool
-		if err := tx.QueryRow(`
-			SELECT EXISTS(SELECT 1 FROM submissions
-				WHERE user_id = ? AND problem_id = ? AND contest_id IS NULL AND is_correct = 1)
-		`, userID, req.ProblemID).Scan(&solved); err != nil {
-			return nil, fmt.Errorf("查询练习解题记录失败: %w", err)
+		solved, err := practiceProblemSolved(tx, userID, req.ProblemID)
+		if err != nil {
+			return nil, err
 		}
 		if solved {
 			return nil, apperr.New(apperr.ErrConflict, "你已经解决过这个题目了")
 		}
+
+		// 已有重复记录时，每条提示沿用最早一次解锁的价格。
+		var hintCost int
+		if err := tx.QueryRow(`
+			SELECT COALESCE(SUM(cost_at_unlock), 0) FROM (
+				SELECT u.cost_at_unlock,
+				       ROW_NUMBER() OVER (PARTITION BY u.hint_id ORDER BY u.unlocked_at, u.id) AS unlock_order
+				FROM hint_unlocks u JOIN problem_hints h ON h.id = u.hint_id
+				WHERE u.user_id = ? AND h.problem_id = ? AND u.contest_id IS NULL
+			) unlocks WHERE unlock_order = 1
+		`, userID, req.ProblemID).Scan(&hintCost); err != nil {
+			return nil, fmt.Errorf("查询练习提示成本失败: %w", err)
+		}
+		awarded = max(0, platformScore-hintCost)
+		if _, err := tx.Exec(`
+			UPDATE users SET score = score + ?, solved_count = solved_count + 1, updated_at = NOW()
+			WHERE id = ?
+		`, awarded, userID); err != nil {
+			return nil, fmt.Errorf("更新练习积分失败: %w", err)
+		}
 		exec = tx.Exec
-		awarded = platformScore
 	}
 
 	query := `
@@ -93,6 +97,30 @@ func (r *SubmissionRepository) CreateSubmission(userID string, req *models.Creat
 		IPAddress:    normalizeIPAddress(req.IPAddress),
 		CreatedAt:    now,
 	}, nil
+}
+
+func lockPracticeUser(tx *sql.Tx, userID string) error {
+	var id string
+	err := tx.QueryRow("SELECT id FROM users WHERE id = ? AND is_active = 1 FOR UPDATE", userID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return apperr.New(apperr.ErrForbidden, "当前用户无法操作")
+	}
+	if err != nil {
+		return fmt.Errorf("锁定练习用户失败: %w", err)
+	}
+	return nil
+}
+
+func practiceProblemSolved(tx *sql.Tx, userID, problemID string) (bool, error) {
+	var solved bool
+	err := tx.QueryRow(`
+		SELECT EXISTS(SELECT 1 FROM submissions
+			WHERE user_id = ? AND problem_id = ? AND contest_id IS NULL AND is_correct = 1)
+	`, userID, problemID).Scan(&solved)
+	if err != nil {
+		return false, fmt.Errorf("查询练习解题记录失败: %w", err)
+	}
+	return solved, nil
 }
 
 // GetSubmissionsByUserID 获取用户的提交记录
