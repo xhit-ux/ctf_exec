@@ -1,275 +1,194 @@
-import React, { useMemo, useState, useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
+import PageHeader from '../components/common/PageHeader'
+import Pagination from '../components/common/Pagination'
 import ProblemCard from '../components/problem/ProblemCard'
+import { useAuth } from '../context/AuthContext'
 import { apiUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
-import { useAuth } from '../context/AuthContext'
-import PageHeader from '../components/common/PageHeader'
-import { TAB_ACCENT_PALETTE, randomTabAccent, tabAccentStyle } from '../utils/tabAccent'
-import { categoryLabel, normalizeProblemList } from '../utils/problemView'
-import type { ProblemDifficulty, ProblemView } from '../utils/problemView'
+import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
+import { normalizeProblemList } from '../utils/problemView'
+import type { ProblemView } from '../utils/problemView'
 
-const categories = ['all', 'web', 'pwn', 'crypto', 'reverse', 'misc'] as const
+const initialFilters = { q: '', category: '', difficulty: '', type: '', tag: '', solved: '', locked: '', sort: 'newest' }
+const initialPage = { items: [] as ProblemView[], total: 0, page: 1 }
 
 export default function Problems() {
   const { user, isAuthenticated, isLoading: authLoading } = useAuth()
-  const [category, setCategory] = useState<typeof categories[number]>('all')
-  const [difficulty, setDifficulty] = useState<'all' | ProblemDifficulty>('all')
-  const [query, setQuery] = useState('')
-  const [selectedTag, setSelectedTag] = useState<string | null>(null)
-  const [tabAccent, setTabAccent] = useState(TAB_ACCENT_PALETTE[0])
-
-  const [problems, setProblems] = useState<ProblemView[]>([])
+  const [filters, setFilters] = useState(initialFilters)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+  const [catalog, setCatalog] = useState(initialPage)
   const [loading, setLoading] = useState(true)
-  const isProblemPublisher = user?.role === 'root' || user?.role === 'site_admin' || user?.role === 'contest_admin'
-  const publishEntryPath = user?.role === 'contest_admin' ? '/contests' : '/problems/new'
-  const publishEntryLabel = user?.role === 'contest_admin' ? '进入赛事发布空间' : '发布题目'
+  const [error, setError] = useState('')
+  const [reload, setReload] = useState(0)
+  const isPublisher = user?.role === 'root' || user?.role === 'site_admin' || user?.role === 'contest_admin'
 
   useEffect(() => {
     if (authLoading) return
-
-    if (!isAuthenticated) {
-      setProblems([])
-      setLoading(false)
-      return
+    const controller = new AbortController()
+    const params = new URLSearchParams({ page: String(page), page_size: String(pageSize) })
+    for (const [key, value] of Object.entries(filters)) {
+      if (!isAuthenticated && (key === 'solved' || key === 'locked')) continue
+      if (value.trim()) params.set(key, value.trim())
     }
-
     setLoading(true)
-    apiFetch(apiUrl('/api/problems'))
-      .then(async res => {
-        if (!res.ok) throw new Error(res.statusText)
-        return res.json()
-      })
-      .then(data => {
-        setProblems(normalizeProblemList(data))
-        setLoading(false)
-      })
-      .catch(err => {
-        console.error(err)
-        setLoading(false)
-      })
-  }, [isAuthenticated, authLoading])
+    setError('')
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await apiFetch(apiUrl(`/api/problems?${params}`), { signal: controller.signal }, {
+          disableGlobalError: true,
+        })
+        if (!response.ok) throw new Error(await readSafeErrorMessage(response, '加载题目失败'))
+        const data = await response.json() as { items: unknown; total: number; page: number }
+        if (!controller.signal.aborted) {
+          setCatalog({ items: normalizeProblemList(data.items), total: data.total, page: data.page })
+        }
+      } catch (err) {
+        if (!controller.signal.aborted) setError(fromUnknownError(err, '加载题目失败'))
+      } finally {
+        if (!controller.signal.aborted) setLoading(false)
+      }
+    }, 200)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [authLoading, filters, isAuthenticated, page, pageSize, reload])
 
-  const allTags = useMemo(() => {
-    const s = new Set<string>()
-    problems.forEach((p) => {
-      const tags = Array.isArray(p.tags) ? p.tags : []
-      tags.forEach((t) => s.add(t))
-    })
-    return Array.from(s)
-  }, [problems])
-
-  const filtered = useMemo(() => {
-    return problems.filter((p) => {
-      if (category !== 'all' && p.category !== category) return false
-      if (difficulty !== 'all' && p.difficulty !== difficulty) return false
-      const tags = p.tags
-      if (selectedTag && !tags.includes(selectedTag)) return false
-      if (query && !(`${p.title} ${p.description} ${tags.join(' ')}`.toLowerCase().includes(query.toLowerCase()))) return false
-      return true
-    })
-  }, [category, difficulty, query, selectedTag, problems])
-
-  const handleCategoryChange = (nextCategory: typeof categories[number]) => {
-    setCategory(nextCategory)
-    setTabAccent((prev) => randomTabAccent(prev))
+  const changeFilter = (name: keyof typeof initialFilters, value: string) => {
+    setFilters(previous => ({ ...previous, [name]: value }))
+    setPage(1)
   }
-
-  const handleTagToggle = (nextTag: string) => {
-    setSelectedTag((prev) => (prev === nextTag ? null : nextTag))
-    setTabAccent((prev) => randomTabAccent(prev))
-  }
-
-  if (authLoading || loading) return <div className="p-10 text-center font-medium text-gray-600">加载中...</div>
 
   return (
-    <div className="flex flex-col lg:flex-row gap-8 w-full max-w-7xl mx-auto">
-      {/* Main Content Area */}
-      <div className="flex-1 min-w-0">
+    <div className="grid w-full max-w-7xl grid-cols-1 gap-6 lg:grid-cols-[minmax(0,1fr)_18rem]">
+      <div className="lg:col-span-2">
         <PageHeader
           title="题目大厅"
-          subtitle={`当前 ${filtered.length} 题 / 共 ${problems.length} 题`}
-          actions={
-            isAuthenticated && isProblemPublisher ? (
-              <Link
-                to={publishEntryPath}
-                className="btn-secondary"
-                style={{ marginBottom: '20px' }}
-              >
-                {publishEntryLabel}
-              </Link>
-            ) : null
-          }
+          subtitle={authLoading || loading || error ? undefined : `共 ${catalog.total} 题`}
+          actions={isAuthenticated && isPublisher && (
+            <Link className="btn-secondary" to={user?.role === 'contest_admin' ? '/contests' : '/problems/new'}>
+              {user?.role === 'contest_admin' ? '进入赛事发布空间' : '发布题目'}
+            </Link>
+          )}
         />
 
-        {/* Mobile Filter Toggle */}
-        <div className="lg:hidden mb-6 p-5 bg-white rounded-xl shadow-sm border border-amber-100 transition-all">
-          <div className="text-sm font-bold text-gray-800 mb-4 flex items-center gap-2">
-            <svg className="w-4 h-4 text-gray-500" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
-            </svg>
-            快速筛选
+      </div>
+      <div className="row-start-3 min-w-0 lg:col-start-1 lg:row-start-2">
+        {authLoading || loading ? (
+          <p role="status" className="py-10 text-center text-gray-600">正在加载题目</p>
+        ) : error ? (
+          <div role="alert" className="rounded-xl border border-gray-200 bg-white p-6 text-center">
+            <p>{error}</p>
+            <button type="button" className="btn-secondary mt-3" onClick={() => setReload(reload + 1)}>重试</button>
           </div>
-          <div className="space-y-4">
-            <div>
-              <div className="flex flex-wrap gap-2">
-                {categories.map((c) => (
-                  <button
-                    key={c}
-                    onClick={() => handleCategoryChange(c)}
-                    className={`tab-pill text-xs uppercase tracking-wider ${category === c ? 'tab-pill--active' : ''}`}
-                    style={category === c ? tabAccentStyle(tabAccent) : undefined}
-                  >
-                    {c === 'all' ? '全部' : categoryLabel(c)}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="flex gap-3">
-              <select
-                value={difficulty}
-                onChange={(e) => setDifficulty(e.target.value as any)}
-                className="field-select flex-1"
-              >
-                <option value="all">全部难度</option>
-                <option value="简单">简单</option>
-                <option value="中等">中等</option>
-                <option value="困难">困难</option>
-                <option value="专家">专家</option>
-              </select>
-              <input
-                placeholder="搜索题目..."
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                className="field-input flex-2 w-full"
-              />
-            </div>
-          </div>
-        </div>
-
-        {!isAuthenticated ? (
-          <div className="text-center py-20 bg-white rounded-2xl border border-gray-100 shadow-sm">
-            <div className="text-gray-300 mb-3">
-              <svg className="w-16 h-16 mx-auto" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M12 11c.828 0 1.5-.895 1.5-2s-.672-2-1.5-2-1.5.895-1.5 2 .672 2 1.5 2zm0 1.5c-1.657 0-3 1.12-3 2.5V17h6v-2c0-1.38-1.343-2.5-3-2.5z" />
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 7a2 2 0 012-2h12a2 2 0 012 2v10a2 2 0 01-2 2h-4" />
-              </svg>
-            </div>
-            <p className="text-gray-700 text-lg font-semibold">请先登录后查看题目</p>
-            <p className="mt-2 text-gray-500 text-sm">登录后即可浏览题目、查看详情并提交 Flag。</p>
-            <div className="mt-6">
-              <Link
-                to="/login"
-                className="btn-primary"
-              >
-                前往登录
-              </Link>
-            </div>
-          </div>
-        ) : filtered.length === 0 ? (
-          <div className="text-center py-20 bg-white rounded-2xl border border-gray-100 shadow-sm">
-            <div className="text-gray-300 mb-3">
-              <svg className="w-16 h-16 mx-auto" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1} d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
-              </svg>
-            </div>
-            <p className="text-gray-500 text-lg font-medium">没有找到匹配的题目，换个姿势试试？</p>
-          </div>
+        ) : catalog.items.length === 0 ? (
+          <p className="rounded-xl border border-gray-200 bg-white p-8 text-center text-gray-600">没有符合条件的题目</p>
         ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-            {filtered.map((p) => (
-              <Link key={p.id} to={`/problems/${p.id}`} className="h-full block transform transition-transform hover:-translate-y-1 hover:shadow-lg rounded-xl">
-                <ProblemCard p={p} />
-              </Link>
-            ))}
+          <div className="space-y-5">
+            {!isAuthenticated && <p className="text-sm text-gray-600">登录后可查看题面和个人进度。</p>}
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+              {catalog.items.map(problem => (
+                <Link key={problem.id} to={`/problems/${problem.id}`} className="block h-full rounded-xl">
+                  <ProblemCard p={problem} showProgress={isAuthenticated} />
+                </Link>
+              ))}
+            </div>
+            <Pagination
+              page={catalog.page}
+              pageSize={pageSize}
+              total={catalog.total}
+              onPageChange={setPage}
+              onPageSizeChange={setPageSize}
+            />
           </div>
         )}
       </div>
 
-      {/* Desktop Filter Sidebar */}
-      <div className="hidden lg:block w-72 shrink-0">
-        <div className="sticky top-24 bg-white p-6 rounded-2xl shadow-sm border border-amber-100">
-          <div className="flex items-center gap-2 mb-6 text-gray-800">
-            <svg className="w-5 h-5 text-amber-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
-            </svg>
-            <h3 className="text-lg font-bold">题目筛选</h3>
-          </div>
-
-          <div className="space-y-6">
-            <div>
-              <h4 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">方向类别</h4>
-              <div className="flex flex-wrap gap-2">
-                {categories.map((c) => (
-                  <button
-                    key={c}
-                    onClick={() => handleCategoryChange(c)}
-                    className={`tab-pill text-sm ${category === c ? 'tab-pill--active' : ''}`}
-                    style={category === c ? tabAccentStyle(tabAccent) : undefined}
-                  >
-                    {c === 'all' ? '全部领域' : categoryLabel(c).toUpperCase()}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="pt-5 border-t border-gray-100">
-              <h4 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">挑战难度</h4>
-              <div className="relative">
-                <select
-                  value={difficulty}
-                  onChange={(e) => setDifficulty(e.target.value as any)}
-                  className="w-full appearance-none bg-gray-50 border border-gray-200 text-gray-700 py-2.5 px-4 pr-8 rounded-lg outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-shadow"
-                >
-                  <option value="all">所有难度</option>
-                  <option value="简单">简单 (Easy)</option>
-                  <option value="中等">中等 (Medium)</option>
-                  <option value="困难">困难 (Hard)</option>
-                  <option value="专家">专家 (Expert)</option>
+      <aside aria-label="题目筛选" className="row-start-2 lg:col-start-2">
+        <div className="grid grid-cols-2 gap-3 rounded-xl border border-amber-100 bg-white p-4 shadow-sm lg:sticky lg:top-24 lg:grid-cols-1">
+          <label className="col-span-2 text-sm font-medium lg:col-span-1">
+            搜索题目
+            <input
+              className="field-input mt-1"
+              placeholder="名称、描述或标签"
+              maxLength={128}
+              value={filters.q}
+              onChange={event => changeFilter('q', event.target.value)}
+            />
+          </label>
+          <label className="min-w-0 text-sm font-medium">
+            分类
+            <select className="field-select mt-1 w-full" value={filters.category} onChange={event => changeFilter('category', event.target.value)}>
+              <option value="">全部分类</option>
+              <option value="web">Web</option>
+              <option value="pwn">Pwn</option>
+              <option value="crypto">Crypto</option>
+              <option value="reverse">Reverse</option>
+              <option value="misc">Misc</option>
+            </select>
+          </label>
+          <label className="min-w-0 text-sm font-medium">
+            难度
+            <select className="field-select mt-1 w-full" value={filters.difficulty} onChange={event => changeFilter('difficulty', event.target.value)}>
+              <option value="">全部难度</option>
+              <option value="easy">简单</option>
+              <option value="medium">中等</option>
+              <option value="hard">困难</option>
+              <option value="expert">专家</option>
+            </select>
+          </label>
+          <label className="min-w-0 text-sm font-medium">
+            题目类型
+            <select className="field-select mt-1 w-full" value={filters.type} onChange={event => changeFilter('type', event.target.value)}>
+              <option value="">全部类型</option>
+              <option value="static">静态题</option>
+              <option value="container_web">Web 容器题</option>
+              <option value="container_tcp">TCP 容器题</option>
+            </select>
+          </label>
+          <label className="min-w-0 text-sm font-medium">
+            标签
+            <input className="field-input mt-1" placeholder="完整标签" maxLength={64} value={filters.tag}
+              onChange={event => changeFilter('tag', event.target.value)} />
+          </label>
+          {isAuthenticated && (
+            <>
+              <label className="min-w-0 text-sm font-medium">
+                解题
+                <select className="field-select mt-1 w-full" value={filters.solved} onChange={event => changeFilter('solved', event.target.value)}>
+                  <option value="">全部状态</option>
+                  <option value="true">已解</option>
+                  <option value="false">未解</option>
                 </select>
-                <div className="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-gray-500">
-                  <svg className="fill-current h-4 w-4" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><path d="M9.293 12.95l.707.707L15.657 8l-1.414-1.414L10 10.828 5.757 6.586 4.343 8z"/></svg>
-                </div>
-              </div>
-            </div>
-
-            <div className="pt-5 border-t border-gray-100">
-              <h4 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">关键词</h4>
-              <div className="relative">
-                <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                  <svg className="h-4 w-4 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                     <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-                  </svg>
-                </div>
-                <input
-                  placeholder="搜索题目名称、描述、标签"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  className="w-full pl-9 pr-3 py-2.5 bg-gray-50 border border-gray-200 rounded-lg text-sm text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-amber-500 focus:border-amber-500 transition-shadow"
-                />
-              </div>
-            </div>
-
-            {allTags.length > 0 && (
-              <div className="pt-5 border-t border-gray-100">
-                <h4 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">技能标签</h4>
-                <div className="flex flex-wrap gap-2">
-                  {allTags.map((t) => (
-                    <button
-                      key={t}
-                      onClick={() => handleTagToggle(t)}
-                      className={`tab-pill text-xs ${selectedTag === t ? 'tab-pill--active' : ''}`}
-                      style={selectedTag === t ? tabAccentStyle(tabAccent) : undefined}
-                    >
-                      # {t}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
+              </label>
+              <label className="min-w-0 text-sm font-medium">
+                前置题
+                <select className="field-select mt-1 w-full" value={filters.locked} onChange={event => changeFilter('locked', event.target.value)}>
+                  <option value="">全部状态</option>
+                  <option value="false">可作答</option>
+                  <option value="true">待完成前置题</option>
+                </select>
+              </label>
+            </>
+          )}
+          <label className="min-w-0 text-sm font-medium">
+            排序
+            <select className="field-select mt-1 w-full" value={filters.sort} onChange={event => changeFilter('sort', event.target.value)}>
+              <option value="newest">最近发布</option>
+              <option value="score">分值优先</option>
+              <option value="solves">解题人数优先</option>
+            </select>
+          </label>
+          <button type="button" className="btn-secondary self-end" onClick={() => {
+            setFilters(initialFilters)
+            setPage(1)
+          }}>
+            清空筛选
+          </button>
         </div>
-      </div>
+      </aside>
     </div>
   )
 }
