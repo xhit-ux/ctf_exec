@@ -152,7 +152,7 @@ func main() {
 
 	leaderboardService := service.NewLeaderboardService(redisClient.Client, userRepo, teamRepo, cfg)
 	contestService := service.NewContestService(contestRepo, contestAdminRepo, teamRepo, leaderboardService)
-	submissionService := service.NewSubmissionService(subRepo, probRepo, userRepo, contestService, redisClient.Client, cfg.RateLimit.SubmissionLimit, cfg.RateLimit.WindowSeconds)
+	submissionService := service.NewSubmissionService(subRepo, probRepo, contestService, redisClient.Client, cfg.RateLimit.SubmissionLimit, cfg.RateLimit.WindowSeconds)
 	teamService := service.NewTeamService(teamRepo)
 
 	// Handler

@@ -26,7 +26,6 @@ type SubmissionService interface {
 type SubmissionServiceImpl struct {
 	submissionRepo *repository.SubmissionRepository
 	problemRepo    *repository.ProblemRepository
-	userRepo       *repository.UserRepository
 	contestSvc     ContestService
 	redisClient    *redis.Client
 	rateLimit      int
@@ -37,7 +36,6 @@ type SubmissionServiceImpl struct {
 func NewSubmissionService(
 	submissionRepo *repository.SubmissionRepository,
 	problemRepo *repository.ProblemRepository,
-	userRepo *repository.UserRepository,
 	contestSvc ContestService,
 	redisClient *redis.Client,
 	rateLimit int,
@@ -46,7 +44,6 @@ func NewSubmissionService(
 	return &SubmissionServiceImpl{
 		submissionRepo: submissionRepo,
 		problemRepo:    problemRepo,
-		userRepo:       userRepo,
 		contestSvc:     contestSvc,
 		redisClient:    redisClient,
 		rateLimit:      rateLimit,
@@ -58,6 +55,14 @@ func NewSubmissionService(
 func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag string, contestID *string, clientIP string) (*models.Submission, error) {
 	if err := validateSubmissionInput(problemID, flag); err != nil {
 		return nil, err
+	}
+	if contestID != nil {
+		scopeID := strings.TrimSpace(*contestID)
+		if scopeID == "" {
+			contestID = nil
+		} else {
+			contestID = &scopeID
+		}
 	}
 
 	// 检查提交频率限制
@@ -105,16 +110,6 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 		contestScore = score
 	}
 
-	alreadySolved, err := s.submissionRepo.HasCorrectSubmissionByUserProblem(userID, problemID)
-	if err != nil {
-		return nil, apperr.Wrap(apperr.ErrInternal, "查询历史解题记录失败", err)
-	}
-
-	// 非赛事场景：检查是否已经正确提交过该题目
-	if isCorrect && alreadySolved && (contestID == nil || *contestID == "") {
-		return nil, apperr.New(apperr.ErrConflict, "你已经解决过这个题目了")
-	}
-
 	// 创建提交请求
 	req := &models.CreateSubmissionRequest{
 		ProblemID: problemID,
@@ -129,25 +124,18 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 	}
 
 	// 保存提交记录
-	submission, err := s.submissionRepo.CreateSubmission(userID, req)
+	submission, err := s.submissionRepo.CreateSubmission(userID, req, problemMeta.PlatformScore)
 	if err != nil {
+		if errors.Is(err, apperr.ErrConflict) || errors.Is(err, apperr.ErrForbidden) {
+			return nil, err
+		}
 		return nil, apperr.Wrap(apperr.ErrInternal, "保存提交记录失败", err)
 	}
 
-	// 正确提交后仅更新对应维度的分数。
-	if isCorrect {
-		if !alreadySolved && s.userRepo != nil && (contestID == nil || *contestID == "") {
-			err = s.userRepo.IncreaseUserScoreAndSolvedCount(userID, problemMeta.PlatformScore)
-			if err != nil {
-				log.Printf("[submission] 更新全站用户积分失败 user_id=%s points=%d err=%v", userID, problemMeta.PlatformScore, err)
-			}
-		}
-
-		if contestID != nil && *contestID != "" {
-			err = s.contestSvc.ApplyContestSolve(*contestID, contestScope, contestScore, time.Now())
-			if err != nil {
-				log.Printf("[submission] 更新赛事榜失败 user_id=%s contest_id=%s problem_id=%s err=%v", userID, *contestID, problemID, err)
-			}
+	if isCorrect && contestID != nil {
+		err = s.contestSvc.ApplyContestSolve(*contestID, contestScope, contestScore, time.Now())
+		if err != nil {
+			log.Printf("[submission] 更新赛事榜失败 user_id=%s contest_id=%s problem_id=%s err=%v", userID, *contestID, problemID, err)
 		}
 	}
 
