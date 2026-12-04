@@ -10,11 +10,12 @@ import { useContestContext } from './ContestLayout'
 type TeamBasic = {
   id: string
   name: string
+  leader_id: string
 }
 
 export default function ContestOverview() {
   const { contest, refreshAccess } = useContestContext()
-  const { isAuthenticated } = useAuth()
+  const { isAuthenticated, user } = useAuth()
 
   const [team, setTeam] = useState<TeamBasic | null>(null)
   const [joinType, setJoinType] = useState<'user' | 'team'>('user')
@@ -29,9 +30,12 @@ export default function ContestOverview() {
     const start = contest.start_time ? new Date(contest.start_time).getTime() : 0
     const end = contest.end_time ? new Date(contest.end_time).getTime() : Number.MAX_SAFE_INTEGER
     if (now < start) return '未开始'
-    if (now > end) return '已结束'
+    if (now >= end) return '已结束'
     return '进行中'
   }, [contest.end_time, contest.start_time])
+  const registrationClosed = phase === '已结束' || (phase === '进行中' && !!contest.start_time)
+  const needsCaptain = joinType === 'team' && (!team || team.leader_id !== user?.id)
+  const canChangeRegistration = isAuthenticated && !actionLoading && !registrationClosed && !needsCaptain
 
   useEffect(() => {
     let active = true
@@ -148,9 +152,11 @@ export default function ContestOverview() {
         </div>
 
         <div className="flex flex-wrap gap-3">
-          <button type="button" disabled={!isAuthenticated || actionLoading} onClick={handleJoin} className="btn-primary disabled:opacity-50">{actionLoading ? '处理中...' : '报名'}</button>
-          <button type="button" disabled={!isAuthenticated || actionLoading} onClick={handleLeave} className="btn-secondary disabled:opacity-50">退赛</button>
+          <button type="button" disabled={!canChangeRegistration} onClick={handleJoin} className="btn-primary disabled:opacity-50">{actionLoading ? '处理中...' : '报名'}</button>
+          <button type="button" disabled={!canChangeRegistration} onClick={handleLeave} className="btn-secondary disabled:opacity-50">退赛</button>
           {!isAuthenticated && <span className="text-xs text-gray-500">请先登录后报名</span>}
+          {isAuthenticated && registrationClosed && <span className="text-xs text-gray-500">赛事报名和退赛已截止。</span>}
+          {isAuthenticated && !registrationClosed && needsCaptain && <span className="text-xs text-gray-500">团队报名和退赛由队长办理。</span>}
         </div>
 
         {actionError && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-sm text-red-600">{actionError}</div>}

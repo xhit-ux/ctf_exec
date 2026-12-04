@@ -24,15 +24,13 @@ type ContestService interface {
 type ContestServiceImpl struct {
 	contestRepo      *repository.ContestRepository
 	contestAdminRepo repository.ContestAdminRepository
-	teamRepo         *repository.TeamRepository
 	leaderboardSvc   LeaderboardService
 }
 
-func NewContestService(contestRepo *repository.ContestRepository, contestAdminRepo repository.ContestAdminRepository, teamRepo *repository.TeamRepository, leaderboardSvc LeaderboardService) *ContestServiceImpl {
+func NewContestService(contestRepo *repository.ContestRepository, contestAdminRepo repository.ContestAdminRepository, leaderboardSvc LeaderboardService) *ContestServiceImpl {
 	return &ContestServiceImpl{
 		contestRepo:      contestRepo,
 		contestAdminRepo: contestAdminRepo,
-		teamRepo:         teamRepo,
 		leaderboardSvc:   leaderboardSvc,
 	}
 }
@@ -42,63 +40,18 @@ func (s *ContestServiceImpl) GetContestStatus(contest *models.Contest) string {
 	if contest.StartTime != nil && now.Before(*contest.StartTime) {
 		return "upcoming"
 	}
-	if contest.EndTime != nil && now.After(*contest.EndTime) {
+	if contest.EndTime != nil && !now.Before(*contest.EndTime) {
 		return "ended"
 	}
 	return "running"
 }
 
 func (s *ContestServiceImpl) JoinContest(contestID, userID string, teamID *string) error {
-	contest, err := s.contestRepo.GetContestByID(contestID)
-	if err != nil {
-		return err
-	}
-
-	status := s.GetContestStatus(contest)
-	if status == "ended" {
-		return apperr.New(apperr.ErrBadRequest, "赛事已结束，无法报名")
-	}
-
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		normalizedTeamID := strings.TrimSpace(*teamID)
-		member, err := s.contestRepo.IsTeamMember(normalizedTeamID, userID)
-		if err != nil {
-			return err
-		}
-		if !member {
-			return apperr.New(apperr.ErrForbidden, "用户不属于该团队")
-		}
-
-		if err := s.contestRepo.JoinContest(contestID, userID, &normalizedTeamID); err != nil {
-			return err
-		}
-		return s.contestRepo.EnsureContestTeamScore(contestID, normalizedTeamID)
-	}
-
-	if err := s.contestRepo.JoinContest(contestID, userID, nil); err != nil {
-		return err
-	}
-	return s.contestRepo.EnsureContestUserScore(contestID, userID)
+	return s.contestRepo.JoinContest(contestID, userID, teamID)
 }
 
 func (s *ContestServiceImpl) LeaveContest(contestID, userID string, teamID *string) error {
-	if _, err := s.contestRepo.GetContestByID(contestID); err != nil {
-		return err
-	}
-
-	if teamID != nil && strings.TrimSpace(*teamID) != "" {
-		normalizedTeamID := strings.TrimSpace(*teamID)
-		member, err := s.contestRepo.IsTeamMember(normalizedTeamID, userID)
-		if err != nil {
-			return err
-		}
-		if !member {
-			return apperr.New(apperr.ErrForbidden, "用户不属于该团队")
-		}
-		return s.contestRepo.LeaveContest(contestID, userID, &normalizedTeamID)
-	}
-
-	return s.contestRepo.LeaveContest(contestID, userID, nil)
+	return s.contestRepo.LeaveContest(contestID, userID, teamID)
 }
 
 func (s *ContestServiceImpl) GetContestChallengesForUser(contestID, userID, userRole string) ([]*models.ContestChallengeView, error) {
@@ -171,26 +124,12 @@ func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID string,
 		return nil, 0, apperr.New(apperr.ErrBadRequest, "题目不在该赛事中")
 	}
 
-	var scope models.ContestParticipantScope
-	isUserParticipant, err := s.contestRepo.IsParticipant(contestID, userID, nil)
+	scope, err := s.contestRepo.GetApprovedContestScope(contestID, userID)
 	if err != nil {
 		return nil, 0, err
 	}
-	if isUserParticipant {
-		scope.UserID = &userID
-	} else {
-		team, teamErr := s.teamRepo.GetTeamByUserID(userID)
-		if teamErr != nil || team == nil {
-			return nil, 0, apperr.New(apperr.ErrBadRequest, "未报名该赛事")
-		}
-		isTeamParticipant, err := s.contestRepo.IsParticipant(contestID, userID, &team.ID)
-		if err != nil {
-			return nil, 0, err
-		}
-		if !isTeamParticipant {
-			return nil, 0, apperr.New(apperr.ErrBadRequest, "未报名该赛事")
-		}
-		scope.TeamID = &team.ID
+	if scope == nil {
+		return nil, 0, apperr.New(apperr.ErrForbidden, "未报名该赛事")
 	}
 
 	if scope.TeamID != nil {
@@ -222,7 +161,7 @@ func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID string,
 	// 当前提交者也算一次解题，按 v2.1 公式 N=solveCount+1 计入。
 	score := ComputeContestCurrentScore(cfg, solveCount+1)
 
-	return &scope, score, nil
+	return scope, score, nil
 }
 
 // ComputeContestCurrentScore 计算赛事题目的当前分值。
