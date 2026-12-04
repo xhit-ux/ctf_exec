@@ -20,16 +20,18 @@ function normalizeHint(item: unknown): ProblemHint {
   }
 }
 
-export async function listProblemHints(problemID: string): Promise<ProblemHint[]> {
-  const res = await apiFetch(apiUrl(`/api/problems/${encodeURIComponent(problemID)}/hints`))
+export async function listProblemHints(problemID: string, contestID: string): Promise<ProblemHint[]> {
+  const query = new URLSearchParams({ contest_id: contestID })
+  const res = await apiFetch(apiUrl(`/api/problems/${encodeURIComponent(problemID)}/hints?${query}`))
   await ensureOk(res, '获取提示列表失败')
   const data = await res.json()
-  if (!Array.isArray(data)) return []
-  return data.map(normalizeHint)
+  if (!Array.isArray(data.hints)) return []
+  return data.hints.map(normalizeHint)
 }
 
-export async function unlockProblemHint(hintID: string): Promise<ProblemHint> {
-  const res = await apiFetch(apiUrl(`/api/problems/hints/${encodeURIComponent(hintID)}/unlock`), {
+export async function unlockProblemHint(hintID: string, contestID?: string): Promise<ProblemHint> {
+  const query = contestID ? `?${new URLSearchParams({ contest_id: contestID })}` : ''
+  const res = await apiFetch(apiUrl(`/api/problems/hints/${encodeURIComponent(hintID)}/unlock${query}`), {
     method: 'POST',
   })
   await ensureOk(res, '解锁提示失败')
