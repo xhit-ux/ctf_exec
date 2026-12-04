@@ -29,3 +29,9 @@ func IsValidRole(role string) bool {
 		return false
 	}
 }
+
+// CanManageUserStatus 判断操作者是否可以封禁或恢复目标角色。
+func CanManageUserStatus(actorRole, targetRole string) bool {
+	actorRole, targetRole = NormalizeRole(actorRole), NormalizeRole(targetRole)
+	return targetRole != RoleRoot && (actorRole == RoleRoot || (actorRole == RoleSiteAdmin && targetRole == RoleUser))
+}

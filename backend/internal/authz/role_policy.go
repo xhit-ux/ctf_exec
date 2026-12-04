@@ -33,6 +33,9 @@ func CanPatchUserRole(actorUserID, targetUserID, actorRole, targetRole string) e
 	if !models.IsValidRole(normalizedTargetRole) {
 		return apperr.New(apperr.ErrBadRequest, "非法角色变更")
 	}
+	if normalizedTargetRole == models.RoleContestAdmin {
+		return apperr.New(apperr.ErrBadRequest, "赛事管理员应通过赛事授权配置")
+	}
 
 	// root 账号保持唯一：禁止将其他用户提升为 root。
 	if actorUserID != targetUserID && normalizedTargetRole == models.RoleRoot {
