@@ -17,12 +17,23 @@ import (
 // ListProblemHints 列出某题目的所有提示。
 // userID 非空时同时回填 is_unlocked；contestID 为 nil 表示 platform scope。
 func (r *ProblemRepository) ListProblemHints(problemID, userID string, contestID *string) ([]*models.ProblemHint, error) {
+	problemID, userID = strings.TrimSpace(problemID), strings.TrimSpace(userID)
+	var participantID string
+	if contestID != nil && strings.TrimSpace(*contestID) != "" {
+		var err error
+		participantID, err = getContestHintParticipant(r.db.QueryRow, strings.TrimSpace(*contestID), problemID, userID, false)
+		if err != nil {
+			return nil, err
+		}
+	} else if err := r.RequirePracticeProblemAccess(problemID, userID, false); err != nil {
+		return nil, err
+	}
 	rows, err := r.db.Query(`
 		SELECT id, problem_id, content, cost, sort_order, is_visible, created_at
 		FROM problem_hints
 		WHERE problem_id = ?
 		ORDER BY sort_order ASC, created_at ASC
-	`, strings.TrimSpace(problemID))
+	`, problemID)
 	if err != nil {
 		return nil, fmt.Errorf("查询提示列表失败: %w", err)
 	}
@@ -37,8 +48,11 @@ func (r *ProblemRepository) ListProblemHints(problemID, userID string, contestID
 		hints = append(hints, h)
 	}
 
-	if strings.TrimSpace(userID) != "" && len(hints) > 0 {
-		unlocked, err := r.loadHintUnlocks(userID, problemID, contestID)
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取提示列表失败: %w", err)
+	}
+	if userID != "" && len(hints) > 0 {
+		unlocked, err := r.loadHintUnlocks(userID, problemID, participantID)
 		if err != nil {
 			return nil, err
 		}
@@ -48,30 +62,39 @@ func (r *ProblemRepository) ListProblemHints(problemID, userID string, contestID
 			}
 		}
 	}
-	return hints, nil
+	visible := hints[:0]
+	for _, hint := range hints {
+		if !hint.IsVisible && !hint.IsUnlocked {
+			continue
+		}
+		if !hint.IsUnlocked {
+			hint.Content = ""
+		}
+		visible = append(visible, hint)
+	}
+	return visible, nil
 }
 
-// loadHintUnlocks 取该用户在指定 scope 下已解锁的 hint id 集合。
-// platform scope: contest_id IS NULL；contest scope: contest_id = ?。
-func (r *ProblemRepository) loadHintUnlocks(userID, problemID string, contestID *string) (map[string]struct{}, error) {
+func (r *ProblemRepository) loadHintUnlocks(userID, problemID, participantID string) (map[string]struct{}, error) {
 	var (
 		rows *sql.Rows
 		err  error
 	)
-	if contestID == nil || strings.TrimSpace(*contestID) == "" {
+	if participantID == "" {
 		rows, err = r.db.Query(`
 			SELECT u.hint_id
 			FROM hint_unlocks u
 			JOIN problem_hints h ON h.id = u.hint_id
 			WHERE u.user_id = ? AND u.contest_id IS NULL AND h.problem_id = ?
-		`, strings.TrimSpace(userID), strings.TrimSpace(problemID))
+		`, userID, problemID)
 	} else {
 		rows, err = r.db.Query(`
 			SELECT u.hint_id
 			FROM hint_unlocks u
 			JOIN problem_hints h ON h.id = u.hint_id
-			WHERE u.user_id = ? AND u.contest_id = ? AND h.problem_id = ?
-		`, strings.TrimSpace(userID), strings.TrimSpace(*contestID), strings.TrimSpace(problemID))
+			JOIN contest_roster_members roster ON roster.contest_id = u.contest_id AND roster.user_id = u.user_id
+			WHERE roster.participant_id = ? AND h.problem_id = ?
+		`, participantID, problemID)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("查询已解锁提示失败: %w", err)
@@ -86,7 +109,34 @@ func (r *ProblemRepository) loadHintUnlocks(userID, problemID string, contestID 
 		}
 		out[hid] = struct{}{}
 	}
-	return out, nil
+	return out, rows.Err()
+}
+
+func getContestHintParticipant(queryRow func(string, ...any) *sql.Row, contestID, problemID, userID string, lock bool) (string, error) {
+	if userID == "" {
+		return "", apperr.New(apperr.ErrUnauthorized, "请先登录")
+	}
+	query := `
+		SELECT cp.id ` + approvedContestRosterQuery + ` AND roster.contest_id = ?
+		AND EXISTS (
+			SELECT 1 FROM contests c
+			JOIN contest_challenges ch ON ch.contest_id = c.id AND ch.challenge_id = ?
+			JOIN problems p ON p.id = ch.challenge_id AND p.status = 'ready'
+			WHERE c.id = roster.contest_id AND (c.start_time IS NULL OR c.start_time <= CURRENT_TIMESTAMP)
+			AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP)
+		)
+	`
+	if lock {
+		query += " FOR UPDATE OF cp"
+	}
+	var participantID string
+	if err := queryRow(query, userID, contestID, problemID).Scan(&participantID); err != nil {
+		if err == sql.ErrNoRows {
+			return "", apperr.New(apperr.ErrForbidden, "当前无权访问该赛事题目的提示")
+		}
+		return "", fmt.Errorf("查询提示的赛事资格失败: %w", err)
+	}
+	return participantID, nil
 }
 
 // CreateHint 创建提示。
@@ -178,15 +228,17 @@ func readProblemHint(row *sql.Row) (*models.ProblemHint, error) {
 // contestID 为 nil 表示 platform scope。
 func (r *ProblemRepository) UnlockHint(userID, hintID string, contestID *string) (*models.ProblemHint, bool, error) {
 	userID, hintID = strings.TrimSpace(userID), strings.TrimSpace(hintID)
+	initialHint, err := r.GetHint(hintID)
+	if err != nil {
+		return nil, false, err
+	}
 	var contestArg any
+	var contestKey string
 	if contestID != nil && strings.TrimSpace(*contestID) != "" {
-		contestArg = strings.TrimSpace(*contestID)
+		contestKey = strings.TrimSpace(*contestID)
+		contestArg = contestKey
 	} else {
-		hint, err := r.GetHint(hintID)
-		if err != nil {
-			return nil, false, err
-		}
-		if err := r.RequirePracticeProblemAccess(hint.ProblemID, userID, true); err != nil {
+		if err := r.RequirePracticeProblemAccess(initialHint.ProblemID, userID, true); err != nil {
 			return nil, false, err
 		}
 	}
@@ -196,8 +248,14 @@ func (r *ProblemRepository) UnlockHint(userID, hintID string, contestID *string)
 		return nil, false, fmt.Errorf("开启事务失败: %w", err)
 	}
 	defer tx.Rollback()
+	var participantID string
 	if contestArg == nil {
 		if err := lockPracticeUser(tx, userID); err != nil {
+			return nil, false, err
+		}
+	} else {
+		participantID, err = getContestHintParticipant(tx.QueryRow, contestKey, initialHint.ProblemID, userID, true)
+		if err != nil {
 			return nil, false, err
 		}
 	}
@@ -205,12 +263,23 @@ func (r *ProblemRepository) UnlockHint(userID, hintID string, contestID *string)
 	if err != nil {
 		return nil, false, err
 	}
+	if hint.ProblemID != initialHint.ProblemID {
+		return nil, false, apperr.New(apperr.ErrConflict, "提示归属已变更，请刷新题目")
+	}
 	var originalCost int
-	err = tx.QueryRow(`
-		SELECT cost_at_unlock FROM hint_unlocks
-		WHERE user_id = ? AND hint_id = ? AND contest_id <=> ?
-		ORDER BY unlocked_at, id LIMIT 1
-	`, userID, hintID, contestArg).Scan(&originalCost)
+	if participantID == "" {
+		err = tx.QueryRow(`
+			SELECT cost_at_unlock FROM hint_unlocks WHERE user_id = ? AND hint_id = ? AND contest_id IS NULL
+			ORDER BY unlocked_at, id LIMIT 1
+		`, userID, hintID).Scan(&originalCost)
+	} else {
+		err = tx.QueryRow(`
+			SELECT u.cost_at_unlock FROM hint_unlocks u
+			JOIN contest_roster_members roster ON roster.contest_id = u.contest_id AND roster.user_id = u.user_id
+			WHERE roster.participant_id = ? AND u.hint_id = ?
+			ORDER BY u.unlocked_at, u.id LIMIT 1 FOR UPDATE OF u
+		`, participantID, hintID).Scan(&originalCost)
+	}
 	if err == nil {
 		hint.IsUnlocked = true
 		hint.Cost = originalCost
