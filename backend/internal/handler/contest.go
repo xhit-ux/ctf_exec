@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/authz"
 	"github.com/ctf_exec/backend/internal/middleware"
 	"github.com/ctf_exec/backend/internal/models"
@@ -28,46 +27,50 @@ func NewContestHandler(repo *repository.ContestRepository, userRepo *repository.
 }
 
 func (h *ContestHandler) ListContestsGin(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
 	limit, err := parseLimitParam(c, "limit", 20, 200)
 	if err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
 
-	contests, err := h.repo.ListContests(limit)
+	page, err := parseLimitParam(c, "page", 1, 100000)
+	if err != nil {
+		writeError(c, err, http.StatusBadRequest)
+		return
+	}
+	status := strings.TrimSpace(c.Query("status"))
+	switch status {
+	case "", "upcoming", "running", "ended":
+	default:
+		writeBadRequest(c, "赛事状态无效")
+		return
+	}
+	userID, role := contestViewer(c)
+	contests, err := h.repo.ListContestViews(userID, role, strings.TrimSpace(c.Query("keyword")), status, (page-1)*limit, limit+1)
 	if err != nil {
 		writeInternal(c, "获取赛事列表失败")
 		return
 	}
 
+	c.Header("X-Has-More", "false")
+	if len(contests) > limit {
+		contests = contests[:limit]
+		c.Header("X-Has-More", "true")
+	}
 	c.JSON(http.StatusOK, contests)
 }
 
 func (h *ContestHandler) GetContestDetailGin(c *gin.Context) {
-	contestID := c.Param("id")
-	if contestID == "" {
-		writeBadRequest(c, "缺少赛事ID")
+	contest, ok := h.contestView(c)
+	if !ok {
 		return
 	}
-
-	contest, err := h.repo.GetContestByID(contestID)
-	if err != nil {
-		if !errors.Is(err, apperr.ErrNotFound) {
-			writeInternal(c, "获取赛事详情失败")
-			return
-		}
-		writeError(c, err, http.StatusInternalServerError)
+	if contest.Visibility == "private" && !contest.CanReadRestricted() {
+		writeForbidden(c, "无权访问该私有赛事")
 		return
 	}
-
-	if strings.EqualFold(contest.Visibility, "private") {
-		if !h.canAccessPrivateContest(c, contestID) {
-			writeForbidden(c, "无权访问该私有赛事")
-			return
-		}
-	}
-
-	c.JSON(http.StatusOK, contest)
+	c.JSON(http.StatusOK, contest.PublicView())
 }
 
 func (h *ContestHandler) CreateContestGin(c *gin.Context) {
@@ -243,9 +246,16 @@ func (h *ContestHandler) JoinContestGin(c *gin.Context) {
 		return
 	}
 
-	contestID := c.Param("id")
-	if strings.TrimSpace(contestID) == "" {
-		writeBadRequest(c, "缺少赛事ID")
+	contest, ok := h.contestView(c)
+	if !ok {
+		return
+	}
+	if contest.IsParticipant {
+		writeConflict(c, "已获得该赛事参赛资格")
+		return
+	}
+	if contest.Visibility != "public" {
+		writeForbidden(c, "该赛事需获得参赛授权")
 		return
 	}
 
@@ -255,7 +265,7 @@ func (h *ContestHandler) JoinContestGin(c *gin.Context) {
 		return
 	}
 
-	if err := h.svc.JoinContest(contestID, claims.UserID, req.TeamID); err != nil {
+	if err := h.svc.JoinContest(contest.ID, claims.UserID, req.TeamID); err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
@@ -269,19 +279,13 @@ func (h *ContestHandler) LeaveContestGin(c *gin.Context) {
 		return
 	}
 
-	contestID := c.Param("id")
-	if strings.TrimSpace(contestID) == "" {
-		writeBadRequest(c, "缺少赛事ID")
-		return
-	}
-
 	var req models.LeaveContestRequest
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeBadRequest(c, "请求体格式错误")
 		return
 	}
 
-	if err := h.svc.LeaveContest(contestID, claims.UserID, req.TeamID); err != nil {
+	if err := h.svc.LeaveContest(c.Param("id"), claims.UserID, req.TeamID); err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
@@ -295,13 +299,16 @@ func (h *ContestHandler) GetContestChallengesGin(c *gin.Context) {
 		return
 	}
 
-	contestID := c.Param("id")
-	if strings.TrimSpace(contestID) == "" {
-		writeBadRequest(c, "缺少赛事ID")
+	contest, ok := h.contestView(c)
+	if !ok {
+		return
+	}
+	if !contest.CanReadRestricted() || (contest.AdminRole == "" && h.svc.GetContestStatus(&contest.Contest) != "running") {
+		writeForbidden(c, "当前无权查看赛事题目")
 		return
 	}
 
-	items, err := h.svc.GetContestChallengesForUser(contestID, claims.UserID, claims.Role)
+	items, err := h.svc.GetContestChallengesForUser(contest.ID, claims.UserID, claims.Role)
 	if err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
@@ -311,9 +318,12 @@ func (h *ContestHandler) GetContestChallengesGin(c *gin.Context) {
 }
 
 func (h *ContestHandler) GetContestScoreboardGin(c *gin.Context) {
-	contestID := c.Param("id")
-	if strings.TrimSpace(contestID) == "" {
-		writeBadRequest(c, "缺少赛事ID")
+	contest, ok := h.contestView(c)
+	if !ok {
+		return
+	}
+	if contest.Visibility != "public" && !contest.CanReadRestricted() {
+		writeForbidden(c, "当前无权查看赛事榜单")
 		return
 	}
 
@@ -333,17 +343,7 @@ func (h *ContestHandler) GetContestScoreboardGin(c *gin.Context) {
 		limit = parsed
 	}
 
-	contest, err := h.repo.GetContestByID(contestID)
-	if err != nil {
-		writeError(c, err, http.StatusInternalServerError)
-		return
-	}
-	if strings.EqualFold(contest.Visibility, "private") && !h.canAccessPrivateContest(c, contestID) {
-		writeForbidden(c, "无权访问该私有赛事")
-		return
-	}
-
-	items, err := h.svc.GetContestScoreboard(contestID, boardType, limit)
+	items, err := h.svc.GetContestScoreboard(contest.ID, boardType, limit)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
@@ -354,14 +354,12 @@ func (h *ContestHandler) GetContestScoreboardGin(c *gin.Context) {
 
 // GetContestParticipantsGin 查询赛事参赛者列表（已报名用户或赛事管理员可查看）。
 func (h *ContestHandler) GetContestParticipantsGin(c *gin.Context) {
-	claims, ok := middleware.MustGetClaims(c)
+	contest, ok := h.contestView(c)
 	if !ok {
 		return
 	}
-
-	contestID := strings.TrimSpace(c.Param("id"))
-	if contestID == "" {
-		writeBadRequest(c, "缺少赛事ID")
+	if !contest.CanReadRestricted() {
+		writeForbidden(c, "未报名该赛事或无管理权限")
 		return
 	}
 
@@ -371,18 +369,8 @@ func (h *ContestHandler) GetContestParticipantsGin(c *gin.Context) {
 		return
 	}
 
-	allowed, err := h.canAccessContestMemberData(claims.UserID, claims.Role, contestID)
-	if err != nil {
-		writeError(c, err, http.StatusInternalServerError)
-		return
-	}
-	if !allowed {
-		writeForbidden(c, "未报名该赛事或无管理权限")
-		return
-	}
-
 	offset := (page - 1) * pageSize
-	items, total, err := h.repo.ListContestParticipants(contestID, offset, pageSize)
+	items, total, err := h.repo.ListContestParticipants(contest.ID, offset, pageSize)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
@@ -409,9 +397,12 @@ func (h *ContestHandler) GetContestMySubmissionsGin(c *gin.Context) {
 		return
 	}
 
-	contestID := strings.TrimSpace(c.Param("id"))
-	if contestID == "" {
-		writeBadRequest(c, "缺少赛事ID")
+	contest, ok := h.contestView(c)
+	if !ok {
+		return
+	}
+	if !contest.CanReadRestricted() {
+		writeForbidden(c, "未报名该赛事或无管理权限")
 		return
 	}
 
@@ -421,18 +412,8 @@ func (h *ContestHandler) GetContestMySubmissionsGin(c *gin.Context) {
 		return
 	}
 
-	allowed, err := h.canAccessContestMemberData(claims.UserID, claims.Role, contestID)
-	if err != nil {
-		writeError(c, err, http.StatusInternalServerError)
-		return
-	}
-	if !allowed {
-		writeForbidden(c, "未报名该赛事或无管理权限")
-		return
-	}
-
 	offset := (page - 1) * pageSize
-	items, total, err := h.repo.ListContestMySubmissions(contestID, claims.UserID, offset, pageSize)
+	items, total, err := h.repo.ListContestMySubmissions(contest.ID, claims.UserID, offset, pageSize)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
@@ -667,42 +648,26 @@ func (h *ContestHandler) ensureCanEditContestProblems(c *gin.Context) bool {
 	return true
 }
 
-func (h *ContestHandler) canAccessPrivateContest(c *gin.Context, contestID string) bool {
+func contestViewer(c *gin.Context) (string, string) {
 	claims, err := middleware.GetClaims(c)
 	if err != nil {
-		return false
+		return "", ""
 	}
-
-	user, err := h.userRepo.GetUserByID(claims.UserID)
-	if err != nil {
-		return false
-	}
-
-	ok, err := authz.CanManageContest(user, contestID, h.contestAdminRepo)
-	if err != nil {
-		return false
-	}
-
-	return ok
+	return claims.UserID, claims.Role
 }
 
-func (h *ContestHandler) canAccessContestMemberData(userID, role, contestID string) (bool, error) {
-	if strings.TrimSpace(userID) == "" {
-		return false, nil
+func (h *ContestHandler) contestView(c *gin.Context) (*models.ContestView, bool) {
+	c.Header("Cache-Control", "no-store")
+	contestID := strings.TrimSpace(c.Param("id"))
+	if contestID == "" {
+		writeBadRequest(c, "缺少赛事ID")
+		return nil, false
 	}
-
-	participant, err := h.repo.IsUserContestParticipant(contestID, userID)
+	userID, role := contestViewer(c)
+	view, err := h.repo.GetContestView(contestID, userID, role)
 	if err != nil {
-		return false, err
+		writeError(c, err, http.StatusInternalServerError)
+		return nil, false
 	}
-	if participant {
-		return true, nil
-	}
-
-	allowed, err := authz.CanViewContestAdmin(&models.User{ID: userID, Role: role}, contestID, h.contestAdminRepo)
-	if err != nil {
-		return false, err
-	}
-
-	return allowed, nil
+	return view, true
 }
