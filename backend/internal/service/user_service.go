@@ -1,7 +1,6 @@
 package service
 
 import (
-	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/repository"
 )
@@ -53,25 +52,6 @@ func (s *UserServiceImpl) GetCurrentUser(userID string) (*models.User, error) {
 
 // UpdateProfile 更新用户资料
 func (s *UserServiceImpl) UpdateProfile(userID string, req *models.UpdateProfileRequest) error {
-	// 检查邮箱是否已被其他用户使用
-	if req.Email != "" {
-		exists, err := s.userRepo.UserExistsByEmail(req.Email)
-		if err != nil {
-			return wrapServiceError("检查邮箱失败", err)
-		}
-		if exists {
-			// 需要检查是否是当前用户自己的邮箱
-			user, err := s.userRepo.GetUserByID(userID)
-			if err != nil {
-				return wrapServiceError("获取用户信息失败", err)
-			}
-			if user.Email != req.Email {
-				return apperr.New(apperr.ErrConflict, "邮箱已被其他用户使用")
-			}
-		}
-	}
-
-	// 更新用户资料
 	err := s.userRepo.UpdateProfile(userID, req)
 	if err != nil {
 		return wrapServiceError("更新用户资料失败", err)
