@@ -125,17 +125,19 @@ function PrerequisitesSection({ items }: { items: ProblemPrerequisiteRef[] }) {
 
 function HintSection({
   hints,
+  practiceSolved,
   onUnlock,
   pending,
 }: {
   hints: ProblemHint[]
+  practiceSolved: boolean
   onUnlock: (hintID: string) => void
   pending: string | null
 }) {
   if (!hints || hints.length === 0) return null
   return (
     <div className="bg-white p-4 rounded-xl shadow-sm">
-      <h4 className="font-medium mb-3">提示（解锁后扣除积分）</h4>
+      <h4 className="font-medium mb-3">提示</h4>
       <ul className="space-y-2">
         {hints.map((hint, idx) => (
           <li
@@ -145,7 +147,11 @@ function HintSection({
             <div className="flex items-center justify-between gap-3">
               <div className="text-sm text-gray-700">
                 提示 {idx + 1}
-                <span className="ml-2 text-xs text-gray-500">扣 {hint.cost} 分</span>
+                {!hint.is_unlocked && (
+                  <span className="ml-2 text-xs text-gray-500">
+                    {practiceSolved || hint.cost === 0 ? '免费查看' : `成本 ${hint.cost} 分`}
+                  </span>
+                )}
               </div>
               {hint.is_unlocked ? (
                 <span className="text-xs px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -364,6 +370,7 @@ export default function ProblemDetail() {
               : new Date().toISOString(),
         }
         setSubmissions((s) => [record, ...s])
+        if (isCorrect) setProblem((current) => current && { ...current, is_solved: true })
         setMsg(isCorrect ? '提交成功，Flag 正确！' : '提交已记录，Flag 错误')
       } else if (response.status === 401) {
         return
@@ -499,6 +506,10 @@ export default function ProblemDetail() {
 
   const handleUnlockHint = async (hintID: string) => {
     if (!hintID || pendingHint) return
+    const hint = hints.find((item) => item.id === hintID)
+    if (!hint) return
+    if (!contestID && !problem?.is_solved && hint.cost > 0 &&
+      !window.confirm(`该提示成本 ${hint.cost} 分，将从本题首次解题积分中扣除。确认解锁？`)) return
     setPendingHint(hintID)
     try {
       const updated = await unlockProblemHint(hintID)
@@ -639,7 +650,12 @@ export default function ProblemDetail() {
           )}
 
           {hints.length > 0 && (
-            <HintSection hints={hints} onUnlock={handleUnlockHint} pending={pendingHint} />
+            <HintSection
+              hints={hints}
+              practiceSolved={!contestID && Boolean(problem.is_solved)}
+              onUnlock={handleUnlockHint}
+              pending={pendingHint}
+            />
           )}
 
           {problem.attachment && (
