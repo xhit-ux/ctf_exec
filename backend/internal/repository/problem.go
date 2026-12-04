@@ -355,7 +355,8 @@ func (r *ProblemRepository) getProblemByID(id, userID string) (*models.Problem, 
 	// is_solved / is_locked（仅有 userID 时计算）。
 	if userID != "" {
 		var solved int
-		_ = r.db.QueryRow(`SELECT COUNT(*) FROM submissions WHERE problem_id = ? AND user_id = ? AND is_correct = 1`,
+		_ = r.db.QueryRow(`SELECT COUNT(*) FROM submissions
+			WHERE problem_id = ? AND user_id = ? AND is_correct = 1 AND contest_id IS NULL`,
 			p.ID, userID).Scan(&solved)
 		p.IsSolved = solved > 0
 
