@@ -768,7 +768,7 @@ func (h *UserHandler) GetFollowingGin(c *gin.Context) {
 	})
 }
 
-// GetMutualFollowingGin 获取共同关注列表（登录后可用）。
+// GetMutualFollowingGin 获取本人互关或两名用户共同关注的列表。
 func (h *UserHandler) GetMutualFollowingGin(c *gin.Context) {
 	claims, ok := middleware.MustGetClaims(c)
 	if !ok {

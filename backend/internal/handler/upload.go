@@ -4,6 +4,7 @@ import (
 	"errors"
 	"mime/multipart"
 	"net/http"
+	"path"
 	"path/filepath"
 
 	"github.com/ctf_exec/backend/internal/config"
@@ -97,13 +98,10 @@ func (h *UploadHandler) UploadAvatarGin(c *gin.Context) {
 		return
 	}
 
-	// 修正存储路径：移除 ../ 前缀点（如果有）
-	if len(filePath) >= 3 && filePath[:3] == "../" {
-		filePath = filePath[3:]
-	}
+	avatarURL := path.Join("/static/avatars", claims.UserID, filepath.Base(filePath))
 
 	// 更新数据库中的头像 URL
-	if err := h.userRepo.UpdateAvatarURL(claims.UserID, filePath); err != nil {
+	if err := h.userRepo.UpdateAvatarURL(claims.UserID, avatarURL); err != nil {
 		// 如果数据库更新失败，尝试删除已上传的文件
 		utils.DeleteFile(filePath)
 		writeError(c, err, 500)
@@ -113,7 +111,7 @@ func (h *UploadHandler) UploadAvatarGin(c *gin.Context) {
 	// 返回成功响应
 	c.JSON(200, gin.H{
 		"message":    "头像上传成功",
-		"avatar_url": filePath,
+		"avatar_url": avatarURL,
 	})
 }
 

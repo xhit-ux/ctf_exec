@@ -122,8 +122,7 @@ export const FollowList: React.FC<FollowListProps> = ({ type }) => {
         item.username === target.username 
           ? { 
               ...item, 
-              is_following: isFollowing,
-              is_followed_by: isFollowing ? true : item.is_followed_by
+              is_following: isFollowing
             } 
           : item
       )
