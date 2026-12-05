@@ -651,20 +651,21 @@ func (r *UserRepository) UpdateAvatarURL(userID, avatarURL string) error {
 	return nil
 }
 
+func validProfileLink(value string) bool {
+	link, err := url.ParseRequestURI(value)
+	return err == nil && (link.Scheme == "https" || link.Scheme == "http") && link.Hostname() != "" && link.User == nil
+}
+
 // UpdateProfile 更新用户信息
 func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileRequest) error {
 	websiteURL := strings.TrimSpace(req.WebsiteURL)
-	if websiteURL != "" {
-		if _, err := url.ParseRequestURI(websiteURL); err != nil {
-			return apperr.New(apperr.ErrBadRequest, "个人网站 URL 格式不正确")
-		}
+	if websiteURL != "" && !validProfileLink(websiteURL) {
+		return apperr.New(apperr.ErrBadRequest, "个人网站须使用有效的 HTTP 或 HTTPS 地址")
 	}
 
 	githubURL := strings.TrimSpace(req.GithubURL)
-	if githubURL != "" {
-		if _, err := url.ParseRequestURI(githubURL); err != nil {
-			return apperr.New(apperr.ErrBadRequest, "GitHub URL 格式不正确")
-		}
+	if githubURL != "" && !validProfileLink(githubURL) {
+		return apperr.New(apperr.ErrBadRequest, "GitHub 链接须使用有效的 HTTP 或 HTTPS 地址")
 	}
 
 	if len(req.Bio) > 500 {
@@ -687,8 +688,8 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 		if strings.TrimSpace(link.Label) == "" || strings.TrimSpace(link.URL) == "" {
 			return apperr.New(apperr.ErrBadRequest, "社交链接的标签和 URL 不能为空")
 		}
-		if _, err := url.ParseRequestURI(strings.TrimSpace(link.URL)); err != nil {
-			return apperr.New(apperr.ErrBadRequest, "社交链接 URL 格式不正确")
+		if !validProfileLink(strings.TrimSpace(link.URL)) {
+			return apperr.New(apperr.ErrBadRequest, "社交链接须使用有效的 HTTP 或 HTTPS 地址")
 		}
 	}
 
@@ -938,7 +939,7 @@ func (r *UserRepository) GetFollowers(targetUserID string, viewerUserID string, 
 		JOIN users u ON u.id = uf.follower_id AND u.is_active = 1
 		WHERE uf.followee_id = ?
 			AND (? = '' OR u.username LIKE ? ESCAPE '\\' OR u.display_name LIKE ? ESCAPE '\\')
-		ORDER BY uf.created_at DESC
+		ORDER BY uf.created_at DESC, uf.follower_id ASC
 		LIMIT ? OFFSET ?
 	`
 
@@ -1014,7 +1015,7 @@ func (r *UserRepository) GetFollowing(targetUserID string, viewerUserID string, 
 		JOIN users u ON u.id = uf.followee_id AND u.is_active = 1
 		WHERE uf.follower_id = ?
 			AND (? = '' OR u.username LIKE ? ESCAPE '\\' OR u.display_name LIKE ? ESCAPE '\\')
-		ORDER BY uf.created_at DESC
+		ORDER BY uf.created_at DESC, uf.followee_id ASC
 		LIMIT ? OFFSET ?
 	`
 

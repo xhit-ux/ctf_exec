@@ -72,7 +72,7 @@ func TestProfileSubmissionActivityPrivacy(t *testing.T) {
 	handler := NewUserHandler(users, nil, cache, sessions)
 	router.GET("/api/users/profile/:username", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions), handler.GetProfileGin)
 	router.PUT("/api/users/profile", middleware.GinAuthMiddlewareWithRepo(users, sessions), handler.UpdateProfileGin)
-	request := func(method, path, credential, body string) *httptest.ResponseRecorder {
+	request := func(method, path, credential, body string, wantStatus int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
 		req.Header.Set("Content-Type", "application/json")
@@ -81,7 +81,7 @@ func TestProfileSubmissionActivityPrivacy(t *testing.T) {
 		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, req)
-		if response.Code != http.StatusOK {
+		if response.Code != wantStatus {
 			t.Fatalf("HTTP %d: %s", response.Code, response.Body)
 		}
 		return response
@@ -89,7 +89,7 @@ func TestProfileSubmissionActivityPrivacy(t *testing.T) {
 	profile := func(credential string) models.UserProfileResponse {
 		t.Helper()
 		var result models.UserProfileResponse
-		response := request(http.MethodGet, "/api/users/profile/"+username, credential, "")
+		response := request(http.MethodGet, "/api/users/profile/"+username, credential, "", http.StatusOK)
 		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
 			t.Fatal(err)
 		}
@@ -112,8 +112,12 @@ func TestProfileSubmissionActivityPrivacy(t *testing.T) {
 		t.Fatal("用户尚未公开提交活动")
 	}
 
-	request(http.MethodPut, "/api/users/profile", token, `{"display_name":"本人的资料","activity_public":true,"hide_online_status":true}`)
-	request(http.MethodPut, "/api/users/profile", token, `{"display_name":"只修改昵称"}`)
+	request(http.MethodPut, "/api/users/profile", token, `{"display_name":"本人的资料","activity_public":true,"hide_online_status":true}`, http.StatusOK)
+	request(http.MethodPut, "/api/users/profile", token, `{"display_name":"只修改昵称"}`, http.StatusOK)
+	request(http.MethodPut, "/api/users/profile", token, `{"display_name":"无效链接","website_url":"ftp://example.invalid/profile"}`, http.StatusBadRequest)
+	if result := profile(token); result.DisplayName != "只修改昵称" {
+		t.Fatal("无效链接请求修改了已保存的资料")
+	}
 	public := profile("")
 	count(public, 2)
 	if !public.OnlineStatusHidden || public.LastActiveAt != nil || public.LastLoginAt != nil || public.IsOnline {
@@ -125,7 +129,7 @@ func TestProfileSubmissionActivityPrivacy(t *testing.T) {
 		t.Fatal("用户无法读取自己的活动记录")
 	}
 
-	request(http.MethodPut, "/api/users/profile", token, `{"display_name":"本人的资料","activity_public":false}`)
+	request(http.MethodPut, "/api/users/profile", token, `{"display_name":"本人的资料","activity_public":false}`, http.StatusOK)
 	if result := profile(""); result.SubmissionActivity != nil {
 		t.Fatal("关闭公开开关后仍返回提交活动")
 	}
