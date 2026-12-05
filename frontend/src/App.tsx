@@ -1,6 +1,6 @@
 import React from 'react'
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation, useParams } from 'react-router-dom'
-import { AuthProvider } from './context/AuthContext'
+import { AuthProvider, useAuth } from './context/AuthContext'
 import ProtectedRoute from './components/auth/ProtectedRoute'
 import AuthenticatedRoute from './components/auth/AuthenticatedRoute'
 import MainLayout from './layouts/MainLayout'
@@ -16,7 +16,7 @@ import ProblemDetail from './pages/ProblemDetail'
 import ProblemPublish from './pages/ProblemPublish'
 import Contests from './pages/contests'
 import MySubmissions from './pages/MySubmissions'
-import Profile from './pages/Profile'
+import Profile, { ProfileLayout } from './pages/Profile'
 import Scoreboard from './pages/Scoreboard'
 import Admin from './pages/Admin'
 import MyTeam from './pages/MyTeam'
@@ -74,6 +74,11 @@ function SpecContestProblemDetailRedirect() {
   const { cid, id } = useParams()
   const location = useLocation()
   return <Navigate to={{ pathname: cid && id ? `/problems/${id}` : '/problems', search: cid ? `contest_id=${cid}` : undefined }} replace />
+}
+
+function OwnProfileRedirect() {
+  const { user } = useAuth()
+  return <Navigate to={user ? `/profile/${user.username}` : '/login'} replace />
 }
 
 export default function App() {
@@ -197,19 +202,14 @@ export default function App() {
               path="profile"
               element={
                 <ProtectedRoute>
-                  <Profile />
+                  <OwnProfileRedirect />
                 </ProtectedRoute>
               }
             />
-            <Route path="profile/:username" element={<Profile />} />
-            <Route 
-              path="profile/:username/edit" 
-              element={
-                <ProtectedRoute>
-                  <EditProfile />
-                </ProtectedRoute>
-              } 
-            />
+            <Route path="profile/:username" element={<ProfileLayout />}>
+              <Route index element={<Profile />} />
+              <Route path="edit" element={<ProtectedRoute><EditProfile /></ProtectedRoute>} />
+            </Route>
             <Route path="profile/:username/followers" element={<FollowList type="followers" />} />
             <Route path="profile/:username/following" element={<FollowList type="following" />} />
             <Route
