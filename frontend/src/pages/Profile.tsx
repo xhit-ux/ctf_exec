@@ -236,7 +236,7 @@ export const Profile: React.FC = () => {
           )}
 
           <ProfilePanel title="赛事履历">
-            <ContestHistory embedded />
+            <ContestHistory key={profile.id} subject={{ username: profile.username }} embedded />
           </ProfilePanel>
         </div>
   )

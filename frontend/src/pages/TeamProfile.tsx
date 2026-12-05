@@ -310,7 +310,7 @@ export default function TeamProfile() {
             </div>
 
             {/* 赛事与战绩 (Mock Data) */}
-            <ContestHistory />
+            <ContestHistory key={team.id} subject={{ teamID: team.id }} />
 
             <div className="flex justify-between items-center text-gray-400 text-sm italic px-4">
                 <p>只有队长可以修改队伍名称或移除队员。邀请码仅对本队成员可见。</p>

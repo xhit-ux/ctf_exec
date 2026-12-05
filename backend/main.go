@@ -259,6 +259,7 @@ func main() {
 			users.POST("/email-change/code", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.SendEmailChangeCodeGin)
 			users.POST("/email-change/confirm", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.ConfirmEmailChangeGin)
 			users.GET("/profile/:username", middleware.GinOptionalAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.GetProfileGin)
+			users.GET("/profile/:username/contest-history", middleware.GinOptionalAuthMiddlewareWithRepo(userRepo, sessionStore), contestHandler.GetUserContestHistoryGin)
 			users.POST("/:username/follow", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.FollowUserGin)
 			users.DELETE("/:username/follow", middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.UnfollowUserGin)
 			users.GET("/:username/followers", middleware.GinOptionalAuthMiddlewareWithRepo(userRepo, sessionStore), userHandler.GetFollowersGin)
@@ -381,6 +382,7 @@ func main() {
 		{
 			teamsPublic.GET("/leaderboard", teamHandler.GetTeamLeaderboardGin)
 			teamsPublic.GET("/public", middleware.GinOptionalAuthMiddlewareWithRepo(userRepo, sessionStore), teamHandler.GetTeamPublicGin)
+			teamsPublic.GET("/:id/contest-history", contestHandler.GetTeamContestHistoryGin)
 		}
 		if cfg.WS.Enabled {
 			ws := api.Group("/ws")
