@@ -96,15 +96,17 @@ type LogoutRequest struct {
 
 // UpdateProfileRequest 更新个人资料请求
 type UpdateProfileRequest struct {
-	DisplayName  string       `json:"display_name"`
-	Email        *string      `json:"email"`
-	Bio          string       `json:"bio"`
-	WebsiteURL   string       `json:"website_url"`
-	Organization string       `json:"organization"`
-	Country      string       `json:"country"`
-	EmailPublic  bool         `json:"email_public"` // 是否公开邮箱
-	GithubURL    string       `json:"github_url"`
-	SocialLinks  []SocialLink `json:"social_links"`
+	DisplayName      string       `json:"display_name"`
+	Email            *string      `json:"email"`
+	Bio              string       `json:"bio"`
+	WebsiteURL       string       `json:"website_url"`
+	Organization     string       `json:"organization"`
+	Country          string       `json:"country"`
+	EmailPublic      bool         `json:"email_public"` // 是否公开邮箱
+	GithubURL        string       `json:"github_url"`
+	SocialLinks      []SocialLink `json:"social_links"`
+	ActivityPublic   *bool        `json:"activity_public"`
+	HideOnlineStatus *bool        `json:"hide_online_status"`
 }
 
 type SendEmailChangeCodeRequest struct {
@@ -131,12 +133,21 @@ type ProfileStats struct {
 
 type UserProfileResponse struct {
 	User
-	Stats        ProfileStats `json:"stats"`
-	IsOwnProfile bool         `json:"is_own_profile"`
-	IsFollowing  *bool        `json:"is_following"`
-	IsFollowedBy *bool        `json:"is_followed_by"`
-	IsOnline     bool         `json:"is_online"`
-	LastActiveAt *time.Time   `json:"last_active_at"`
+	Stats              ProfileStats               `json:"stats"`
+	IsOwnProfile       bool                       `json:"is_own_profile"`
+	IsFollowing        *bool                      `json:"is_following"`
+	IsFollowedBy       *bool                      `json:"is_followed_by"`
+	IsOnline           bool                       `json:"is_online"`
+	LastActiveAt       *time.Time                 `json:"last_active_at"`
+	OnlineStatusHidden bool                       `json:"online_status_hidden,omitempty"`
+	SubmissionActivity *ProfileSubmissionActivity `json:"submission_activity,omitempty"`
+}
+
+type ProfileSubmissionActivity struct {
+	StartDate string         `json:"start_date"`
+	EndDate   string         `json:"end_date"`
+	UTCOffset string         `json:"utc_offset"`
+	Days      map[string]int `json:"days"`
 }
 
 type FollowUser struct {

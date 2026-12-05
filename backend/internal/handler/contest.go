@@ -61,6 +61,35 @@ func (h *ContestHandler) ListContestsGin(c *gin.Context) {
 	c.JSON(http.StatusOK, contests)
 }
 
+func (h *ContestHandler) GetUserContestHistoryGin(c *gin.Context) {
+	user, err := h.userRepo.GetUserByUsername(strings.TrimSpace(c.Param("username")))
+	if err != nil {
+		writeError(c, err, http.StatusNotFound)
+		return
+	}
+	h.writeContestHistory(c, user.ID, false, viewerUserID(c) == user.ID)
+}
+
+func (h *ContestHandler) GetTeamContestHistoryGin(c *gin.Context) {
+	h.writeContestHistory(c, strings.TrimSpace(c.Param("id")), true, false)
+}
+
+func (h *ContestHandler) writeContestHistory(c *gin.Context, subjectID string, team, includePrivate bool) {
+	const pageSize = 6
+	page, err := parseLimitParam(c, "page", 1, 100000)
+	if err != nil {
+		writeError(c, err, http.StatusBadRequest)
+		return
+	}
+	items, hasMore, err := h.repo.ListContestHistory(c.Request.Context(), subjectID, team, includePrivate, (page-1)*pageSize, pageSize)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"items": items, "has_more": hasMore})
+}
+
 func (h *ContestHandler) GetContestDetailGin(c *gin.Context) {
 	contest, ok := h.contestView(c)
 	if !ok {

@@ -73,7 +73,7 @@ export const ProfileSidebar: React.FC<ProfileSidebarProps> = ({
               <div className="h-24 w-24 overflow-hidden rounded-[28px] border-4 border-white bg-slate-100 shadow-lg ring-1 ring-slate-200/80">
                 <img src={avatarUrl} alt={profile.username} className="h-full w-full object-cover" />
               </div>
-              <div
+              {!profile.online_status_hidden && <div
                 className={`absolute -bottom-2 -right-2 rounded-full border-4 border-white p-1 text-white shadow-md ${
                   isOnline ? 'bg-emerald-500' : 'bg-slate-400'
                 }`}
@@ -87,7 +87,7 @@ export const ProfileSidebar: React.FC<ProfileSidebarProps> = ({
                 ) : (
                   <span className="block h-4 w-4 rounded-full bg-white/80" />
                 )}
-              </div>
+              </div>}
             </div>
             {profile.is_own_profile && onAvatarEdit && (
               <button
@@ -189,7 +189,7 @@ export const ProfileSidebar: React.FC<ProfileSidebarProps> = ({
           </li>
           <li className="flex items-start gap-3 rounded-2xl bg-slate-50 px-4 py-3">
             <span className="mt-0.5 text-slate-400">最近登录</span>
-            <span className="min-w-0 flex-1 font-medium text-slate-900">{formatRelativeTime(fallbackLastLoginAt)}</span>
+            <span className="min-w-0 flex-1 font-medium text-slate-900">{profile.online_status_hidden ? '未公开' : formatRelativeTime(fallbackLastLoginAt)}</span>
           </li>
         </ul>
       </div>

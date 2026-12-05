@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -650,20 +651,21 @@ func (r *UserRepository) UpdateAvatarURL(userID, avatarURL string) error {
 	return nil
 }
 
+func validProfileLink(value string) bool {
+	link, err := url.ParseRequestURI(value)
+	return err == nil && (link.Scheme == "https" || link.Scheme == "http") && link.Hostname() != "" && link.User == nil
+}
+
 // UpdateProfile 更新用户信息
 func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileRequest) error {
 	websiteURL := strings.TrimSpace(req.WebsiteURL)
-	if websiteURL != "" {
-		if _, err := url.ParseRequestURI(websiteURL); err != nil {
-			return apperr.New(apperr.ErrBadRequest, "个人网站 URL 格式不正确")
-		}
+	if websiteURL != "" && !validProfileLink(websiteURL) {
+		return apperr.New(apperr.ErrBadRequest, "个人网站须使用有效的 HTTP 或 HTTPS 地址")
 	}
 
 	githubURL := strings.TrimSpace(req.GithubURL)
-	if githubURL != "" {
-		if _, err := url.ParseRequestURI(githubURL); err != nil {
-			return apperr.New(apperr.ErrBadRequest, "GitHub URL 格式不正确")
-		}
+	if githubURL != "" && !validProfileLink(githubURL) {
+		return apperr.New(apperr.ErrBadRequest, "GitHub 链接须使用有效的 HTTP 或 HTTPS 地址")
 	}
 
 	if len(req.Bio) > 500 {
@@ -686,14 +688,25 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 		if strings.TrimSpace(link.Label) == "" || strings.TrimSpace(link.URL) == "" {
 			return apperr.New(apperr.ErrBadRequest, "社交链接的标签和 URL 不能为空")
 		}
-		if _, err := url.ParseRequestURI(strings.TrimSpace(link.URL)); err != nil {
-			return apperr.New(apperr.ErrBadRequest, "社交链接 URL 格式不正确")
+		if !validProfileLink(strings.TrimSpace(link.URL)) {
+			return apperr.New(apperr.ErrBadRequest, "社交链接须使用有效的 HTTP 或 HTTPS 地址")
 		}
 	}
 
 	socialLinksJSON, err := json.Marshal(req.SocialLinks)
 	if err != nil {
 		return fmt.Errorf("序列化社交链接失败: %w", err)
+	}
+	privacy := make(map[string]bool, 2)
+	if req.ActivityPublic != nil {
+		privacy["activity_public"] = *req.ActivityPublic
+	}
+	if req.HideOnlineStatus != nil {
+		privacy["hide_online_status"] = *req.HideOnlineStatus
+	}
+	privacyJSON, err := json.Marshal(privacy)
+	if err != nil {
+		return fmt.Errorf("序列化隐私设置失败: %w", err)
 	}
 
 	// 使用 JSON_SET 来设置 email_public 字段
@@ -709,12 +722,12 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 	query := `
 		UPDATE users 
 		SET display_name = ?, bio = ?, website_url = ?, organization = ?, country = ?,
-			preferences = JSON_SET(
+			preferences = JSON_MERGE_PATCH(JSON_SET(
 				COALESCE(preferences, '{}'),
 				'$.email_public', CAST(? AS JSON),
 				'$.github_url', ?,
 				'$.social_links', CAST(? AS JSON)
-			),
+			), CAST(? AS JSON)),
 			updated_at = NOW() 
 		WHERE id = ? AND is_active = 1
 	`
@@ -727,6 +740,7 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 		emailPublicStr,
 		githubURL,
 		string(socialLinksJSON),
+		string(privacyJSON),
 		userID,
 	}
 
@@ -825,6 +839,42 @@ func (r *UserRepository) GetFollowCounts(userID string) (followersCount int, fol
 }
 
 // GetContestsParticipatedCount 获取用户参与赛事数量。
+func (r *UserRepository) GetProfileSubmissionActivity(ctx context.Context, userID string, ownProfile bool) (*models.ProfileSubmissionActivity, error) {
+	activity := &models.ProfileSubmissionActivity{Days: make(map[string]int)}
+	if err := r.db.QueryRowContext(ctx, `
+		SELECT DATE_FORMAT(CURRENT_DATE - INTERVAL 1 YEAR + INTERVAL 1 DAY, '%Y-%m-%d'),
+		       DATE_FORMAT(CURRENT_DATE, '%Y-%m-%d'),
+		       TIME_FORMAT(TIMEDIFF(NOW(), UTC_TIMESTAMP()), '%H:%i')
+	`).Scan(&activity.StartDate, &activity.EndDate, &activity.UTCOffset); err != nil {
+		return nil, fmt.Errorf("读取提交热力图日期范围失败: %w", err)
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT DATE_FORMAT(s.created_at, '%Y-%m-%d'), COUNT(*)
+		FROM submissions s
+		LEFT JOIN contests c ON c.id = s.contest_id
+		LEFT JOIN problems p ON p.id = s.problem_id
+		WHERE s.user_id = ? AND s.created_at >= ? AND s.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+		  AND (? OR c.visibility = 'public' OR (s.contest_id IS NULL AND p.status = 'ready'))
+		GROUP BY DATE_FORMAT(s.created_at, '%Y-%m-%d')
+	`, userID, activity.StartDate, activity.EndDate, ownProfile)
+	if err != nil {
+		return nil, fmt.Errorf("读取每日提交次数失败: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var date string
+		var count int
+		if err := rows.Scan(&date, &count); err != nil {
+			return nil, fmt.Errorf("读取提交活动失败: %w", err)
+		}
+		activity.Days[date] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取提交活动失败: %w", err)
+	}
+	return activity, nil
+}
+
 func (r *UserRepository) GetContestsParticipatedCount(userID string) (int, error) {
 	var count int
 	query := `
@@ -889,7 +939,7 @@ func (r *UserRepository) GetFollowers(targetUserID string, viewerUserID string, 
 		JOIN users u ON u.id = uf.follower_id AND u.is_active = 1
 		WHERE uf.followee_id = ?
 			AND (? = '' OR u.username LIKE ? ESCAPE '\\' OR u.display_name LIKE ? ESCAPE '\\')
-		ORDER BY uf.created_at DESC
+		ORDER BY uf.created_at DESC, uf.follower_id ASC
 		LIMIT ? OFFSET ?
 	`
 
@@ -965,7 +1015,7 @@ func (r *UserRepository) GetFollowing(targetUserID string, viewerUserID string, 
 		JOIN users u ON u.id = uf.followee_id AND u.is_active = 1
 		WHERE uf.follower_id = ?
 			AND (? = '' OR u.username LIKE ? ESCAPE '\\' OR u.display_name LIKE ? ESCAPE '\\')
-		ORDER BY uf.created_at DESC
+		ORDER BY uf.created_at DESC, uf.followee_id ASC
 		LIMIT ? OFFSET ?
 	`
 

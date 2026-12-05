@@ -23,6 +23,7 @@ export function ProfileLayout() {
 
   const [profile, setProfile] = useState<UserProfile | null>(null)
   const [error, setError] = useState('')
+  const [reload, setReload] = useState(0)
   const [showAvatarModal, setShowAvatarModal] = useState(false)
 
   useEffect(() => {
@@ -36,7 +37,7 @@ export function ProfileLayout() {
       (err: Error) => { if (isActive) setError(err.message || '加载资料失败') },
     )
     return () => { isActive = false }
-  }, [username, viewer, isLoading])
+  }, [username, viewer, isLoading, reload])
 
   useEffect(() => {
     if (!isEditing) setShowAvatarModal(false)
@@ -83,7 +84,10 @@ export function ProfileLayout() {
     >
       {error ? (
         <ProfilePanel title="资料加载失败">
-          <div className="rounded-[24px] border border-rose-100 bg-rose-50 px-5 py-4 text-sm text-rose-600">{error}</div>
+          <div className="space-y-3 rounded-[24px] border border-rose-100 bg-rose-50 px-5 py-4 text-sm text-rose-600">
+            <p role="alert">{error}</p>
+            <button type="button" className="btn-secondary" onClick={() => setReload((current) => current + 1)}>重试</button>
+          </div>
         </ProfilePanel>
       ) : !currentProfile ? (
         <div className="space-y-6">
@@ -190,7 +194,7 @@ export const Profile: React.FC = () => {
                     </div>
                     <div className="rounded-2xl glass-soft px-4 py-4">
                       <div className="text-xs uppercase tracking-[0.22em] text-slate-400">最近活跃</div>
-                      <div className="mt-2 text-base font-semibold text-slate-950">{formatRelativeTime(profile?.last_active_at)}</div>
+                      <div className="mt-2 text-base font-semibold text-slate-950">{profile.online_status_hidden ? '未公开' : formatRelativeTime(profile.last_active_at)}</div>
                     </div>
                   </div>
                 </section>
@@ -227,10 +231,16 @@ export const Profile: React.FC = () => {
             </div>
           </ProfilePanel>
 
-          <SubmissionHeatmap />
+          {profile.submission_activity ? (
+            <SubmissionHeatmap activity={profile.submission_activity} />
+          ) : (
+            <ProfilePanel title="提交热力图">
+              <p className="text-sm text-slate-500">提交活动未公开。</p>
+            </ProfilePanel>
+          )}
 
           <ProfilePanel title="赛事履历">
-            <ContestHistory embedded />
+            <ContestHistory key={profile.id} subject={{ username: profile.username }} embedded />
           </ProfilePanel>
         </div>
   )

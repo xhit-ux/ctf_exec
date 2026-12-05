@@ -15,10 +15,7 @@ export async function updateProfile(data: UpdateProfileRequest): Promise<void> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(data),
   })
-  if (!res.ok) {
-    const err = await res.json()
-    throw new Error(err.error || '更新失败')
-  }
+  if (!res.ok) throw new Error(await readSafeErrorMessage(res, '更新失败'))
 }
 
 export async function sendEmailChangeCode(email: string, currentPassword: string): Promise<void> {

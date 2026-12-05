@@ -101,6 +101,8 @@ export const EditProfile: React.FC = () => {
       organization: profile.organization || '',
       country: profile.country || '',
       email_public: prefs.email_public || false,
+      activity_public: prefs.activity_public,
+      hide_online_status: prefs.hide_online_status,
       github_url: prefs.github_url || '',
       social_links: prefs.social_links || [],
     }
@@ -297,7 +299,6 @@ export const EditProfile: React.FC = () => {
 
           <ProfilePanel
             title="隐私设置"
-            description="当前只保留邮箱公开设置，后续若补更多 profile 偏好也可以直接接在这一块。"
           >
             <label className="flex cursor-pointer items-start gap-4 rounded-[24px] glass-soft px-4 py-4 transition hover:border-slate-300 hover:bg-white">
               <div className="relative mt-0.5">
@@ -321,6 +322,14 @@ export const EditProfile: React.FC = () => {
                   开启后，其他用户可以在你的资料侧栏中看到邮箱信息。
                 </div>
               </div>
+            </label>
+            <label className="mt-3 flex items-center gap-3 rounded-2xl glass-soft px-4 py-3 text-sm">
+              <input type="checkbox" name="activity_public" checked={formData.activity_public} onChange={handleToggle} />
+              公开提交热力图
+            </label>
+            <label className="mt-3 flex items-center gap-3 rounded-2xl glass-soft px-4 py-3 text-sm">
+              <input type="checkbox" name="hide_online_status" checked={formData.hide_online_status} onChange={handleToggle} />
+              隐藏在线状态和最近活跃时间
             </label>
           </ProfilePanel>
 

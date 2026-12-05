@@ -411,7 +411,7 @@ export default function MyTeam() {
                         </div>
 
                         <div className="mt-8">
-                             <ContestHistory />
+                             <ContestHistory key={team.id} subject={{ teamID: team.id }} />
                         </div>
 
                         <div className="mt-12 flex justify-between items-center border-t pt-8">
