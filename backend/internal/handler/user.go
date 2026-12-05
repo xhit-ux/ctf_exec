@@ -98,12 +98,26 @@ func (h *UserHandler) ListAdminUsersGin(c *gin.Context) {
 	}
 
 	keyword := strings.TrimSpace(c.Query("keyword"))
+	filterRole := models.NormalizeRole(c.Query("role"))
+	if filterRole != "" && !models.IsValidRole(filterRole) {
+		writeBadRequest(c, "无效的角色筛选")
+		return
+	}
+	var filterActive *bool
+	if raw := c.Query("is_active"); raw != "" {
+		active, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeBadRequest(c, "is_active 必须为 true 或 false")
+			return
+		}
+		filterActive = &active
+	}
 	offset := (page - 1) * pageSize
 	role := models.NormalizeRole(claims.Role)
 	excludeRoot := role != models.RoleRoot
 	excludeUserID := claims.UserID
 
-	items, total, err := h.userRepo.ListAdminUsers(offset, pageSize, keyword, excludeRoot, excludeUserID)
+	items, total, err := h.userRepo.ListAdminUsers(offset, pageSize, keyword, filterRole, filterActive, excludeRoot, excludeUserID)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return

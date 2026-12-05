@@ -1155,8 +1155,8 @@ func (r *UserRepository) GetAllUsers() ([]*models.User, error) {
 	return users, nil
 }
 
-// ListAdminUsers root 分页查询用户列表。
-func (r *UserRepository) ListAdminUsers(offset int, limit int, keyword string, excludeRoot bool, excludeUserID string) ([]*models.AdminUserListItem, int, error) {
+// ListAdminUsers 按管理权限和筛选条件分页查询用户。
+func (r *UserRepository) ListAdminUsers(offset int, limit int, keyword, role string, active *bool, excludeRoot bool, excludeUserID string) ([]*models.AdminUserListItem, int, error) {
 	if offset < 0 {
 		offset = 0
 	}
@@ -1169,28 +1169,27 @@ func (r *UserRepository) ListAdminUsers(offset int, limit int, keyword string, e
 	trimmedKeyword := "%" + escapedKeyword + "%"
 
 	var total int
-	countQuery := `
-		SELECT COUNT(*)
+	filter := `
 		FROM users
 		WHERE (? = '' OR username LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\')
 			AND (? = 0 OR role <> 'root')
 			AND (? = '' OR id <> ?)
+			AND (? = '' OR role = ? OR (? = 'site_admin' AND role = 'admin'))
+			AND (? IS NULL OR is_active = ?)
 	`
-	if err := r.db.QueryRow(countQuery, trimmed, trimmedKeyword, trimmedKeyword, trimmedKeyword, excludeRoot, excludeUserID, excludeUserID).Scan(&total); err != nil {
+	args := []any{trimmed, trimmedKeyword, trimmedKeyword, trimmedKeyword, excludeRoot, excludeUserID, excludeUserID, role, role, role, active, active}
+	if err := r.db.QueryRow("SELECT COUNT(*) "+filter, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("统计用户总数失败: %w", err)
 	}
 
 	query := `
 		SELECT id, username, COALESCE(display_name, ''), COALESCE(email, ''), role, is_active, is_verified, created_at, updated_at
-		FROM users
-		WHERE (? = '' OR username LIKE ? ESCAPE '\\' OR display_name LIKE ? ESCAPE '\\' OR email LIKE ? ESCAPE '\\')
-			AND (? = 0 OR role <> 'root')
-			AND (? = '' OR id <> ?)
-		ORDER BY created_at DESC
+		` + filter + `
+		ORDER BY created_at DESC, id DESC
 		LIMIT ? OFFSET ?
 	`
 
-	rows, err := r.db.Query(query, trimmed, trimmedKeyword, trimmedKeyword, trimmedKeyword, excludeRoot, excludeUserID, excludeUserID, limit, offset)
+	rows, err := r.db.Query(query, append(args, limit, offset)...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询用户列表失败: %w", err)
 	}
