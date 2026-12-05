@@ -132,6 +132,9 @@ export default function Admin() {
 
   const [statusUsers, setStatusUsers] = useState<AdminUserListItem[]>([])
   const [statusKeyword, setStatusKeyword] = useState('')
+  const [statusRole, setStatusRole] = useState('')
+  const [statusActive, setStatusActive] = useState('')
+  const [statusRevision, setStatusRevision] = useState(0)
   const [statusPage, setStatusPage] = useState(1)
   const [statusTotalPages, setStatusTotalPages] = useState(1)
   const [statusLoading, setStatusLoading] = useState(false)
@@ -268,6 +271,8 @@ export default function Admin() {
       try {
         const params = new URLSearchParams({ page: String(statusPage), page_size: '10' })
         if (statusKeyword.trim()) params.set('keyword', statusKeyword.trim())
+        if (statusRole) params.set('role', statusRole)
+        if (statusActive) params.set('is_active', statusActive)
 
         const res = await apiFetch(apiUrl(`/api/admin/users?${params.toString()}`))
 
@@ -283,7 +288,9 @@ export default function Admin() {
         const data = await res.json()
         if (!canceled) {
           setStatusUsers(Array.isArray(data?.items) ? data.items : [])
-          setStatusTotalPages(Math.max(1, Number(data?.total_pages) || 1))
+          const pages = Math.max(1, Number(data?.total_pages) || 1)
+          setStatusTotalPages(pages)
+          if (statusPage > pages) setStatusPage(pages)
         }
       } catch (err) {
         if (!canceled) setError(fromUnknownError(err, '加载用户列表失败'))
@@ -296,7 +303,7 @@ export default function Admin() {
     return () => {
       canceled = true
     }
-  }, [activeTab, statusKeyword, statusPage])
+  }, [activeTab, statusKeyword, statusPage, statusRole, statusActive, statusRevision])
 
   useEffect(() => {
     let canceled = false
@@ -572,7 +579,7 @@ export default function Admin() {
         return
       }
 
-      setStatusUsers((prev) => prev.map((u) => (u.id === target.id ? { ...u, is_active: nextActive } : u)))
+      setStatusRevision((prev) => prev + 1)
       setSuccessHint(`用户状态已更新：${target.username} -> ${nextActive ? '启用' : '封禁'}`)
     } catch (err) {
       setError(fromUnknownError(err, '网络异常，更新用户状态失败'))
@@ -829,12 +836,25 @@ export default function Admin() {
             <div className={CARD_CLASS}>
               <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
                 <h2 className="text-lg font-bold text-gray-900">用户封禁/解封（site_admin）</h2>
-                <input
-                  value={statusKeyword}
-                  onChange={(e) => { setStatusPage(1); setStatusKeyword(e.target.value) }}
-                  placeholder="搜索用户名/显示名/邮箱"
-                  className="w-full lg:w-72 glass-input"
-                />
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    value={statusKeyword}
+                    onChange={(e) => { setStatusPage(1); setStatusKeyword(e.target.value) }}
+                    placeholder="搜索用户名/显示名/邮箱"
+                    className="w-full lg:w-64 glass-input"
+                  />
+                  <select aria-label="筛选用户角色" value={statusRole} onChange={(e) => { setStatusPage(1); setStatusRole(e.target.value) }} className="glass-input w-auto">
+                    <option value="">全部角色</option>
+                    <option value="user">普通用户</option>
+                    <option value="contest_admin">赛事管理员</option>
+                    <option value="site_admin">站点管理员</option>
+                  </select>
+                  <select aria-label="筛选用户状态" value={statusActive} onChange={(e) => { setStatusPage(1); setStatusActive(e.target.value) }} className="glass-input w-auto">
+                    <option value="">全部状态</option>
+                    <option value="true">启用</option>
+                    <option value="false">封禁</option>
+                  </select>
+                </div>
               </div>
 
               {statusLoading ? (

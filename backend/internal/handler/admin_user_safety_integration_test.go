@@ -70,6 +70,7 @@ func TestAdminUserSafety(t *testing.T) {
 	router := gin.New()
 	required := middleware.GinAuthMiddlewareWithRepo(users, sessions)
 	router.GET("/api/auth/me", required, authHandler.GetCurrentUserGin)
+	router.GET("/api/admin/users", required, middleware.RequireSiteAdminOrRoot(), accountHandler.ListAdminUsersGin)
 	router.PATCH("/api/admin/users/:id/active", required, middleware.RequireSiteAdminOrRoot(), accountHandler.PatchUserActiveGin)
 	router.PATCH("/api/admin/users/:id/role", required, middleware.RequireRoot(), accountHandler.PatchUserRoleGin)
 	router.GET("/api/admin/users/role-change-logs", required, middleware.RequireRoot(), accountHandler.ListRoleChangeLogsGin)
@@ -137,6 +138,41 @@ func TestAdminUserSafety(t *testing.T) {
 	rootSession, adminSession := login(root), login(admin)
 	first, second := login(user), login(user)
 	base := "/api/admin/users/"
+	list := func(token, filters string, total int, ids ...string) {
+		t.Helper()
+		body := request(http.MethodGet, "/api/admin/users?"+filters, token, "", http.StatusOK)
+		var result struct {
+			Items []models.AdminUserListItem `json:"items"`
+			Total int                        `json:"total"`
+		}
+		if err := json.Unmarshal(body, &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Items == nil || result.Total != total || len(result.Items) != len(ids) {
+			t.Fatalf("用户筛选返回错误 %+v", result)
+		}
+		for i, id := range ids {
+			if result.Items[i].ID != id {
+				t.Fatalf("用户分页在第 %d 条返回了错误的账号", i+1)
+			}
+		}
+	}
+	request(http.MethodGet, "/api/admin/users", first.Token, "", http.StatusForbidden)
+	request(http.MethodGet, "/api/admin/users?role=invalid", rootSession.Token, "", http.StatusBadRequest)
+	request(http.MethodGet, "/api/admin/users?is_active=invalid", rootSession.Token, "", http.StatusBadRequest)
+	list(adminSession.Token, "keyword="+root.user.Username+"&role=root", 0)
+	list(adminSession.Token, "keyword="+peer.user.Username+"&role=site_admin&is_active=true", 1, peer.user.ID)
+	list(adminSession.Token, "keyword="+peer.user.Username+"&role=user", 0)
+	pageQuery := "keyword=account_&role=site_admin&is_active=true&page_size=1"
+	firstAdmin, secondAdmin := admin.user.ID, peer.user.ID
+	if firstAdmin < secondAdmin {
+		firstAdmin, secondAdmin = secondAdmin, firstAdmin
+	}
+	if _, err := db.ExecContext(t.Context(), "UPDATE users SET created_at = '2026-01-01 00:00:00' WHERE id IN (?, ?)", firstAdmin, secondAdmin); err != nil {
+		t.Fatal(err)
+	}
+	list(rootSession.Token, pageQuery+"&page=1", 2, firstAdmin)
+	list(rootSession.Token, pageQuery+"&page=2", 2, secondAdmin)
 	activePath := base + user.user.ID + "/active"
 	for _, protected := range []account{root, admin, peer} {
 		request(http.MethodPatch, base+protected.user.ID+"/active", adminSession.Token, `{"is_active":false,"reason":"验证权限"}`, http.StatusForbidden)
@@ -150,6 +186,8 @@ func TestAdminUserSafety(t *testing.T) {
 	request(http.MethodGet, "/api/auth/me", first.Token, "", http.StatusOK)
 
 	request(http.MethodPatch, activePath, adminSession.Token, `{"is_active":false,"reason":"行为复核"}`, http.StatusOK)
+	list(adminSession.Token, "keyword="+user.user.Username+"&role=user&is_active=false", 1, user.user.ID)
+	list(adminSession.Token, "keyword="+user.user.Username+"&role=user&is_active=true", 0)
 	assertRevoked(first)
 	assertRevoked(second)
 	request(http.MethodPatch, activePath, adminSession.Token, `{"is_active":true,"reason":"复核结束"}`, http.StatusOK)
