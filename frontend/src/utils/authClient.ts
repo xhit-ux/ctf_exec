@@ -135,8 +135,8 @@ export async function refreshAccessTokenWithLock(previousRefresh = readRefreshed
     }
     const pending = navigator.locks
       ? navigator.locks.request(AUTH_REFRESH_LOCK, refresh)
-      : Promise.resolve(refresh())
-    refreshInFlight = pending.finally(() => {
+      : refresh()
+    refreshInFlight = Promise.resolve(pending).finally(() => {
       refreshInFlight = null
     })
   }
