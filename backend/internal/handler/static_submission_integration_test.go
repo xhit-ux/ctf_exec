@@ -4,6 +4,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"net"
@@ -79,16 +80,13 @@ func TestStaticSubmissionAndHistory(t *testing.T) {
 		return user, token
 	}
 	user, token := account()
-	_, otherToken := account()
+	other, otherToken := account()
 	execute := func(query string, args ...any) {
 		t.Helper()
 		_, err := db.ExecContext(t.Context(), query, args...)
 		must(err)
 	}
-	request := func(method, path, token string, data any, want int) []byte {
-		t.Helper()
-		body, err := json.Marshal(data)
-		must(err)
+	serve := func(method, path, token string, body []byte) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		if token != "" {
@@ -96,6 +94,13 @@ func TestStaticSubmissionAndHistory(t *testing.T) {
 		}
 		resp := httptest.NewRecorder()
 		router.ServeHTTP(resp, req)
+		return resp
+	}
+	request := func(method, path, token string, data any, want int) []byte {
+		t.Helper()
+		body, err := json.Marshal(data)
+		must(err)
+		resp := serve(method, path, token, body)
 		if resp.Code != want {
 			t.Fatalf("%s %s 返回 %d，预期 %d，响应 %s", method, path, resp.Code, want, resp.Body)
 		}
@@ -209,5 +214,77 @@ func TestStaticSubmissionAndHistory(t *testing.T) {
 	must(db.QueryRowContext(t.Context(), "SELECT score, solved_count FROM contest_scores WHERE contest_id = ? AND user_id = ?", contestID, user.ID).Scan(&score, &solved))
 	if score != 4*fixedScore || solved != 4 {
 		t.Fatalf("赛事累计得分 %d，解出 %d 道", score, solved)
+	}
+
+	preview, _ := account()
+	execute("UPDATE users SET role = 'site_admin' WHERE id = ?", preview.ID)
+	previewToken, claims, err := utils.GenerateAccessToken(preview.ID, preview.Username, models.RoleSiteAdmin)
+	must(err)
+	must(store.CreateSession(t.Context(), claims))
+
+	fixedContest, fixedProblem := uuid.NewString(), uuid.NewString()
+	execute("INSERT INTO contests (id, title) VALUES (?, '个人赛固定计分验收')", fixedContest)
+	must(contests.JoinContest(fixedContest, user.ID, nil))
+	must(contests.JoinContest(fixedContest, other.ID, nil))
+	execute("INSERT INTO problems (id, title, category, difficulty, status) VALUES (?, '固定计分题目', 'misc', 'easy', 'ready')", fixedProblem)
+	execute("INSERT INTO problem_flags (problem_id, flag_rule, flag_hash) VALUES (?, 'exact', ?)", fixedProblem, utils.HashFlag("Fixed score"))
+	fixed := fixedScore
+	must(contests.AddChallengeToContest(fixedContest, fixedProblem, &models.ContestChallengeBindRequest{ContestScore: &fixed}))
+	input := models.CreateSubmissionRequest{ProblemID: fixedProblem, ContestID: &fixedContest, Flag: "Fixed score"}
+	request(http.MethodPost, path, previewToken, input, http.StatusForbidden)
+	request(http.MethodPost, path, token, input, http.StatusCreated)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	lock, err := db.BeginTx(ctx, nil)
+	must(err)
+	defer lock.Rollback()
+	var connection int64
+	must(lock.QueryRowContext(ctx, "SELECT CONNECTION_ID()").Scan(&connection))
+	var challengeID string
+	must(lock.QueryRowContext(ctx, "SELECT challenge_id FROM contest_challenges WHERE contest_id = ? AND challenge_id = ? FOR UPDATE", fixedContest, fixedProblem).Scan(&challengeID))
+	body, err := json.Marshal(input)
+	must(err)
+	delayed := make(chan *httptest.ResponseRecorder, 1)
+	go func() { delayed <- serve(http.MethodPost, path, otherToken, body) }()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	waiting := false
+	for !waiting {
+		select {
+		case resp := <-delayed:
+			t.Fatalf("计分事务提前返回 %d %s", resp.Code, resp.Body)
+		case <-ctx.Done():
+			t.Fatal("未检测到计分事务等待数据库操作")
+		case <-ticker.C:
+			must(db.QueryRowContext(ctx, `
+				SELECT EXISTS (
+					SELECT 1 FROM performance_schema.data_lock_waits w
+					JOIN performance_schema.threads locker ON locker.THREAD_ID = w.BLOCKING_THREAD_ID
+					WHERE locker.PROCESSLIST_ID = ?
+				)
+			`, connection).Scan(&waiting))
+		}
+	}
+	execute("UPDATE contests SET end_time = CURRENT_TIMESTAMP - INTERVAL 1 SECOND WHERE id = ?", fixedContest)
+	must(lock.Commit())
+	select {
+	case resp := <-delayed:
+		var submission models.Submission
+		if resp.Code != http.StatusCreated {
+			t.Fatalf("截止前受理的提交在延迟处理后返回 %d %s", resp.Code, resp.Body)
+		}
+		must(json.Unmarshal(resp.Body.Bytes(), &submission))
+		if submission.ScoreAwarded != fixedScore || submission.UserID == nil || *submission.UserID != other.ID {
+			t.Fatalf("延迟提交的积分或操作者错误 %+v", submission)
+		}
+	case <-ctx.Done():
+		t.Fatal("比赛结束后此前受理的提交未完成")
+	}
+	request(http.MethodPost, path, otherToken, input, http.StatusBadRequest)
+	board, err := contests.GetContestScoreboardFromDB(fixedContest, false, 20)
+	must(err)
+	if len(board) != 2 || board[0].Score != fixedScore || board[1].Score != fixedScore {
+		t.Fatalf("个人赛应只为两名正式选手各授予 100 分，实际榜单 %+v", board)
 	}
 }
