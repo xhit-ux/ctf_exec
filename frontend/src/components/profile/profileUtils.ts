@@ -12,6 +12,8 @@ export function parseProfilePreferences(preferences?: string): UserPreferences {
   if (!preferences) {
     return {
       email_public: false,
+      activity_public: false,
+      hide_online_status: false,
       github_url: '',
       social_links: [],
     }
@@ -21,12 +23,16 @@ export function parseProfilePreferences(preferences?: string): UserPreferences {
     const parsed = JSON.parse(preferences) as Partial<UserPreferences>
     return {
       email_public: Boolean(parsed.email_public),
+      activity_public: parsed.activity_public === true,
+      hide_online_status: parsed.hide_online_status === true,
       github_url: parsed.github_url || '',
       social_links: Array.isArray(parsed.social_links) ? parsed.social_links : [],
     }
   } catch {
     return {
       email_public: false,
+      activity_public: false,
+      hide_online_status: false,
       github_url: '',
       social_links: [],
     }

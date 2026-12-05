@@ -22,9 +22,11 @@ import (
 )
 
 type userPreferences struct {
-	EmailPublic bool                `json:"email_public"`
-	GithubURL   string              `json:"github_url"`
-	SocialLinks []models.SocialLink `json:"social_links"`
+	EmailPublic      bool                `json:"email_public"`
+	GithubURL        string              `json:"github_url"`
+	SocialLinks      []models.SocialLink `json:"social_links"`
+	ActivityPublic   bool                `json:"activity_public"`
+	HideOnlineStatus bool                `json:"hide_online_status"`
 }
 
 func parseUserPreferences(raw string) userPreferences {
@@ -401,23 +403,34 @@ func (h *UserHandler) GetProfileGin(c *gin.Context) {
 
 	viewerID := viewerUserID(c)
 	isOwnProfile := viewerID != "" && viewerID == user.ID
-	lastActiveAt, lastActiveErr := h.userRepo.GetLastActiveAt(user.ID)
-	if lastActiveErr != nil {
-		writeError(c, lastActiveErr, http.StatusInternalServerError)
-		return
+	prefs := parseUserPreferences(user.Preferences)
+	onlineStatusHidden := !isOwnProfile && prefs.HideOnlineStatus
+	var lastActiveAt *time.Time
+	isOnline := false
+
+	if onlineStatusHidden {
+		user.LastLoginAt = nil
+	} else {
+		lastActiveAt, err = h.userRepo.GetLastActiveAt(user.ID)
+		if err != nil {
+			writeError(c, err, http.StatusInternalServerError)
+			return
+		}
+		isOnline = lastActiveAt != nil && time.Since(*lastActiveAt) < 15*time.Minute
+		if h.sessionStore != nil {
+			if online, err := h.sessionStore.IsUserOnline(c.Request.Context(), user.ID); err == nil {
+				isOnline = online
+			}
+		}
 	}
 
-	// 在线状态优先来自 WS 心跳产生的 Redis presence；
-	// 回退路径：没有 sessionStore 或查询失败时，沿用旧的「最近 15min 内有活动」启发判断。
-	isOnline := false
-	if h.sessionStore != nil {
-		if online, err := h.sessionStore.IsUserOnline(c.Request.Context(), user.ID); err == nil {
-			isOnline = online
-		} else if lastActiveAt != nil {
-			isOnline = time.Since(*lastActiveAt) < 15*time.Minute
+	var submissionActivity *models.ProfileSubmissionActivity
+	if isOwnProfile || prefs.ActivityPublic {
+		submissionActivity, err = h.userRepo.GetProfileSubmissionActivity(c.Request.Context(), user.ID, isOwnProfile)
+		if err != nil {
+			writeError(c, err, http.StatusInternalServerError)
+			return
 		}
-	} else if lastActiveAt != nil {
-		isOnline = time.Since(*lastActiveAt) < 15*time.Minute
 	}
 
 	followersCount, followingCount, err := h.getFollowCounts(user.ID)
@@ -439,7 +452,6 @@ func (h *UserHandler) GetProfileGin(c *gin.Context) {
 	}
 	user.RankNum = rankNum
 
-	prefs := parseUserPreferences(user.Preferences)
 	if !isOwnProfile {
 		if viewerID == "" || !prefs.EmailPublic {
 			user.Email = ""
@@ -471,11 +483,13 @@ func (h *UserHandler) GetProfileGin(c *gin.Context) {
 			ContestsParticipated: contestsParticipated,
 			RankNum:              rankNum,
 		},
-		IsOwnProfile: isOwnProfile,
-		IsFollowing:  isFollowing,
-		IsFollowedBy: isFollowedBy,
-		IsOnline:     isOnline,
-		LastActiveAt: lastActiveAt,
+		IsOwnProfile:       isOwnProfile,
+		IsFollowing:        isFollowing,
+		IsFollowedBy:       isFollowedBy,
+		IsOnline:           isOnline,
+		LastActiveAt:       lastActiveAt,
+		OnlineStatusHidden: onlineStatusHidden,
+		SubmissionActivity: submissionActivity,
 	}
 
 	c.JSON(http.StatusOK, resp)

@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef } from 'react'
+import type { ProfileSubmissionActivity } from '../../types/profile'
 
 type DayActivity = {
   date: Date
@@ -12,9 +13,8 @@ type GridCell = {
   day: DayActivity | null
 }
 
-export default function SubmissionHeatmap() {
+export default function SubmissionHeatmap({ activity }: { activity: ProfileSubmissionActivity }) {
   const scrollRef = useRef<HTMLDivElement | null>(null)
-  const weeks = 53
   const daysPerWeek = 7
   const cellSize = 14
   const cellGap = 3
@@ -26,15 +26,6 @@ export default function SubmissionHeatmap() {
     if (count >= 3) return 2
     if (count >= 1) return 1
     return 0
-  }
-
-  const generateMockCount = (seed: number) => {
-    const rand = (Math.sin(seed * 12.9898) * 43758.5453) % 1
-    const normalized = Math.abs(rand)
-    if (normalized < 0.62) return 0
-    if (normalized < 0.8) return (seed % 2) + 1
-    if (normalized < 0.92) return (seed % 3) + 3
-    return (seed % 5) + 6
   }
 
   const toMondayIndex = (day: number) => (day + 6) % 7
@@ -53,16 +44,12 @@ export default function SubmissionHeatmap() {
   }
 
   const oneYearGrid = useMemo(() => {
-    const today = new Date()
-    today.setHours(0, 0, 0, 0)
-
-    const oneYearAgo = new Date(today)
-    oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1)
-    oneYearAgo.setDate(oneYearAgo.getDate() + 1)
+    const today = new Date(activity.end_date + 'T00:00:00')
+    const oneYearAgo = new Date(activity.start_date + 'T00:00:00')
 
     const gridStart = startOfWeekMonday(oneYearAgo)
 
-    const cells: GridCell[][] = Array.from({ length: weeks }, (_, column) =>
+    const cells: GridCell[][] = Array.from({ length: 54 }, (_, column) =>
       Array.from({ length: daysPerWeek }, (_, row) => {
         const date = addDays(gridStart, column * daysPerWeek + row)
 
@@ -70,12 +57,8 @@ export default function SubmissionHeatmap() {
           return { row, column, day: null }
         }
 
-        const daySeed = Number(
-          `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}${String(
-            date.getDate()
-          ).padStart(2, '0')}`
-        )
-        const count = generateMockCount(daySeed)
+        const key = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+        const count = activity.days[key] ?? 0
 
         return {
           row,
@@ -89,14 +72,12 @@ export default function SubmissionHeatmap() {
       })
     )
 
-    const effectiveWeeks = Math.floor((today.getTime() - gridStart.getTime()) / (1000 * 60 * 60 * 24 * 7)) + 1
-
     return {
-      cells: cells.slice(0, effectiveWeeks),
+      cells: cells.filter((week) => week.some((cell) => cell.day)),
       oneYearAgo,
       today
     }
-  }, [])
+  }, [activity])
 
   const weekMonthLabels = useMemo(() => {
     return oneYearGrid.cells.map((week, columnIndex) => {
@@ -194,6 +175,10 @@ export default function SubmissionHeatmap() {
               </svg>
               提交热力图
             </h3>
+            <p className="mt-1 text-xs text-slate-500">
+              {activity.start_date} 至 {activity.end_date} · 数据库日期（UTC{activity.utc_offset.startsWith('-') ? '' : '+'}{activity.utc_offset}）
+            </p>
+            {summary.totalSubmissions === 0 && <p className="mt-2 text-sm text-slate-500">这一年内还没有提交记录。</p>}
           </div>
 
           <div className="grid grid-cols-3 gap-2 sm:gap-3">

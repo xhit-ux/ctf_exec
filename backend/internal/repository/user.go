@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -695,6 +696,17 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 	if err != nil {
 		return fmt.Errorf("序列化社交链接失败: %w", err)
 	}
+	privacy := make(map[string]bool, 2)
+	if req.ActivityPublic != nil {
+		privacy["activity_public"] = *req.ActivityPublic
+	}
+	if req.HideOnlineStatus != nil {
+		privacy["hide_online_status"] = *req.HideOnlineStatus
+	}
+	privacyJSON, err := json.Marshal(privacy)
+	if err != nil {
+		return fmt.Errorf("序列化隐私设置失败: %w", err)
+	}
 
 	// 使用 JSON_SET 来设置 email_public 字段
 	// 使用 CAST(? AS JSON) 确保布尔值被正确存储为 JSON 布尔值
@@ -709,12 +721,12 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 	query := `
 		UPDATE users 
 		SET display_name = ?, bio = ?, website_url = ?, organization = ?, country = ?,
-			preferences = JSON_SET(
+			preferences = JSON_MERGE_PATCH(JSON_SET(
 				COALESCE(preferences, '{}'),
 				'$.email_public', CAST(? AS JSON),
 				'$.github_url', ?,
 				'$.social_links', CAST(? AS JSON)
-			),
+			), CAST(? AS JSON)),
 			updated_at = NOW() 
 		WHERE id = ? AND is_active = 1
 	`
@@ -727,6 +739,7 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 		emailPublicStr,
 		githubURL,
 		string(socialLinksJSON),
+		string(privacyJSON),
 		userID,
 	}
 
@@ -825,6 +838,42 @@ func (r *UserRepository) GetFollowCounts(userID string) (followersCount int, fol
 }
 
 // GetContestsParticipatedCount 获取用户参与赛事数量。
+func (r *UserRepository) GetProfileSubmissionActivity(ctx context.Context, userID string, ownProfile bool) (*models.ProfileSubmissionActivity, error) {
+	activity := &models.ProfileSubmissionActivity{Days: make(map[string]int)}
+	if err := r.db.QueryRowContext(ctx, `
+		SELECT DATE_FORMAT(CURRENT_DATE - INTERVAL 1 YEAR + INTERVAL 1 DAY, '%Y-%m-%d'),
+		       DATE_FORMAT(CURRENT_DATE, '%Y-%m-%d'),
+		       TIME_FORMAT(TIMEDIFF(NOW(), UTC_TIMESTAMP()), '%H:%i')
+	`).Scan(&activity.StartDate, &activity.EndDate, &activity.UTCOffset); err != nil {
+		return nil, fmt.Errorf("读取提交热力图日期范围失败: %w", err)
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT DATE_FORMAT(s.created_at, '%Y-%m-%d'), COUNT(*)
+		FROM submissions s
+		LEFT JOIN contests c ON c.id = s.contest_id
+		LEFT JOIN problems p ON p.id = s.problem_id
+		WHERE s.user_id = ? AND s.created_at >= ? AND s.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+		  AND (? OR c.visibility = 'public' OR (s.contest_id IS NULL AND p.status = 'ready'))
+		GROUP BY DATE_FORMAT(s.created_at, '%Y-%m-%d')
+	`, userID, activity.StartDate, activity.EndDate, ownProfile)
+	if err != nil {
+		return nil, fmt.Errorf("读取每日提交次数失败: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var date string
+		var count int
+		if err := rows.Scan(&date, &count); err != nil {
+			return nil, fmt.Errorf("读取提交活动失败: %w", err)
+		}
+		activity.Days[date] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取提交活动失败: %w", err)
+	}
+	return activity, nil
+}
+
 func (r *UserRepository) GetContestsParticipatedCount(userID string) (int, error) {
 	var count int
 	query := `

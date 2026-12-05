@@ -190,7 +190,7 @@ export const Profile: React.FC = () => {
                     </div>
                     <div className="rounded-2xl glass-soft px-4 py-4">
                       <div className="text-xs uppercase tracking-[0.22em] text-slate-400">最近活跃</div>
-                      <div className="mt-2 text-base font-semibold text-slate-950">{formatRelativeTime(profile?.last_active_at)}</div>
+                      <div className="mt-2 text-base font-semibold text-slate-950">{profile.online_status_hidden ? '未公开' : formatRelativeTime(profile.last_active_at)}</div>
                     </div>
                   </div>
                 </section>
@@ -227,7 +227,13 @@ export const Profile: React.FC = () => {
             </div>
           </ProfilePanel>
 
-          <SubmissionHeatmap />
+          {profile.submission_activity ? (
+            <SubmissionHeatmap activity={profile.submission_activity} />
+          ) : (
+            <ProfilePanel title="提交热力图">
+              <p className="text-sm text-slate-500">提交活动未公开。</p>
+            </ProfilePanel>
+          )}
 
           <ProfilePanel title="赛事履历">
             <ContestHistory embedded />

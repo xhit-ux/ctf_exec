@@ -12,8 +12,17 @@ export interface SocialLink {
 
 export interface UserPreferences {
   email_public: boolean
+  activity_public: boolean
+  hide_online_status: boolean
   github_url?: string
   social_links?: SocialLink[]
+}
+
+export interface ProfileSubmissionActivity {
+  start_date: string
+  end_date: string
+  utc_offset: string
+  days: Record<string, number>
 }
 
 export interface UserProfile {
@@ -43,6 +52,8 @@ export interface UserProfile {
   is_following: boolean | null
   is_followed_by: boolean | null
   is_online: boolean
+  online_status_hidden?: boolean
+  submission_activity?: ProfileSubmissionActivity
 }
 
 export interface FollowUser {
@@ -71,6 +82,8 @@ export interface UpdateProfileRequest {
   organization: string
   country: string
   email_public: boolean
+  activity_public: boolean
+  hide_online_status: boolean
   github_url: string
   social_links: SocialLink[]
 }
