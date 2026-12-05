@@ -192,14 +192,14 @@ func awardContestSubmission(tx *sql.Tx, userID string, req *models.CreateSubmiss
 
 // GetSubmissionsByUserID 获取用户的提交记录
 func (r *SubmissionRepository) GetSubmissionsByUserID(userID string) ([]*models.Submission, error) {
-	var submissions []*models.Submission
+	submissions := make([]*models.Submission, 0)
 	query := `
 		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, s.flag, s.is_correct, s.score_awarded,
 		       s.ip_address, s.created_at, p.title
 		FROM submissions s
 		LEFT JOIN problems p ON s.problem_id = p.id
 		WHERE s.user_id = ?
-		ORDER BY s.created_at DESC
+		ORDER BY s.created_at DESC, s.id DESC
 	`
 
 	rows, err := r.db.Query(query, userID)
@@ -245,6 +245,9 @@ func (r *SubmissionRepository) GetSubmissionsByUserID(userID string) ([]*models.
 		submissions = append(submissions, s)
 	}
 
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("读取提交记录失败: %w", err)
+	}
 	return submissions, nil
 }
 
