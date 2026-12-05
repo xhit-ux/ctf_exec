@@ -168,7 +168,7 @@ func main() {
 	wsHandler := wsmod.NewHandler(cfg.WS, sessionStore, cfg.Server.AllowedOrigins)
 
 	// Provisioner Worker — 异步创建容器实例
-	provisioner := repository.NewProvisionerWorker(*cfg, mqClient, k8sClient, taskRepo, probRepo)
+	provisioner := service.NewProvisionerWorker(*cfg, mqClient, k8sClient, taskRepo, probRepo)
 	go func() {
 		if err := provisioner.Start(ctx); err != nil {
 			log.Printf("[Main] Provisioner 异常退出: %v", err)

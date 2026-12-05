@@ -20,7 +20,7 @@ type TaskRepository struct {
 	db *sql.DB
 }
 
-var errTaskFinished = errors.New("任务已进入终态")
+var ErrTaskFinished = errors.New("任务已进入终态")
 
 // NewTaskRepository 构造函数。
 func NewTaskRepository(db *sql.DB) *TaskRepository {
@@ -178,7 +178,7 @@ func (r *TaskRepository) TransitionTask(taskID, newStatus, stage, level, message
 		return fmt.Errorf("读取任务状态失败: %w", err)
 	}
 	if models.IsTaskTerminal(status) {
-		return errTaskFinished
+		return ErrTaskFinished
 	}
 
 	now := time.Now().Format("2006-01-02 15:04:05")

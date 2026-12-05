@@ -11,37 +11,13 @@ import (
 
 	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/config"
+	"github.com/ctf_exec/backend/internal/k8s"
 	"github.com/ctf_exec/backend/internal/logger"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/utils"
 	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 )
-
-// ContainerRuntimeSpec 题目容器运行时规格（导出供 worker 使用）。
-type ContainerRuntimeSpec struct {
-	ProblemType     string
-	DeployMode      string
-	UseKata         bool
-	ImageName       string
-	ImageTag        string
-	ChallengePort   int
-	CPULimit        string
-	MemoryLimit     string
-	Env             json.RawMessage
-	IngressHostTpl  string
-	GlobalIngressTP string
-}
-
-// problemContainerRuntimeSpec 向后兼容别名。
-type problemContainerRuntimeSpec = ContainerRuntimeSpec
-
-func resolveGlobalContainerTTL(ttl int) int {
-	if ttl > 0 {
-		return ttl
-	}
-	return 3600
-}
 
 func enrichChallengeInstance(instance *models.ChallengeInstance) {
 	if instance == nil {
@@ -58,7 +34,7 @@ func (r *ProblemRepository) normalizeInstanceTTL(instance *models.ChallengeInsta
 	if status != "running" && status != "pending" {
 		return
 	}
-	globalTTL := resolveGlobalContainerTTL(r.cfg.Container.DefaultContainerTTL)
+	globalTTL := r.cfg.Container.InstanceTTL()
 	if instance.StartedAt == nil || instance.ExpiredAt == nil {
 		return
 	}
@@ -218,7 +194,7 @@ func (r *ProblemRepository) getProblemDeployMode(problemID string) (string, erro
 }
 
 func (r *ProblemRepository) getSharedRunningInstance(problemID string) (*models.ChallengeInstance, error) {
-	sharedPodName := fmt.Sprintf("chal-%s", shortToken(problemID))
+	sharedPodName := k8s.SharedChallengePodName(problemID)
 	instance := &models.ChallengeInstance{}
 	var podName sql.NullString
 	var namespace sql.NullString
@@ -328,7 +304,7 @@ func (r *ProblemRepository) GetChallengeInstanceForUser(problemID, userID string
 	}
 	defer unlock()
 
-	globalTTL := resolveGlobalContainerTTL(r.cfg.Container.DefaultContainerTTL)
+	globalTTL := r.cfg.Container.InstanceTTL()
 	if cached := r.sharedCacheGet(problemID); cached != nil {
 		cached.UserID = strings.TrimSpace(userID)
 		_ = r.touchSharedLease(strings.TrimSpace(userID), strings.TrimSpace(problemID), cached)
@@ -355,7 +331,7 @@ func (r *ProblemRepository) touchSharedLease(userID, problemID string, instance 
 	if strings.TrimSpace(userID) == "" || strings.TrimSpace(problemID) == "" || instance == nil {
 		return nil
 	}
-	ttl := resolveGlobalContainerTTL(r.cfg.Container.DefaultContainerTTL)
+	ttl := r.cfg.Container.InstanceTTL()
 	namespace := ""
 	podName := ""
 	accessURL := ""
@@ -419,14 +395,14 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 		return nil, apperr.New(apperr.ErrBadRequest, "problem_id/user_id 不能为空")
 	}
 
-	spec, err := r.getProblemContainerRuntimeSpec(cleanProblemID)
+	spec, err := r.GetContainerSpec(cleanProblemID)
 	if err != nil {
 		return nil, err
 	}
 
 	isShared := spec.DeployMode == "shared"
-	flagValue, flagEnvVars, _ := r.resolveAndInjectFlag(cleanProblemID, cleanUserID)
-	globalTTL := resolveGlobalContainerTTL(r.cfg.Container.DefaultContainerTTL)
+	flagValue, flagEnvVars := r.ResolveChallengeFlag(cleanProblemID)
+	globalTTL := r.cfg.Container.InstanceTTL()
 
 	if isShared {
 		unlock, locked := r.lockSharedInstance(cleanProblemID)
@@ -489,11 +465,11 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 
 	instanceID := uuid.New().String()
 
-	namespace := buildChallengeNamespace(cfg.Container.NamespacePrefix, cleanUserID)
-	podName := buildChallengePodName(cleanProblemID, cleanUserID)
+	namespace := k8s.ChallengeNamespace(cfg.Container.NamespacePrefix, cleanUserID)
+	podName := k8s.ChallengePodName(cleanProblemID, cleanUserID)
 	if isShared {
 		namespace = "ctf-shared"
-		podName = fmt.Sprintf("chal-%s", shortToken(cleanProblemID))
+		podName = k8s.SharedChallengePodName(cleanProblemID)
 	}
 	serviceName := podName + "-svc"
 	ingressName := podName + "-ing"
@@ -501,11 +477,11 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 	if isShared {
 		hostUserID = ""
 	}
-	host := renderIngressHost(spec.IngressHostTpl, cfg.Ingress.DomainTemplate, instanceID, cleanProblemID, hostUserID, podName)
+	host := k8s.RenderIngressHost(spec.IngressHostTpl, cfg.Ingress.DomainTemplate, instanceID, cleanProblemID, hostUserID, podName)
 
-	ttlSeconds := resolveGlobalContainerTTL(cfg.Container.DefaultContainerTTL)
+	ttlSeconds := cfg.Container.InstanceTTL()
 
-	if err := r.upsertChallengeInstancePending(instanceID, cleanUserID, cleanProblemID, podName, namespace, flagValue, ttlSeconds); err != nil {
+	if err := r.UpsertChallengeInstancePending(instanceID, cleanUserID, cleanProblemID, podName, namespace, flagValue, ttlSeconds); err != nil {
 		return nil, err
 	}
 
@@ -519,7 +495,7 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 		return nil, fmt.Errorf("创建命名空间失败: %w", err)
 	}
 
-	pod, podErr := buildChallengePod(namespace, podName, spec, cfg, flagEnvVars)
+	pod, podErr := k8s.BuildChallengePod(namespace, podName, spec, cfg, flagEnvVars)
 	if podErr != nil {
 		_ = r.markChallengeInstanceFailed(cleanUserID, cleanProblemID)
 		return nil, fmt.Errorf("构建 Pod 定义失败: %w", podErr)
@@ -529,7 +505,7 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 		return nil, fmt.Errorf("创建 Pod 失败: %w", err)
 	}
 
-	svc := buildChallengeService(namespace, serviceName, podName, spec)
+	svc := k8s.BuildChallengeService(namespace, serviceName, podName, spec)
 	if _, err := r.k8s.CreateService(ctx, namespace, svc); err != nil {
 		_ = r.k8s.DeletePod(ctx, namespace, podName)
 		_ = r.markChallengeInstanceFailed(cleanUserID, cleanProblemID)
@@ -539,7 +515,7 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 	accessURL := ""
 	var nodePort *int
 	if spec.ProblemType == "container_web" {
-		ing := buildChallengeIngress(namespace, ingressName, serviceName, host, cfg.Ingress.Class, cfg.Ingress.TLSEnabled, cfg.Ingress.TLSSecret)
+		ing := k8s.BuildChallengeIngress(namespace, ingressName, serviceName, host, cfg.Ingress.Class, cfg.Ingress.TLSEnabled, cfg.Ingress.TLSSecret)
 		if _, err := r.k8s.CreateIngress(ctx, namespace, ing); err != nil {
 			_ = r.k8s.DeleteService(ctx, namespace, serviceName)
 			_ = r.k8s.DeletePod(ctx, namespace, podName)
@@ -564,11 +540,11 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 			return nil, fmt.Errorf("读取 Service NodePort 失败: %w", npErr)
 		}
 		nodePort = &np
-		nodeHost := r.resolveNodeHost()
+		nodeHost := k8s.ResolveNodeHost(r.cfg.Container)
 		accessURL = fmt.Sprintf("%s:%d", nodeHost, np)
 	}
 
-	if err := r.markChallengeInstanceRunning(cleanUserID, cleanProblemID, accessURL, nodePort); err != nil {
+	if err := r.MarkChallengeInstanceRunning(cleanUserID, cleanProblemID, accessURL, nodePort); err != nil {
 		return nil, err
 	}
 
@@ -637,14 +613,14 @@ func (r *ProblemRepository) DestroyChallengeInstance(problemID, userID string) e
 	}
 
 	r.sharedCacheDel(cleanProblemID)
-	return r.destroyK8sResources(ns, pod, svcName, ingName, cleanUserID, cleanProblemID)
+	return r.DestroyInstanceResources(ns, pod, svcName, ingName, cleanUserID, cleanProblemID)
 }
 
 func (r *ProblemRepository) resolveInstanceNames(instance *models.ChallengeInstance, problemID, userID string) (namespace, podName string) {
 	cfg, _ := config.LoadConfig()
 	if cfg != nil {
-		namespace = buildChallengeNamespace(cfg.Container.NamespacePrefix, userID)
-		podName = buildChallengePodName(problemID, userID)
+		namespace = k8s.ChallengeNamespace(cfg.Container.NamespacePrefix, userID)
+		podName = k8s.ChallengePodName(problemID, userID)
 	}
 	if instance.Namespace != nil && strings.TrimSpace(*instance.Namespace) != "" {
 		namespace = strings.TrimSpace(*instance.Namespace)
@@ -655,7 +631,7 @@ func (r *ProblemRepository) resolveInstanceNames(instance *models.ChallengeInsta
 	return
 }
 
-func (r *ProblemRepository) destroyK8sResources(namespace, podName, serviceName, ingressName, userID, problemID string) error {
+func (r *ProblemRepository) DestroyInstanceResources(namespace, podName, serviceName, ingressName, userID, problemID string) error {
 	ctx := context.Background()
 	var failed []string
 	if err := retryDelete(func() error { return r.k8s.DeleteIngress(ctx, namespace, ingressName) }); err != nil {
@@ -715,13 +691,9 @@ func (r *ProblemRepository) destroySharedK8sResources(namespace, podName, proble
 	return nil
 }
 
-func (r *ProblemRepository) getProblemContainerRuntimeSpec(problemID string) (*problemContainerRuntimeSpec, error) {
-	cfg, cfgErr := config.LoadConfig()
-	if cfgErr != nil {
-		return nil, fmt.Errorf("加载配置失败: %w", cfgErr)
-	}
-
-	spec := &problemContainerRuntimeSpec{GlobalIngressTP: strings.TrimSpace(cfg.Ingress.DomainTemplate)}
+func (r *ProblemRepository) GetContainerSpec(problemID string) (*models.ContainerRuntimeSpec, error) {
+	spec := &models.ContainerRuntimeSpec{}
+	var env []byte
 	err := r.db.QueryRow(`
 		SELECT p.type, p.deploy_mode, p.use_kata,
 		       IFNULL(pc.image_name, ''), IFNULL(pc.image_tag, ''), IFNULL(pc.challenge_port, 0),
@@ -739,7 +711,7 @@ func (r *ProblemRepository) getProblemContainerRuntimeSpec(problemID string) (*p
 		&spec.ChallengePort,
 		&spec.CPULimit,
 		&spec.MemoryLimit,
-		&spec.Env,
+		&env,
 		&spec.IngressHostTpl,
 	)
 	if err != nil {
@@ -748,6 +720,7 @@ func (r *ProblemRepository) getProblemContainerRuntimeSpec(problemID string) (*p
 		}
 		return nil, fmt.Errorf("读取题目容器配置失败: %w", err)
 	}
+	spec.Env = env
 
 	spec.ProblemType = strings.ToLower(strings.TrimSpace(spec.ProblemType))
 	if spec.ProblemType != "container_web" && spec.ProblemType != "container_tcp" {
@@ -783,7 +756,7 @@ func (r *ProblemRepository) ExtendChallengeInstance(ctx context.Context, problem
 		return nil, apperr.New(apperr.ErrBadRequest,
 			fmt.Sprintf("仅剩 10m0s 可延期，当前剩余 %s", remaining.Round(time.Second)))
 	}
-	ttl := resolveGlobalContainerTTL(r.cfg.Container.DefaultContainerTTL)
+	ttl := r.cfg.Container.InstanceTTL()
 	newExpiredAt := expiredAt.Add(time.Duration(ttl/2) * time.Second)
 	_, dbErr := r.db.Exec(`
 		UPDATE challenge_instances SET expired_at = ?
@@ -799,10 +772,10 @@ func (r *ProblemRepository) ExtendChallengeInstance(ctx context.Context, problem
 	return r.finalizeChallengeInstance(inst), nil
 }
 
-func (r *ProblemRepository) resolveAndInjectFlag(problemID, userID string) (string, []corev1.EnvVar, error) {
+func (r *ProblemRepository) ResolveChallengeFlag(problemID string) (string, []corev1.EnvVar) {
 	flag, fErr := r.getProblemFlag(problemID)
 	if fErr != nil || flag == nil {
-		return "", nil, nil
+		return "", nil
 	}
 	var flagValue string
 	switch flag.FlagType {
@@ -823,10 +796,10 @@ func (r *ProblemRepository) resolveAndInjectFlag(problemID, userID string) (stri
 		}
 		envVars = []corev1.EnvVar{{Name: envKey, Value: flagValue}}
 	}
-	return flagValue, envVars, nil
+	return flagValue, envVars
 }
 
-func (r *ProblemRepository) upsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flagValue string, ttlSeconds int) error {
+func (r *ProblemRepository) UpsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flagValue string, ttlSeconds int) error {
 	_, err := r.db.Exec(`
 		INSERT INTO challenge_instances (
 			id, user_id, problem_id, pod_name, namespace, flag_value,
@@ -853,7 +826,7 @@ func (r *ProblemRepository) markChallengeInstanceFailed(userID, problemID string
 	return nil
 }
 
-func (r *ProblemRepository) markChallengeInstanceRunning(userID, problemID, accessURL string, nodePort *int) error {
+func (r *ProblemRepository) MarkChallengeInstanceRunning(userID, problemID, accessURL string, nodePort *int) error {
 	var nodePortValue any
 	if nodePort != nil && *nodePort > 0 {
 		nodePortValue = *nodePort
@@ -960,7 +933,7 @@ func (r *ProblemRepository) cleanupExpiredInstances() {
 		ns, pod := r.resolveExpiredNames(&inst)
 		svcName := pod + "-svc"
 		ingName := pod + "-ing"
-		if err := r.destroyK8sResources(ns, pod, svcName, ingName, inst.UserID, inst.ProblemID); err != nil {
+		if err := r.DestroyInstanceResources(ns, pod, svcName, ingName, inst.UserID, inst.ProblemID); err != nil {
 			log.Printf("[ttl-cleanup] 销毁过期实例 %s/%s 失败: %v", inst.UserID, inst.ProblemID, err)
 			continue
 		}
@@ -986,8 +959,8 @@ func (r *ProblemRepository) markChallengeInstanceDestroyed(userID, problemID str
 func (r *ProblemRepository) resolveExpiredNames(inst *expiredInstance) (namespace, podName string) {
 	cfg, _ := config.LoadConfig()
 	if cfg != nil {
-		namespace = buildChallengeNamespace(cfg.Container.NamespacePrefix, inst.UserID)
-		podName = buildChallengePodName(inst.ProblemID, inst.UserID)
+		namespace = k8s.ChallengeNamespace(cfg.Container.NamespacePrefix, inst.UserID)
+		podName = k8s.ChallengePodName(inst.ProblemID, inst.UserID)
 	}
 	if inst.Namespace.Valid && strings.TrimSpace(inst.Namespace.String) != "" {
 		namespace = strings.TrimSpace(inst.Namespace.String)
@@ -1057,22 +1030,4 @@ func (r *ProblemRepository) cleanupNamespaceIfEmpty(ctx context.Context, namespa
 	}
 	_ = r.k8s.DeleteNamespaceIfEmpty(ctx, namespace)
 	return nil
-}
-
-// --- Worker 可调用的导出方法 ---
-
-// GetContainerSpec 获取题目容器运行时规格（导出供 worker 调用）。
-func (r *ProblemRepository) GetContainerSpec(problemID string) (*ContainerRuntimeSpec, error) {
-	return r.getProblemContainerRuntimeSpec(problemID)
-}
-
-// ResolveFlagEnv 解析 flag 并返回环境变量注入（导出供 worker 调用）。
-func (r *ProblemRepository) ResolveFlagEnv(problemID, userID string) []corev1.EnvVar {
-	_, envVars, _ := r.resolveAndInjectFlag(problemID, userID)
-	return envVars
-}
-
-// CreateInstanceRecord 写入 challenge_instances 运行记录（导出供 worker 调用）。
-func (r *ProblemRepository) CreateInstanceRecord(userID, problemID, accessURL string, nodePort *int) error {
-	return r.markChallengeInstanceRunning(userID, problemID, accessURL, nodePort)
 }

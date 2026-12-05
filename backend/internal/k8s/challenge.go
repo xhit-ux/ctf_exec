@@ -1,4 +1,4 @@
-package repository
+package k8s
 
 import (
 	"encoding/json"
@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ctf_exec/backend/internal/config"
+	"github.com/ctf_exec/backend/internal/models"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -16,7 +17,7 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-func buildChallengePod(namespace, podName string, spec *problemContainerRuntimeSpec, cfg *config.Config, extraEnv []corev1.EnvVar) (*corev1.Pod, error) {
+func BuildChallengePod(namespace, podName string, spec *models.ContainerRuntimeSpec, cfg *config.Config, extraEnv []corev1.EnvVar) (*corev1.Pod, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("容器配置为空")
 	}
@@ -97,7 +98,7 @@ func buildChallengePod(namespace, podName string, spec *problemContainerRuntimeS
 	return pod, nil
 }
 
-func buildChallengeService(namespace, serviceName, podName string, spec *problemContainerRuntimeSpec) *corev1.Service {
+func BuildChallengeService(namespace, serviceName, podName string, spec *models.ContainerRuntimeSpec) *corev1.Service {
 	svcType := corev1.ServiceTypeClusterIP
 	svcPort := int32(80)
 	targetPort := intstr.FromInt(spec.ChallengePort)
@@ -124,7 +125,7 @@ func buildChallengeService(namespace, serviceName, podName string, spec *problem
 	}
 }
 
-func buildChallengeIngress(namespace, ingressName, serviceName, host, ingressClass string, tlsEnabled bool, tlsSecret string) *networkingv1.Ingress {
+func BuildChallengeIngress(namespace, ingressName, serviceName, host, ingressClass string, tlsEnabled bool, tlsSecret string) *networkingv1.Ingress {
 	pathType := networkingv1.PathTypePrefix
 	ing := &networkingv1.Ingress{
 		ObjectMeta: metav1.ObjectMeta{
@@ -169,7 +170,7 @@ func buildChallengeIngress(namespace, ingressName, serviceName, host, ingressCla
 	return ing
 }
 
-func renderIngressHost(problemTpl, defaultTpl, instanceID, problemID, userID, podName string) string {
+func RenderIngressHost(problemTpl, defaultTpl, instanceID, problemID, userID, podName string) string {
 	tpl := strings.TrimSpace(defaultTpl)
 	if tpl == "" {
 		tpl = strings.TrimSpace(problemTpl)
@@ -187,7 +188,7 @@ func renderIngressHost(problemTpl, defaultTpl, instanceID, problemID, userID, po
 	return strings.TrimSpace(replacer.Replace(tpl))
 }
 
-func buildChallengeNamespace(prefix, userID string) string {
+func ChallengeNamespace(prefix, userID string) string {
 	cleanPrefix := sanitizeK8sName(prefix, 30)
 	if cleanPrefix == "" {
 		cleanPrefix = "ctf"
@@ -196,9 +197,13 @@ func buildChallengeNamespace(prefix, userID string) string {
 	return sanitizeK8sName(name, 63)
 }
 
-func buildChallengePodName(problemID, userID string) string {
+func ChallengePodName(problemID, userID string) string {
 	name := fmt.Sprintf("chal-%s-%s", shortToken(problemID), shortToken(userID))
 	return sanitizeK8sName(name, 63)
+}
+
+func SharedChallengePodName(problemID string) string {
+	return "chal-" + shortToken(problemID)
 }
 
 func shortToken(input string) string {
@@ -333,11 +338,11 @@ func mergeEnvVars(base []corev1.EnvVar, appended []corev1.EnvVar) []corev1.EnvVa
 	return merged
 }
 
-func (r *ProblemRepository) resolveNodeHost() string {
-	if r.cfg.Container.PublicHost != "" {
-		return r.cfg.Container.PublicHost
+func ResolveNodeHost(cfg config.ContainerConfig) string {
+	if cfg.PublicHost != "" {
+		return cfg.PublicHost
 	}
-	host := strings.TrimSpace(r.cfg.Container.InfraNodeName)
+	host := strings.TrimSpace(cfg.InfraNodeName)
 	if host != "" {
 		return host
 	}
@@ -346,36 +351,4 @@ func (r *ProblemRepository) resolveNodeHost() string {
 		return strings.TrimSpace(name)
 	}
 	return "127.0.0.1"
-}
-
-func mergeEnvPairs(base [][2]string, appended []corev1.EnvVar) [][2]string {
-	if len(base) == 0 && len(appended) == 0 {
-		return nil
-	}
-	merged := make([][2]string, 0, len(base)+len(appended))
-	index := make(map[string]int, len(base)+len(appended))
-	for _, pair := range base {
-		key := strings.TrimSpace(pair[0])
-		if key == "" {
-			continue
-		}
-		index[key] = len(merged)
-		merged = append(merged, [2]string{key, pair[1]})
-	}
-	for _, env := range appended {
-		key := strings.TrimSpace(env.Name)
-		if key == "" {
-			continue
-		}
-		if i, ok := index[key]; ok {
-			merged[i][1] = env.Value
-			continue
-		}
-		index[key] = len(merged)
-		merged = append(merged, [2]string{key, env.Value})
-	}
-	sort.SliceStable(merged, func(i, j int) bool {
-		return merged[i][0] < merged[j][0]
-	})
-	return merged
 }
