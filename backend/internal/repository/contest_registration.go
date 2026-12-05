@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -12,7 +13,7 @@ import (
 	"github.com/google/uuid"
 )
 
-func lockOpenContestRegistration(tx *sql.Tx, contestID string, joining bool) error {
+func lockOpenContestRegistration(tx *sql.Tx, contestID string) (string, error) {
 	var closed bool
 	var visibility string
 	err := tx.QueryRow(`
@@ -22,18 +23,15 @@ func lockOpenContestRegistration(tx *sql.Tx, contestID string, joining bool) err
 		FROM contests WHERE id = ? FOR UPDATE
 	`, contestID).Scan(&closed, &visibility)
 	if err == sql.ErrNoRows {
-		return apperr.New(apperr.ErrNotFound, "赛事不存在")
+		return "", apperr.New(apperr.ErrNotFound, "赛事不存在")
 	}
 	if err != nil {
-		return fmt.Errorf("查询报名时间失败: %w", err)
-	}
-	if joining && visibility != "public" {
-		return apperr.New(apperr.ErrForbidden, "该赛事需获得参赛授权")
+		return "", fmt.Errorf("查询报名时间失败: %w", err)
 	}
 	if closed {
-		return apperr.New(apperr.ErrConflict, "赛事报名已截止")
+		return "", apperr.New(apperr.ErrConflict, "赛事报名已截止")
 	}
-	return nil
+	return visibility, nil
 }
 
 func lockContestRegistrationSubject(tx *sql.Tx, userID string, teamID *string) (sql.NullString, sql.NullString, error) {
@@ -57,25 +55,69 @@ func lockContestRegistrationSubject(tx *sql.Tx, userID string, teamID *string) (
 
 // JoinContest 在同一事务中写入报名、参赛名单和初始成绩。
 func (r *ContestRepository) JoinContest(contestID, userID string, teamID *string) error {
+	_, err := r.ApplyContestEnrollment(contestID, userID, models.JoinContestRequest{TeamID: teamID})
+	return err
+}
+
+func (r *ContestRepository) ApplyContestEnrollment(contestID, userID string, req models.JoinContestRequest) (string, error) {
 	tx, err := r.db.Begin()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback()
 
-	user, team, err := lockContestRegistrationSubject(tx, userID, teamID)
+	user, team, err := lockContestRegistrationSubject(tx, userID, req.TeamID)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if err = lockOpenContestRegistration(tx, contestID, true); err != nil {
-		return err
+	visibility, err := lockOpenContestRegistration(tx, contestID)
+	if err != nil {
+		return "", err
+	}
+	if visibility != "public" || req.InviteCode != "" {
+		if req.InviteCode == "" {
+			return "", apperr.New(apperr.ErrForbidden, "该赛事需获得参赛授权")
+		}
+		digest := sha256.Sum256([]byte(req.InviteCode))
+		update, err := tx.Exec(`
+			UPDATE contest_invitations SET uses_remaining = uses_remaining - 1
+			WHERE contest_id = ? AND code_digest = ? AND revoked_at IS NULL
+			  AND expires_at > CURRENT_TIMESTAMP AND uses_remaining > 0
+		`, contestID, digest[:])
+		if err != nil {
+			return "", fmt.Errorf("校验赛事邀请失败: %w", err)
+		}
+		changed, err := update.RowsAffected()
+		if err != nil {
+			return "", err
+		}
+		if changed != 1 {
+			return "", apperr.New(apperr.ErrForbidden, "邀请无效、已过期或已用完")
+		}
 	}
 
+	policy, err := contestEnrollmentPolicy(tx, contestID)
+	if err != nil {
+		return "", err
+	}
+	if policy.MaxEntries > 0 {
+		count, err := countActiveContestEnrollments(tx, contestID)
+		if err != nil {
+			return "", err
+		}
+		if count >= int64(policy.MaxEntries) {
+			return "", apperr.New(apperr.ErrConflict, "赛事报名已满")
+		}
+	}
+	status := "approved"
+	if policy.ReviewRequired {
+		status = "pending"
+	}
 	id := uuid.NewString()
 	if _, err := tx.Exec(`
-		INSERT INTO contest_participants (id, contest_id, user_id, team_id) VALUES (?, ?, ?, ?)
-	`, id, contestID, user, team); err != nil {
-		return contestRegistrationError(err)
+		INSERT INTO contest_participants (id, contest_id, user_id, team_id, status) VALUES (?, ?, ?, ?, ?)
+	`, id, contestID, user, team, status); err != nil {
+		return "", contestRegistrationError(err)
 	}
 
 	var affected sql.Result
@@ -90,23 +132,31 @@ func (r *ContestRepository) JoinContest(contestID, userID string, teamID *string
 		`, contestID, userID, id)
 	}
 	if err != nil {
-		return contestRegistrationError(err)
+		return "", contestRegistrationError(err)
 	}
 	count, err := affected.RowsAffected()
 	if err != nil {
-		return err
+		return "", err
 	}
 	if team.Valid && (count < 2 || count > maxTeamMembers) {
-		return apperr.New(apperr.ErrBadRequest, "参赛队伍必须包含 2 至 5 名成员")
+		return "", apperr.New(apperr.ErrBadRequest, "参赛队伍必须包含 2 至 5 名成员")
 	}
+	if status == "approved" {
+		if err := initializeContestScore(tx, contestID, user, team); err != nil {
+			return "", err
+		}
+	}
+	return status, tx.Commit()
+}
 
+func initializeContestScore(tx *sql.Tx, contestID string, user, team sql.NullString) error {
 	if _, err := tx.Exec(`
 		INSERT INTO contest_scores (id, contest_id, user_id, team_id) VALUES (?, ?, ?, ?)
 		ON DUPLICATE KEY UPDATE id = id
 	`, uuid.NewString(), contestID, user, team); err != nil {
 		return fmt.Errorf("初始化赛事成绩失败: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 func contestRegistrationError(err error) error {
@@ -129,7 +179,7 @@ func (r *ContestRepository) LeaveContest(contestID, userID string, teamID *strin
 	if err != nil {
 		return err
 	}
-	if err = lockOpenContestRegistration(tx, contestID, false); err != nil {
+	if _, err = lockOpenContestRegistration(tx, contestID); err != nil {
 		return err
 	}
 

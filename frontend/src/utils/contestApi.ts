@@ -20,6 +20,18 @@ export type Contest = {
 
 export type ContestStatus = 'upcoming' | 'running' | 'ended'
 
+export type ContestEnrollment = {
+  status: '' | 'pending' | 'approved' | 'rejected'
+  team_id?: string
+}
+
+export type ContestInvitation = {
+  id: string
+  expires_at: string
+  uses_remaining: number
+  revoked_at?: string
+}
+
 // v3.0：赛事题目实例（contest_challenges 行）。current_score 由后端按多项式实时计算。
 export type ContestChallenge = {
   id: string
@@ -199,13 +211,20 @@ export async function fetchContestScoreboard(contestID: string, type: 'user' | '
   return asArray<ContestScoreboardEntry>(await response.json())
 }
 
-export async function joinContest(contestID: string, payload?: { team_id?: string }): Promise<void> {
+export async function joinContest(contestID: string, payload?: { team_id?: string; invite_code?: string }): Promise<{ status: ContestEnrollment['status']; message: string }> {
   const response = await apiFetch(apiUrl(`/api/contests/${contestID}/join`), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload || {}),
   })
   await mustOK(response, '报名失败')
+  return response.json()
+}
+
+export async function fetchContestEnrollment(contestID: string): Promise<ContestEnrollment> {
+  const response = await apiFetch(apiUrl(`/api/contests/${contestID}/enrollment`))
+  await mustOK(response, '获取报名状态失败')
+  return response.json()
 }
 
 export async function leaveContest(contestID: string, payload?: { team_id?: string }): Promise<void> {
@@ -221,6 +240,53 @@ export async function fetchContestParticipants(contestID: string, page = 1, page
   const response = await apiFetch(apiUrl(`/api/contests/${contestID}/participants?page=${page}&page_size=${pageSize}`))
   await mustOK(response, '获取参赛者失败')
   return await response.json() as PagedResult<ContestParticipantItem>
+}
+
+export type ContestEnrollmentPolicy = { review_required: boolean; max_entries: number }
+
+export async function fetchContestReviewPolicy(contestID: string): Promise<ContestEnrollmentPolicy> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/enrollment-policy`))
+  await mustOK(response, '读取审核设置失败')
+  return response.json()
+}
+
+export async function updateContestReviewPolicy(contestID: string, policy: ContestEnrollmentPolicy): Promise<void> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/enrollment-policy`), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(policy),
+  })
+  await mustOK(response, '保存审核设置失败')
+}
+
+export async function reviewContestEnrollment(contestID: string, participantID: string, status: 'approved' | 'rejected', reason: string): Promise<void> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/enrollments/${participantID}`), {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status, reason }),
+  })
+  await mustOK(response, '审核报名失败')
+}
+
+export async function fetchContestInvitations(contestID: string, page: number): Promise<{ items: ContestInvitation[]; total: number }> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/invitations?page=${page}&page_size=20`))
+  await mustOK(response, '获取邀请失败')
+  return response.json()
+}
+
+export async function createContestInvitation(contestID: string, uses: number, expiresAt: string): Promise<{ invitation: ContestInvitation; code: string }> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/invitations`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ uses, expires_at: expiresAt }),
+  })
+  await mustOK(response, '创建邀请失败')
+  return response.json()
+}
+
+export async function revokeContestInvitation(contestID: string, invitationID: string): Promise<void> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/invitations/${invitationID}`), { method: 'DELETE' })
+  await mustOK(response, '撤销邀请失败')
 }
 
 export async function fetchContestMySubmissions(contestID: string, page = 1, pageSize = 20, result: '' | 'correct' | 'wrong' = ''): Promise<PagedResult<ContestSubmissionItem>> {

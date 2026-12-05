@@ -20,8 +20,9 @@ import {
   updateContestChallenge,
 } from '../../utils/contestApi'
 import { useContestContext } from './ContestLayout'
+import ContestEnrollmentAdmin from './ContestEnrollmentAdmin'
 
-type AdminTab = 'info' | 'challenges' | 'admins' | 'audit'
+type AdminTab = 'info' | 'challenges' | 'admins' | 'audit' | 'enrollment'
 
 function toDatetimeLocal(input?: string | null): string {
   if (!input) return ''
@@ -324,10 +325,12 @@ export default function ContestAdmin() {
         <button type="button" onClick={() => handleTabSwitch('challenges')} className={`tab-pill ${tab === 'challenges' ? 'tab-pill--active' : ''}`} style={tab === 'challenges' ? tabAccentStyle(tabAccent) : undefined}>题目编排</button>
         <button type="button" onClick={() => handleTabSwitch('admins')} className={`tab-pill ${tab === 'admins' ? 'tab-pill--active' : ''}`} style={tab === 'admins' ? tabAccentStyle(tabAccent) : undefined}>管理员</button>
         <button type="button" onClick={() => handleTabSwitch('audit')} className={`tab-pill ${tab === 'audit' ? 'tab-pill--active' : ''}`} style={tab === 'audit' ? tabAccentStyle(tabAccent) : undefined}>提交审计</button>
+        {canEditAdminModules && <button type="button" onClick={() => handleTabSwitch('enrollment')} className={`tab-pill ${tab === 'enrollment' ? 'tab-pill--active' : ''}`} style={tab === 'enrollment' ? tabAccentStyle(tabAccent) : undefined}>报名管理</button>}
       </div>
 
       {error && <div className="rounded-lg border border-red-100 bg-red-50 px-3 py-2 text-sm text-red-600">{error}</div>}
       {success && <div className="rounded-lg border border-green-100 bg-green-50 px-3 py-2 text-sm text-green-600">{success}</div>}
+      {tab === 'enrollment' && canEditAdminModules && <ContestEnrollmentAdmin key={contest.id} contestID={contest.id} />}
 
       {tab === 'info' && (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">

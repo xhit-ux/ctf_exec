@@ -1,6 +1,7 @@
 package service
 
 import (
+	"crypto/rand"
 	"fmt"
 	"strconv"
 	"strings"
@@ -13,7 +14,8 @@ import (
 
 type ContestService interface {
 	GetContestStatus(contest *models.Contest) string
-	JoinContest(contestID, userID string, teamID *string) error
+	JoinContest(contestID, userID string, req models.JoinContestRequest) (string, error)
+	IssueContestInvitation(contestID string, uses uint32, expires time.Time) (models.ContestInvitation, string, error)
 	LeaveContest(contestID, userID string, teamID *string) error
 	GetContestChallengesForUser(contestID, userID, userRole string) ([]*models.ContestChallengeView, error)
 	GetContestScoreboard(contestID, boardType string, limit int) ([]*models.ContestScoreboardEntry, error)
@@ -46,8 +48,18 @@ func contestStatusAt(contest *models.Contest, at time.Time) string {
 	return "running"
 }
 
-func (s *ContestServiceImpl) JoinContest(contestID, userID string, teamID *string) error {
-	return s.contestRepo.JoinContest(contestID, userID, teamID)
+func (s *ContestServiceImpl) JoinContest(contestID, userID string, req models.JoinContestRequest) (string, error) {
+	req.InviteCode = strings.TrimSpace(req.InviteCode)
+	return s.contestRepo.ApplyContestEnrollment(contestID, userID, req)
+}
+
+func (s *ContestServiceImpl) IssueContestInvitation(contestID string, uses uint32, expires time.Time) (models.ContestInvitation, string, error) {
+	if uses == 0 || !expires.After(time.Now()) {
+		return models.ContestInvitation{}, "", apperr.New(apperr.ErrBadRequest, "请填写有效的邀请次数和截止时间")
+	}
+	code := rand.Text()
+	invite, err := s.contestRepo.CreateContestInvitation(contestID, code, int(uses), expires)
+	return invite, code, err
 }
 
 func (s *ContestServiceImpl) LeaveContest(contestID, userID string, teamID *string) error {

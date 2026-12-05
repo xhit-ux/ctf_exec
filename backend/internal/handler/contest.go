@@ -275,31 +275,23 @@ func (h *ContestHandler) JoinContestGin(c *gin.Context) {
 		return
 	}
 
-	contest, ok := h.contestView(c)
-	if !ok {
-		return
-	}
-	if contest.IsParticipant {
-		writeConflict(c, "已获得该赛事参赛资格")
-		return
-	}
-	if contest.Visibility != "public" {
-		writeForbidden(c, "该赛事需获得参赛授权")
-		return
-	}
-
 	var req models.JoinContestRequest
 	if err := c.ShouldBindJSON(&req); err != nil && !errors.Is(err, io.EOF) {
 		writeBadRequest(c, "请求体格式错误")
 		return
 	}
 
-	if err := h.svc.JoinContest(contest.ID, claims.UserID, req.TeamID); err != nil {
+	status, err := h.svc.JoinContest(c.Param("id"), claims.UserID, req)
+	if err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "报名成功"})
+	message := "报名成功"
+	if status == "pending" {
+		message = "报名已提交，等待审核"
+	}
+	c.JSON(http.StatusOK, gin.H{"message": message, "status": status})
 }
 
 func (h *ContestHandler) LeaveContestGin(c *gin.Context) {
@@ -399,7 +391,7 @@ func (h *ContestHandler) GetContestParticipantsGin(c *gin.Context) {
 	}
 
 	offset := (page - 1) * pageSize
-	items, total, err := h.repo.ListContestParticipants(contest.ID, offset, pageSize)
+	items, total, err := h.repo.ListContestParticipants(contest.ID, contest.AdminRole != "", offset, pageSize)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
