@@ -1,50 +1,60 @@
 import React, { useEffect, useState } from 'react'
 
 
-import { Submission } from '../types'
 import { apiUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
+import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
+
+type SubmissionRecord = {
+  id: string
+  problem_id?: string
+  problem_title?: string
+  contest_id?: string
+  flag?: string
+  is_correct: boolean
+  score_awarded: number
+  created_at: string
+}
 
 export default function MySubmissions() {
-  const [subs, setSubs] = useState<Submission[]>([])
+  const [subs, setSubs] = useState<SubmissionRecord[]>([])
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
+    let active = true
     const fetchSubmissions = async () => {
-      let keepLoading = false
-
       try {
         const res = await apiFetch(apiUrl('/api/submissions/me'))
-        if (res.status === 401) {
-          keepLoading = true
-          return
-        }
-        if (res.ok) {
-          const data = await res.json()
-          // 后端返回的字段名可能与前端 Submission 类型不同，需要映射
-          // Backend: id, user_id, problem_id, flag, is_correct, created_at
-          // Frontend Type: problemId, flag, correct, time
-          const mapped = data.map((item: any) => ({
-            problemId: item.problem_id,
-            problemTitle: item.problem_title,
-            flag: item.flag,
-            correct: item.is_correct,
-            time: item.created_at
-          }))
-          setSubs(mapped)
-        }
+        if (!res.ok) throw new Error(await readSafeErrorMessage(res, '获取提交记录失败'))
+        const data: SubmissionRecord[] | null = await res.json()
+        if (active) setSubs(data ?? [])
       } catch (err) {
-        console.error('Failed to fetch submissions', err)
+        if (active) setError(fromUnknownError(err, '获取提交记录失败'))
       } finally {
-        if (!keepLoading) {
-          setLoading(false)
-        }
+        if (active) setLoading(false)
       }
     }
-    fetchSubmissions()
-  }, [])
+    void fetchSubmissions()
+    return () => {
+      active = false
+    }
+  }, [attempt])
 
   if (loading) return <div className="p-10 text-center font-medium text-gray-600">加载中...</div>
+  if (error) {
+    return (
+      <div className="glass-card p-6">
+        <p role="alert" className="mb-3 text-red-700">{error}</p>
+        <button type="button" className="btn-secondary" onClick={() => {
+          setLoading(true)
+          setError('')
+          setAttempt((previous) => previous + 1)
+        }}>重试</button>
+      </div>
+    )
+  }
 
   return (
     <div className="max-w-6xl mx-auto w-full">
@@ -71,17 +81,19 @@ export default function MySubmissions() {
                 <th className="px-6 py-4 border-b border-gray-100">题目</th>
                 <th className="px-6 py-4 border-b border-gray-100">提交详情 (Flag)</th>
                 <th className="px-6 py-4 border-b border-gray-100">判题结果</th>
+                <th className="px-6 py-4 border-b border-gray-100">范围</th>
+                <th className="px-6 py-4 border-b border-gray-100">得分</th>
                 <th className="px-6 py-4 border-b border-gray-100">提交时间</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {subs.map((s, idx) => {
+              {subs.map((s) => {
                 return (
-                  <tr key={idx} className={`hover:bg-gray-50 transition-colors ${s.correct ? 'bg-green-50/20' : 'bg-red-50/10'}`}>
-                    <td className="px-6 py-4 whitespace-nowrap font-medium text-gray-900">{s.problemTitle || (s.problemId ? `#${s.problemId}` : '已删除题目')}</td>
+                  <tr key={s.id} className={`hover:bg-gray-50 transition-colors ${s.is_correct ? 'bg-green-50/20' : 'bg-red-50/10'}`}>
+                    <td className="px-6 py-4 whitespace-nowrap font-medium text-gray-900">{s.problem_title || (s.problem_id ? `#${s.problem_id}` : '已删除题目')}</td>
                     <td className="px-6 py-4 max-w-xs truncate text-gray-600 font-mono text-sm">{s.flag}</td>
                     <td className="px-6 py-4 whitespace-nowrap">
-                      {s.correct ? (
+                      {s.is_correct ? (
                         <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-green-100 text-green-800">
                           <svg className="w-3 h-3 mr-1" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M5 13l4 4L19 7" />
@@ -97,7 +109,9 @@ export default function MySubmissions() {
                         </span>
                       )}
                     </td>
-                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{new Date(s.time).toLocaleString()}</td>
+                    <td className="px-6 py-4 whitespace-nowrap">{s.contest_id ? '赛事' : '练习'}</td>
+                    <td className="px-6 py-4">{s.score_awarded}</td>
+                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{new Date(s.created_at).toLocaleString()}</td>
                   </tr>
                 )
               })}

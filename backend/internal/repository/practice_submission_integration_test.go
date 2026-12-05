@@ -110,4 +110,23 @@ func TestPracticeSubmissionAwardsOnce(t *testing.T) {
 			t.Fatalf("练习提交记录反映的积分不正确 %d", submission.ScoreAwarded)
 		}
 	}
+
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO problems (id, title, category, difficulty, platform_score) VALUES (?, ?, ?, ?, ?)",
+		invalid.ProblemID, "Practice score recovery", "misc", "easy", points); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := repo.CreateSubmission(user.ID, &invalid, points)
+	if err != nil || retried.ScoreAwarded != points {
+		t.Fatalf("恢复后未正确授分 %v", err)
+	}
+	if _, err := repo.CreateSubmission(user.ID, &invalid, points); !errors.Is(err, apperr.ErrConflict) {
+		t.Fatalf("恢复后重复提交应返回冲突 %v", err)
+	}
+	if err := db.QueryRowContext(t.Context(), "SELECT score, solved_count FROM users WHERE id = ?", user.ID).Scan(&score, &solvedCount); err != nil {
+		t.Fatal(err)
+	}
+	history, err = repo.GetSubmissionsByUserID(user.ID)
+	if err != nil || score != 2*points || solvedCount != 2 || len(history) != 3 {
+		t.Fatalf("恢复后记录数 %d、积分 %d、解题数 %d、错误 %v", len(history), score, solvedCount, err)
+	}
 }

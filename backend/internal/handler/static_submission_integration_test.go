@@ -1,0 +1,200 @@
+//go:build integration
+
+package handler
+
+import (
+	"bytes"
+	"database/sql"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/ctf_exec/backend/internal/authsession"
+	"github.com/ctf_exec/backend/internal/config"
+	"github.com/ctf_exec/backend/internal/middleware"
+	"github.com/ctf_exec/backend/internal/models"
+	"github.com/ctf_exec/backend/internal/repository"
+	"github.com/ctf_exec/backend/internal/service"
+	"github.com/ctf_exec/backend/internal/utils"
+	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestStaticSubmissionAndHistory(t *testing.T) {
+	dsn, err := mysql.ParseDSN(os.Getenv("CTF_TEST_MYSQL"))
+	if err != nil || dsn.Net != "tcp" || dsn.DBName != "ctf_exec" {
+		t.Fatal("请配置独立的 MySQL 测试数据库")
+	}
+	host, _, err := net.SplitHostPort(dsn.Addr)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		t.Fatal("测试数据库必须绑定本机回环地址")
+	}
+	redisAddr := os.Getenv("CTF_TEST_REDIS")
+	host, _, err = net.SplitHostPort(redisAddr)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		t.Fatal("测试 Redis 必须绑定本机回环地址")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := sql.Open("mysql", dsn.FormatDSN())
+	must(err)
+	defer db.Close()
+	cache := redis.NewClient(&redis.Options{Addr: redisAddr})
+	defer cache.Close()
+	store := authsession.NewStore(cache, db)
+	users := repository.NewUserRepository(db)
+	contests := repository.NewContestRepository(db)
+	problems := repository.NewProblemRepository(db, nil, nil, nil, nil)
+	submissions := repository.NewSubmissionRepository(db)
+	contestService := service.NewContestService(contests, nil)
+	submissionService := service.NewSubmissionService(submissions, problems, contestService, cache, 60, 60)
+	handler := NewSubmissionHandler(submissions, problems, submissionService)
+	router := gin.New()
+	must(router.SetTrustedProxies(nil))
+	group := router.Group("/api/submissions", middleware.GinAuthMiddlewareWithRepo(users, store))
+	group.POST("", handler.SubmitFlagGin)
+	group.GET("/me", handler.GetMySubmissionsGin)
+
+	utils.InitJWTConfig(config.JWTConfig{Secret: uuid.NewString(), AccessExpiration: time.Minute})
+	hash, err := utils.HashPassword(uuid.NewString())
+	must(err)
+	account := func() (*models.User, string) {
+		t.Helper()
+		name := "static_" + uuid.NewString()[:8]
+		user, err := users.CreateUser(&models.RegisterRequest{Username: name, Email: name + "@example.invalid"}, hash, "127.0.0.1")
+		must(err)
+		token, claims, err := utils.GenerateAccessToken(user.ID, user.Username, user.Role)
+		must(err)
+		must(store.CreateSession(t.Context(), claims))
+		return user, token
+	}
+	user, token := account()
+	_, otherToken := account()
+	execute := func(query string, args ...any) {
+		t.Helper()
+		_, err := db.ExecContext(t.Context(), query, args...)
+		must(err)
+	}
+	request := func(method, path, token string, data any, want int) []byte {
+		t.Helper()
+		body, err := json.Marshal(data)
+		must(err)
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "ctf_access_token", Value: token})
+		}
+		resp := httptest.NewRecorder()
+		router.ServeHTTP(resp, req)
+		if resp.Code != want {
+			t.Fatalf("%s %s 返回 %d，预期 %d，响应 %s", method, path, resp.Code, want, resp.Body)
+		}
+		return resp.Body.Bytes()
+	}
+	const path = "/api/submissions"
+	request(http.MethodGet, path+"/me", "", nil, http.StatusUnauthorized)
+	for _, credential := range []string{token, otherToken} {
+		if body := request(http.MethodGet, path+"/me", credential, nil, http.StatusOK); string(body) != "[]" {
+			t.Fatalf("无提交记录时应返回空数组，收到 %s", body)
+		}
+	}
+	const points, fixedScore = 80, 100
+	contestID := uuid.NewString()
+	execute("INSERT INTO contests (id, title) VALUES (?, '静态题测试赛事')", contestID)
+	must(contests.JoinContest(contestID, user.ID, nil))
+	wantHistory := make(map[string]models.Submission)
+	for _, test := range []struct {
+		rule, preset, correct string
+		wrong                 []string
+	}{
+		{utils.FlagRuleExact, "Match Value", "Match Value", []string{"match value", "MatchValue", " Match Value "}},
+		{utils.FlagRuleCaseInsensitive, "Match Value", "MATCH VALUE", []string{"Other Value", "MatchValue", " MATCH VALUE "}},
+		{utils.FlagRuleRegex, "^Match [0-9]{2}$", "Match 42", []string{"match 42", "Match42", " Match 42 ", "Match 4"}},
+		{utils.FlagRuleContains, "Match Value", "prefix MATCH VALUE suffix", []string{"MatchValue", "Match Another Value"}},
+	} {
+		{
+			id := uuid.NewString()
+			execute("INSERT INTO problems (id, title, category, difficulty, status, platform_score) VALUES (?, ?, 'misc', 'easy', 'ready', ?)", id, test.rule, points)
+			var hash, pattern any
+			if test.rule == utils.FlagRuleExact || test.rule == utils.FlagRuleCaseInsensitive {
+				prepared, err := utils.PrepareStaticFlagHash(test.rule, test.preset)
+				must(err)
+				hash = prepared
+			} else {
+				pattern = test.preset
+			}
+			execute("INSERT INTO problem_flags (problem_id, flag_rule, flag_hash, flag_pattern) VALUES (?, ?, ?, ?)", id, test.rule, hash, pattern)
+			submit := func(flag string, contest *string, want int, awarded int, correct bool) {
+				t.Helper()
+				body := request(http.MethodPost, path, token, models.CreateSubmissionRequest{ProblemID: id, Flag: flag, ContestID: contest}, want)
+				if want != http.StatusCreated {
+					return
+				}
+				var got models.Submission
+				must(json.Unmarshal(body, &got))
+				if got.ID == "" || got.UserID == nil || *got.UserID != user.ID || got.ProblemID != id || got.ProblemTitle != test.rule ||
+					got.IsCorrect != correct || got.ScoreAwarded != awarded || got.CreatedAt.IsZero() ||
+					(contest == nil && got.ContestID != nil) || (contest != nil && (got.ContestID == nil || *got.ContestID != *contest)) {
+					t.Fatalf("判题响应错误 %+v", got)
+				}
+				wantHistory[got.ID] = got
+			}
+			submit("   ", nil, http.StatusBadRequest, 0, false)
+			for _, wrong := range test.wrong {
+				submit(wrong, nil, http.StatusCreated, 0, false)
+			}
+			score := fixedScore
+			must(contests.AddChallengeToContest(contestID, id, &models.ContestChallengeBindRequest{ContestScore: &score}))
+			if test.rule == utils.FlagRuleExact {
+				submit(test.correct, &contestID, http.StatusCreated, fixedScore, true)
+			}
+			submit(test.correct, nil, http.StatusCreated, points, true)
+			submit(test.correct, nil, http.StatusConflict, 0, false)
+			if test.rule != utils.FlagRuleExact {
+				submit(test.correct, &contestID, http.StatusCreated, fixedScore, true)
+			}
+			submit(test.correct, &contestID, http.StatusConflict, 0, false)
+		}
+	}
+
+	var history []models.Submission
+	must(json.Unmarshal(request(http.MethodGet, path+"/me", token, nil, http.StatusOK), &history))
+	if len(history) != len(wantHistory) {
+		t.Fatalf("提交历史包含 %d 条记录，预期 %d 条", len(history), len(wantHistory))
+	}
+	for _, got := range history {
+		want, exists := wantHistory[got.ID]
+		flag := want.Flag
+		if want.IsCorrect {
+			flag = "flag{***}"
+		}
+		if !exists || got.UserID == nil || *got.UserID != user.ID || got.ProblemID != want.ProblemID || got.ProblemTitle != want.ProblemTitle ||
+			got.IsCorrect != want.IsCorrect || got.ScoreAwarded != want.ScoreAwarded || got.Flag != flag || got.CreatedAt.IsZero() ||
+			(want.ContestID == nil && got.ContestID != nil) || (want.ContestID != nil && (got.ContestID == nil || *got.ContestID != *want.ContestID)) {
+			t.Fatalf("提交历史记录错误 %+v", got)
+		}
+		delete(wantHistory, got.ID)
+	}
+	if body := request(http.MethodGet, path+"/me", otherToken, nil, http.StatusOK); string(body) != "[]" {
+		t.Fatalf("其他用户读到不属于自己的记录 %s", body)
+	}
+	var score, solved int
+	must(db.QueryRowContext(t.Context(), "SELECT score, solved_count FROM users WHERE id = ?", user.ID).Scan(&score, &solved))
+	if score != 4*points || solved != 4 {
+		t.Fatalf("练习累计得分 %d，解出 %d 道", score, solved)
+	}
+	must(db.QueryRowContext(t.Context(), "SELECT score, solved_count FROM contest_scores WHERE contest_id = ? AND user_id = ?", contestID, user.ID).Scan(&score, &solved))
+	if score != 4*fixedScore || solved != 4 {
+		t.Fatalf("赛事累计得分 %d，解出 %d 道", score, solved)
+	}
+}
