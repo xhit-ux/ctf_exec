@@ -815,23 +815,35 @@ func (r *ContestRepository) ListContestMySubmissions(contestID, userID, result s
 	return items, total, rows.Err()
 }
 
+type ContestSubmissionFilter struct {
+	UserID    string
+	TeamID    string
+	ProblemID string
+	Result    string
+	IncludeIP bool
+}
+
 // ListContestSubmissions 查询赛事提交审计记录。
-func (r *ContestRepository) ListContestSubmissions(contestID string, offset, limit int, userID string, problemID string, result string) ([]*models.ContestSubmissionItem, int, error) {
+func (r *ContestRepository) ListContestSubmissions(contestID string, offset, limit int, filter ContestSubmissionFilter) ([]*models.ContestSubmissionItem, int, error) {
 	filters := []string{"s.contest_id = ?"}
 	args := []interface{}{contestID}
 
-	if strings.TrimSpace(userID) != "" {
+	if filter.UserID != "" {
 		filters = append(filters, "s.user_id = ?")
-		args = append(args, strings.TrimSpace(userID))
+		args = append(args, filter.UserID)
 	}
-	if strings.TrimSpace(problemID) != "" {
+	if filter.TeamID != "" {
+		filters = append(filters, "s.team_id = ?")
+		args = append(args, filter.TeamID)
+	}
+	if filter.ProblemID != "" {
 		filters = append(filters, "s.problem_id = ?")
-		args = append(args, strings.TrimSpace(problemID))
+		args = append(args, filter.ProblemID)
 	}
-	if strings.EqualFold(result, "correct") {
+	if filter.Result == "correct" {
 		filters = append(filters, "s.is_correct = 1")
 	}
-	if strings.EqualFold(result, "wrong") {
+	if filter.Result == "wrong" {
 		filters = append(filters, "s.is_correct = 0")
 	}
 
@@ -844,18 +856,20 @@ func (r *ContestRepository) ListContestSubmissions(contestID string, offset, lim
 	}
 
 	query := `
-		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, s.is_correct, s.score_awarded, s.ip_address, s.created_at,
+		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, s.is_correct, s.score_awarded,
+		       CASE WHEN ? THEN s.ip_address END, s.created_at,
 		       u.username, u.display_name, t.name, p.title
 		FROM submissions s
 		LEFT JOIN users u ON s.user_id = u.id
 		LEFT JOIN teams t ON s.team_id = t.id
 		LEFT JOIN problems p ON s.problem_id = p.id
 	` + whereSQL + `
-		ORDER BY s.created_at DESC
+		ORDER BY s.created_at DESC, s.id DESC
 		LIMIT ? OFFSET ?
 	`
 
-	queryArgs := make([]interface{}, 0, len(args)+2)
+	queryArgs := make([]interface{}, 0, len(args)+3)
+	queryArgs = append(queryArgs, filter.IncludeIP)
 	queryArgs = append(queryArgs, args...)
 	queryArgs = append(queryArgs, limit, offset)
 
@@ -935,5 +949,5 @@ func (r *ContestRepository) ListContestSubmissions(contestID string, offset, lim
 		items = append(items, item)
 	}
 
-	return items, total, nil
+	return items, total, rows.Err()
 }
