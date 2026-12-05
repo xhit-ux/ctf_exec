@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -60,6 +61,14 @@ func TestRefreshRotation(t *testing.T) {
 			RememberMeRefreshExpiration: 24 * time.Hour,
 		},
 		Session: config.SessionConfig{UserMaxActiveSessions: 4},
+		LoginGuard: config.LoginGuardConfig{
+			AccountFailLimit:    3,
+			AccountFailWindow:   time.Minute,
+			AccountLockDuration: 3 * time.Second,
+			IPFailLimit:         20,
+			IPFailWindow:        time.Minute,
+			IPLockDuration:      time.Minute,
+		},
 		AuthCookie: config.AuthCookieConfig{
 			AccessTokenName:  "ctf_access_token",
 			RefreshTokenName: "ctf_refresh_token",
@@ -107,6 +116,9 @@ func TestRefreshRotation(t *testing.T) {
 		}
 		if access == nil || refresh == nil {
 			t.Fatal("成功响应缺少凭证 Cookie")
+		}
+		if access.Path != "/" || refresh.Path != "/api/auth" || access.Domain != "" || refresh.Domain != "" {
+			t.Fatal("凭证 Cookie 作用范围不正确")
 		}
 		return access, refresh
 	}
@@ -201,6 +213,82 @@ func TestRefreshRotation(t *testing.T) {
 			latestAccess, latestRefresh := readCookies(t, retry)
 			requireStatus(t, request(http.MethodPost, "/api/auth/logout", nil, latestAccess, latestRefresh), http.StatusOK)
 			requireStatus(t, request(http.MethodPost, "/api/auth/refresh", nil, latestRefresh), http.StatusUnauthorized)
+
+			loginWith := func(identifier, supplied string, remember bool) *httptest.ResponseRecorder {
+				t.Helper()
+				body, err := json.Marshal(models.LoginRequest{Identifier: identifier, Password: supplied, RememberMe: remember})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return request(http.MethodPost, "/api/auth/login", body)
+			}
+			unknown := loginWith("missing_"+uuid.NewString()[:8], password, false)
+			wrong := loginWith(username, "incorrect", false)
+			requireStatus(t, unknown, http.StatusUnauthorized)
+			requireStatus(t, wrong, http.StatusUnauthorized)
+			if !bytes.Equal(wrong.Body.Bytes(), unknown.Body.Bytes()) {
+				t.Fatal("错误密码和未知账号的公开响应不同")
+			}
+			requireStatus(t, loginWith(user.Email, "incorrect", false), http.StatusUnauthorized)
+			locked := loginWith(username, "incorrect", false)
+			requireStatus(t, locked, http.StatusTooManyRequests)
+			if seconds, err := strconv.Atoi(locked.Header().Get("Retry-After")); err != nil || seconds <= 0 {
+				t.Fatal("登录频率限制缺少有效的 Retry-After")
+			}
+			requireStatus(t, loginWith(user.Email, password, false), http.StatusTooManyRequests)
+			time.Sleep(cfg.LoginGuard.AccountLockDuration + 50*time.Millisecond)
+			emailLogin := loginWith(user.Email, password, false)
+			requireStatus(t, emailLogin, http.StatusOK)
+			emailAccess, emailRefresh := readCookies(t, emailLogin)
+			nameLogin := loginWith(username, password, true)
+			requireStatus(t, nameLogin, http.StatusOK)
+			nameAccess, nameRefresh := readCookies(t, nameLogin)
+			wantEmailStatus := http.StatusOK
+			if role == models.RoleSiteAdmin {
+				wantEmailStatus = http.StatusUnauthorized
+				if nameRefresh.MaxAge != emailRefresh.MaxAge {
+					t.Fatal("管理员的记住登录选项延长了会话")
+				}
+			} else if nameRefresh.MaxAge <= emailRefresh.MaxAge {
+				t.Fatal("普通用户的记住登录选项未延长会话")
+			}
+			requireStatus(t, request(http.MethodGet, "/api/auth/me", nil), http.StatusUnauthorized)
+			expiredConfig := cfg.JWT
+			expiredConfig.AccessExpiration = -time.Minute
+			utils.InitJWTConfig(expiredConfig)
+			expired, _, expiredErr := utils.GenerateAccessToken(user.ID, username, role)
+			utils.InitJWTConfig(cfg.JWT)
+			if expiredErr != nil {
+				t.Fatal(expiredErr)
+			}
+			requireStatus(t, request(http.MethodGet, "/api/auth/me", nil, &http.Cookie{
+				Name: cfg.AuthCookie.AccessTokenName, Value: expired,
+			}), http.StatusUnauthorized)
+			requireStatus(t, request(http.MethodGet, "/api/auth/me", nil, emailAccess), wantEmailStatus)
+			me := request(http.MethodGet, "/api/auth/me", nil, nameAccess)
+			requireStatus(t, me, http.StatusOK)
+			var details map[string]json.RawMessage
+			if err := json.Unmarshal(me.Body.Bytes(), &details); err != nil {
+				t.Fatal(err)
+			}
+			for _, field := range []string{"password", "password_hash", "token", "refresh_token"} {
+				if _, found := details[field]; found {
+					t.Fatalf("当前用户接口返回凭证字段 %s", field)
+				}
+			}
+			signedOut := request(http.MethodPost, "/api/auth/logout", nil, nameAccess, nameRefresh)
+			requireStatus(t, signedOut, http.StatusOK)
+			cleared := signedOut.Result().Cookies()
+			if len(cleared) != 2 || cleared[0].MaxAge >= 0 || cleared[1].MaxAge >= 0 {
+				t.Fatal("注销响应未清除两个凭证 Cookie")
+			}
+			requireStatus(t, request(http.MethodGet, "/api/auth/me", nil, nameAccess), http.StatusUnauthorized)
+			requireStatus(t, request(http.MethodGet, "/api/auth/me", nil, emailAccess), wantEmailStatus)
+			if _, err := db.ExecContext(t.Context(), "UPDATE users SET is_active=0 WHERE id=?", user.ID); err != nil {
+				t.Fatal(err)
+			}
+			requireStatus(t, loginWith(username, password, false), http.StatusUnauthorized)
+			requireStatus(t, loginWith(user.Email, password, false), http.StatusUnauthorized)
 		})
 	}
 }

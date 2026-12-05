@@ -19,7 +19,7 @@ type ContestService interface {
 	LeaveContest(contestID, userID string, teamID *string) error
 	GetContestChallengesForUser(contestID, userID, userRole string) ([]*models.ContestChallengeView, error)
 	GetContestScoreboard(contestID, boardType string, limit int) ([]*models.ContestScoreboardEntry, error)
-	ValidateContestSubmission(contestID, userID string, problemID string) (*models.ContestParticipantScope, error)
+	ValidateContestSubmission(contestID, userID, problemID string, receivedAt time.Time) (*models.ContestParticipantScope, error)
 }
 
 type ContestServiceImpl struct {
@@ -35,11 +35,14 @@ func NewContestService(contestRepo *repository.ContestRepository, contestAdminRe
 }
 
 func (s *ContestServiceImpl) GetContestStatus(contest *models.Contest) string {
-	now := time.Now()
-	if contest.StartTime != nil && now.Before(*contest.StartTime) {
+	return contestStatusAt(contest, time.Now())
+}
+
+func contestStatusAt(contest *models.Contest, at time.Time) string {
+	if contest.StartTime != nil && at.Before(*contest.StartTime) {
 		return "upcoming"
 	}
-	if contest.EndTime != nil && !now.Before(*contest.EndTime) {
+	if contest.EndTime != nil && !at.Before(*contest.EndTime) {
 		return "ended"
 	}
 	return "running"
@@ -115,13 +118,13 @@ func (s *ContestServiceImpl) GetContestScoreboard(contestID, boardType string, l
 	return s.contestRepo.GetContestScoreboardFromDB(contestID, boardType == "team", limit)
 }
 
-func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID string, problemID string) (*models.ContestParticipantScope, error) {
+func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID, problemID string, receivedAt time.Time) (*models.ContestParticipantScope, error) {
 	contest, err := s.contestRepo.GetContestByID(contestID)
 	if err != nil {
 		return nil, err
 	}
 
-	if s.GetContestStatus(contest) != "running" {
+	if contestStatusAt(contest, receivedAt) != "running" {
 		return nil, apperr.New(apperr.ErrBadRequest, "赛事未处于进行中")
 	}
 

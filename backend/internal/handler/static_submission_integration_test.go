@@ -154,8 +154,17 @@ func TestStaticSubmissionAndHistory(t *testing.T) {
 				submit(wrong, nil, http.StatusCreated, 0, false)
 			}
 			score := fixedScore
+			if test.rule == utils.FlagRuleExact {
+				submit(test.correct, &contestID, http.StatusBadRequest, 0, false)
+			}
 			must(contests.AddChallengeToContest(contestID, id, &models.ContestChallengeBindRequest{ContestScore: &score}))
 			if test.rule == utils.FlagRuleExact {
+				execute("UPDATE contests SET start_time = NOW() + INTERVAL 1 HOUR WHERE id = ?", contestID)
+				submit(test.correct, &contestID, http.StatusBadRequest, 0, false)
+				execute("UPDATE contests SET start_time = NOW() - INTERVAL 1 HOUR WHERE id = ?", contestID)
+				request(http.MethodPost, path, otherToken, models.CreateSubmissionRequest{
+					ProblemID: id, Flag: test.correct, ContestID: &contestID,
+				}, http.StatusForbidden)
 				submit(test.correct, &contestID, http.StatusCreated, fixedScore, true)
 			}
 			submit(test.correct, nil, http.StatusCreated, points, true)
@@ -164,6 +173,10 @@ func TestStaticSubmissionAndHistory(t *testing.T) {
 				submit(test.correct, &contestID, http.StatusCreated, fixedScore, true)
 			}
 			submit(test.correct, &contestID, http.StatusConflict, 0, false)
+			if test.rule == utils.FlagRuleContains {
+				execute("UPDATE contests SET end_time = NOW() - INTERVAL 1 SECOND WHERE id = ?", contestID)
+				submit(test.correct, &contestID, http.StatusBadRequest, 0, false)
+			}
 		}
 	}
 
