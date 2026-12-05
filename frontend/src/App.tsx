@@ -36,11 +36,13 @@ import ContestEditAdminPage from './pages/admin/ContestEdit'
 
 function LegacyContestRedirect() {
   const { id } = useParams()
-  return <Navigate to={id ? `/contest/${id}` : '/contests'} replace />
+  const { search, hash } = useLocation()
+  return <Navigate to={{ pathname: id ? `/contest/${id}` : '/contests', search, hash }} replace />
 }
 
 function LegacyProblemListRedirect() {
-  return <Navigate to="/problems" replace />
+  const { search, hash } = useLocation()
+  return <Navigate to={{ pathname: '/problems', search, hash }} replace />
 }
 
 function LegacyProblemDetailRedirect() {
@@ -62,18 +64,22 @@ function LegacyProblemPublishRedirect() {
 
 function SpecContestScoreboardRedirect() {
   const { cid } = useParams()
-  return <Navigate to={cid ? `/contest/${cid}/board` : '/contests'} replace />
+  const { search, hash } = useLocation()
+  return <Navigate to={{ pathname: cid ? `/contest/${cid}/board` : '/contests', search, hash }} replace />
 }
 
 function SpecContestManageRedirect() {
   const { cid } = useParams()
-  return <Navigate to={cid ? `/contest/${cid}/admin` : '/contests'} replace />
+  const { search, hash } = useLocation()
+  return <Navigate to={{ pathname: cid ? `/contest/${cid}/admin` : '/contests', search, hash }} replace />
 }
 
 function SpecContestProblemDetailRedirect() {
   const { cid, id } = useParams()
   const location = useLocation()
-  return <Navigate to={{ pathname: cid && id ? `/problems/${id}` : '/problems', search: cid ? `contest_id=${cid}` : undefined }} replace />
+  const search = new URLSearchParams(location.search)
+  if (cid && id) search.set('contest_id', cid)
+  return <Navigate to={{ pathname: cid && id ? `/problems/${id}` : '/problems', search: search.toString(), hash: location.hash }} replace />
 }
 
 function OwnProfileRedirect() {

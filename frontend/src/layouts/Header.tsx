@@ -40,6 +40,8 @@ export default function Header() {
   const [menuOpen, setMenuOpen] = useState(false)
   const [hoveredLink, setHoveredLink] = useState<string>()
   const [focusedLink, setFocusedLink] = useState<string>()
+  const mobileButton = useRef<HTMLButtonElement>(null)
+  const mobilePanel = useRef<HTMLElement>(null)
   const desktopNav = useRef<HTMLElement>(null)
   const highlight = useRef<HTMLSpanElement>(null)
   const accent = useRef<TabAccent>()
@@ -89,6 +91,18 @@ export default function Header() {
   const score = user?.score ?? 0
   const level = getLevelInfo(score)
 
+  const closeMobileMenu = () => {
+    setMenuOpen(false)
+    mobileButton.current?.focus()
+  }
+
+  useLayoutEffect(() => {
+    const panel = mobilePanel.current
+    if (!panel) return
+    panel.inert = !menuOpen
+    if (menuOpen) panel.querySelector('button')?.focus()
+  }, [menuOpen])
+
   useEffect(() => {
     if (!menuOpen) {
       document.body.style.overflow = ''
@@ -111,7 +125,7 @@ export default function Header() {
         key={to}
         to={to}
         aria-current={isActive(to) ? 'page' : undefined}
-        onClick={() => setMenuOpen(false)}
+        onClick={closeMobileMenu}
         className={`block px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
           isActive(to)
             ? 'bg-amber-100 text-amber-900 dark:bg-amber-900/35 dark:text-amber-100' 
@@ -239,8 +253,13 @@ export default function Header() {
             {/* Mobile menu button */}
             <div className="header-mobile-menu items-center">
               <button
+                ref={mobileButton}
                 onClick={() => setMenuOpen(!menuOpen)}
-                className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 focus:outline-none rounded-md p-2"
+                type="button"
+                aria-label="打开导航菜单"
+                aria-expanded={menuOpen}
+                aria-controls="mobile-navigation"
+                className="text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-500 rounded-md p-2"
               >
                 <svg className="w-6 h-6" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h16" />
@@ -255,15 +274,17 @@ export default function Header() {
       {/* Overlay */}
       <div 
         className={`mobile-backdrop header-mobile-only transition-opacity ${menuOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
-        onClick={() => setMenuOpen(false)}
+        onClick={closeMobileMenu}
         aria-hidden="true"
       />
       
       {/* Side Panel */}
-      <aside className={`mobile-panel header-mobile-only ${menuOpen ? 'translate-x-0 opacity-100' : 'translate-x-[110%] opacity-0 pointer-events-none'}`} aria-hidden={!menuOpen}>
+      <aside ref={mobilePanel} id="mobile-navigation" className={`mobile-panel header-mobile-only ${menuOpen ? 'translate-x-0 opacity-100' : 'translate-x-[110%] opacity-0 pointer-events-none'}`} aria-hidden={!menuOpen} onKeyDown={(event) => {
+        if (event.key === 'Escape') closeMobileMenu()
+      }}>
         <div className="flex items-center justify-between px-5 h-14 border-b border-amber-100/80 dark:border-gray-700/80">
           <span className="font-bold text-gray-800 dark:text-gray-100 tracking-wide text-base">菜单</span>
-          <button onClick={() => setMenuOpen(false)} className="p-2 -mr-2 text-gray-400 hover:text-gray-600 hover:bg-white/80 dark:hover:bg-gray-800/80 rounded-full transition-colors" aria-label="关闭菜单">
+          <button onClick={closeMobileMenu} className="p-2 -mr-2 text-gray-400 hover:text-gray-600 hover:bg-white/80 dark:hover:bg-gray-800/80 rounded-full transition-colors" aria-label="关闭菜单">
             <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
             </svg>
