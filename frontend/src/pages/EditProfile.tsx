@@ -1,12 +1,11 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
-import ProfileChrome from '../components/profile/ProfileChrome'
 import ProfilePanel from '../components/profile/ProfilePanel'
-import AvatarUpload from '../components/upload/AvatarUpload'
-import { UpdateProfileRequest, UserProfile } from '../types/profile'
+import { UpdateProfileRequest } from '../types/profile'
 import { confirmEmailChange, fetchUserProfile, sendEmailChangeCode, updateProfile } from '../utils/profileApi'
 import { parseProfilePreferences } from '../components/profile/profileUtils'
+import { useProfilePage } from './Profile'
 
 type FormField = HTMLInputElement | HTMLTextAreaElement
 
@@ -81,73 +80,36 @@ function EmailChangeForm({ onCancel, onSaved }: { onCancel: () => void; onSaved:
 }
 
 export const EditProfile: React.FC = () => {
-  const { user, refreshUser } = useAuth()
+  const { refreshUser } = useAuth()
+  const { profile, setProfile } = useProfilePage()
   const navigate = useNavigate()
+  const profilePath = `/profile/${profile.username}`
 
-  const [profile, setProfile] = useState<UserProfile | null>(null)
-  const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
-  const [showAvatarModal, setShowAvatarModal] = useState(false)
   const [showEmailChange, setShowEmailChange] = useState(false)
   const [emailChanged, setEmailChanged] = useState(false)
   const [error, setError] = useState('')
+  const editing = useRef(false)
 
-  const [formData, setFormData] = useState<UpdateProfileRequest>({
-    display_name: '',
-    email: '',
-    bio: '',
-    website_url: '',
-    organization: '',
-    country: '',
-    email_public: false,
-    github_url: '',
-    social_links: [],
+  const [formData, setFormData] = useState<UpdateProfileRequest>(() => {
+    const prefs = parseProfilePreferences(profile.preferences)
+    return {
+      display_name: profile.display_name || '',
+      email: profile.email || '',
+      bio: profile.bio || '',
+      website_url: profile.website_url || '',
+      organization: profile.organization || '',
+      country: profile.country || '',
+      email_public: prefs.email_public || false,
+      github_url: prefs.github_url || '',
+      social_links: prefs.social_links || [],
+    }
   })
 
   useEffect(() => {
-    if (!user) {
-      navigate('/login')
-      return
-    }
-
-    let isActive = true
-    setLoading(true)
-    setError('')
-
-    const init = async () => {
-      try {
-        const nextProfile = await fetchUserProfile(user.username)
-        if (!isActive) return
-
-        const prefs = parseProfilePreferences(nextProfile.preferences)
-        setProfile(nextProfile)
-        setFormData({
-          display_name: nextProfile.display_name || '',
-          email: nextProfile.email || '',
-          bio: nextProfile.bio || '',
-          website_url: nextProfile.website_url || '',
-          organization: nextProfile.organization || '',
-          country: nextProfile.country || '',
-          email_public: prefs.email_public || false,
-          github_url: prefs.github_url || '',
-          social_links: prefs.social_links || [],
-        })
-      } catch (err: any) {
-        if (!isActive) return
-        setError(err.message || '无法加载个人资料')
-      } finally {
-        if (isActive) {
-          setLoading(false)
-        }
-      }
-    }
-
-    init()
-
-    return () => {
-      isActive = false
-    }
-  }, [navigate, user])
+    editing.current = true
+    return () => { editing.current = false }
+  }, [])
 
   const handleChange = (event: React.ChangeEvent<FormField>) => {
     const { name, value } = event.target
@@ -166,24 +128,22 @@ export const EditProfile: React.FC = () => {
 
     try {
       await updateProfile(formData)
-      await refreshUser?.()
-      navigate(`/profile/${user?.username}`)
-    } catch (err: any) {
-      setError(err.message || '保存失败')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存失败')
+      setSaving(false)
+      return
+    }
+    void refreshUser?.()
+    try {
+      const updated = await fetchUserProfile(profile.username)
+      if (editing.current) {
+        setProfile(updated)
+        navigate(profilePath, { replace: true })
+      }
+    } catch {
+      setError('资料已保存，暂时无法读取更新后的资料。')
       setSaving(false)
     }
-  }
-
-  const handleAvatarUploaded = async (newAvatarUrl: string) => {
-    setProfile((current) => {
-      if (!current) return current
-      return {
-        ...current,
-        avatar_url: newAvatarUrl,
-      }
-    })
-
-    await refreshUser?.()
   }
 
   const completionStats = useMemo(() => {
@@ -203,45 +163,8 @@ export const EditProfile: React.FC = () => {
     }
   }, [formData])
 
-  useEffect(() => {
-    if (!showAvatarModal) return
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setShowAvatarModal(false)
-      }
-    }
-
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [showAvatarModal])
-
   return (
-    <ProfileChrome
-      profile={profile}
-      currentView="edit"
-      onAvatarEdit={() => setShowAvatarModal(true)}
-      heading="编辑个人资料"
-      description="编辑页现在和主页共用同一套 profile 骨架，返回主页、查看关注页时都能保持熟悉的上下文和视觉结构。"
-    >
-      {!profile && error ? (
-        <ProfilePanel
-          title="资料加载失败"
-          description="没有拿到当前用户资料时，不再展示空白表单，而是保留统一页面壳子并明确提示异常状态。"
-        >
-          <div className="rounded-[24px] border border-rose-100 bg-rose-50 px-5 py-4 text-sm text-rose-600">{error}</div>
-        </ProfilePanel>
-      ) : loading && !profile ? (
-        <div className="space-y-6">
-          <div className="grid gap-4 md:grid-cols-3">
-            {Array.from({ length: 3 }).map((_, index) => (
-              <div key={index} className="h-28 animate-pulse rounded-[24px] glass-card" />
-            ))}
-          </div>
-          <div className="h-[36rem] animate-pulse rounded-[28px] glass-card" />
-        </div>
-      ) : (
-        <>
+    <>
         <form onSubmit={handleSubmit} className="space-y-6">
           <div className="grid gap-4 md:grid-cols-3">
             <div className="rounded-[24px] glass-card px-5 py-5">
@@ -258,7 +181,7 @@ export const EditProfile: React.FC = () => {
             </div>
             <div className="rounded-[24px] glass-card px-5 py-5">
               <div className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-400">保存去向</div>
-              <div className="mt-3 text-3xl font-semibold text-slate-950">@{user?.username}</div>
+              <div className="mt-3 text-3xl font-semibold text-slate-950">@{profile.username}</div>
               <div className="mt-2 text-sm text-slate-500">保存后会直接回到你的个人主页</div>
             </div>
           </div>
@@ -405,7 +328,7 @@ export const EditProfile: React.FC = () => {
             <div className="flex w-full items-center justify-between gap-4 rounded-[24px] glass-card px-5 py-4 sm:w-auto">
               <button
                 type="button"
-                onClick={() => navigate(`/profile/${user?.username}`)}
+                onClick={() => navigate(profilePath, { replace: true })}
                 disabled={saving}
                 className="btn-secondary rounded-full disabled:opacity-60"
               >
@@ -424,38 +347,12 @@ export const EditProfile: React.FC = () => {
         {showEmailChange && (
           <EmailChangeForm onCancel={() => setShowEmailChange(false)} onSaved={(email) => {
             setFormData((current) => ({ ...current, email }))
+            setProfile((current) => current && { ...current, email })
             setShowEmailChange(false)
             setEmailChanged(true)
           }} />
         )}
-
-        {showAvatarModal && (
-          <div className="fixed inset-0 z-[140] flex items-center justify-center p-4">
-            <button
-              type="button"
-              className="absolute inset-0 bg-slate-900/45 backdrop-blur-[2px]"
-              onClick={() => setShowAvatarModal(false)}
-              aria-label="关闭头像编辑弹窗"
-            />
-            <div className="relative w-full max-w-xl rounded-2xl border border-amber-100/80 bg-white/95 p-4 shadow-2xl">
-              <div className="mb-3 flex items-center justify-between">
-                <h3 className="text-base font-semibold text-slate-900">修改头像</h3>
-                <button type="button" onClick={() => setShowAvatarModal(false)} className="btn-secondary !px-3 !py-2 text-xs">关闭</button>
-              </div>
-
-              <AvatarUpload
-                currentAvatarUrl={profile?.avatar_url || user?.avatar_url}
-                onUploadSuccess={(nextUrl) => {
-                  void handleAvatarUploaded(nextUrl)
-                  setShowAvatarModal(false)
-                }}
-              />
-            </div>
-          </div>
-        )}
-        </>
-      )}
-    </ProfileChrome>
+    </>
   )
 }
 

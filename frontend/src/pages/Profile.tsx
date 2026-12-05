@@ -1,59 +1,52 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { Navigate, Outlet, useLocation, useMatch, useOutletContext, useParams } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import ProfileChrome from '../components/profile/ProfileChrome'
 import ProfilePanel from '../components/profile/ProfilePanel'
 import SubmissionHeatmap from '../components/profile/SubmissionHeatmap'
 import ContestHistory from '../components/profile/ContestHistory'
+import AvatarUpload from '../components/upload/AvatarUpload'
 import { UserProfile } from '../types/profile'
 import { fetchUserProfile } from '../utils/profileApi'
 import { formatRelativeTime, normalizeLink, parseProfilePreferences } from '../components/profile/profileUtils'
 
-export const Profile: React.FC = () => {
+export function useProfilePage() {
+  return useOutletContext<{ profile: UserProfile; setProfile: React.Dispatch<React.SetStateAction<UserProfile | null>> }>()
+}
+
+export function ProfileLayout() {
   const { username } = useParams<{ username?: string }>()
-  const { user } = useAuth()
-  const navigate = useNavigate()
+  const { user, isLoading, refreshUser } = useAuth()
+  const location = useLocation()
+  const isEditing = Boolean(useMatch('/profile/:username/edit'))
+  const viewer = user?.username
 
   const [profile, setProfile] = useState<UserProfile | null>(null)
-  const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-
-  const targetUsername = username || user?.username
+  const [showAvatarModal, setShowAvatarModal] = useState(false)
 
   useEffect(() => {
-    if (!targetUsername) {
-      if (!user) {
-        navigate('/login')
-      }
-      return
-    }
-
+    if (!username || isLoading) return
     let isActive = true
-    setLoading(true)
     setError('')
     setProfile(null)
 
-    const loadData = async () => {
-      try {
-        const data = await fetchUserProfile(targetUsername)
-        if (!isActive) return
-        setProfile(data)
-      } catch (err: any) {
-        if (!isActive) return
-        setError(err.message || '加载资料失败')
-      } finally {
-        if (isActive) {
-          setLoading(false)
-        }
-      }
-    }
+    void fetchUserProfile(username).then(
+      (data) => { if (isActive) setProfile(data) },
+      (err: Error) => { if (isActive) setError(err.message || '加载资料失败') },
+    )
+    return () => { isActive = false }
+  }, [username, viewer, isLoading])
 
-    loadData()
-
-    return () => {
-      isActive = false
+  useEffect(() => {
+    if (!isEditing) setShowAvatarModal(false)
+    if (!isEditing || !showAvatarModal) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setShowAvatarModal(false)
     }
-  }, [navigate, targetUsername, user])
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [isEditing, showAvatarModal])
 
   const handleFollowChange = (isFollowing: boolean, newCount?: number) => {
     setProfile((current) => {
@@ -73,6 +66,69 @@ export const Profile: React.FC = () => {
     })
   }
 
+  if (isEditing && !isLoading && viewer?.toLowerCase() !== username?.toLowerCase()) {
+    return viewer
+      ? <Navigate to={`/profile/${viewer}/edit`} replace />
+      : <Navigate to="/login" state={{ from: location }} replace />
+  }
+
+  const currentProfile = profile?.username.toLowerCase() === username?.toLowerCase() ? profile : null
+
+  return (
+    <ProfileChrome
+      profile={currentProfile}
+      currentView={isEditing ? 'edit' : 'profile'}
+      onFollowChange={handleFollowChange}
+      onAvatarEdit={isEditing ? () => setShowAvatarModal(true) : undefined}
+    >
+      {error ? (
+        <ProfilePanel title="资料加载失败">
+          <div className="rounded-[24px] border border-rose-100 bg-rose-50 px-5 py-4 text-sm text-rose-600">{error}</div>
+        </ProfilePanel>
+      ) : !currentProfile ? (
+        <div className="space-y-6">
+          <div className="h-[26rem] animate-pulse rounded-[28px] glass-card" />
+          <div className="grid gap-6 lg:grid-cols-2">
+            <div className="h-64 animate-pulse rounded-[28px] glass-card" />
+            <div className="h-64 animate-pulse rounded-[28px] glass-card" />
+          </div>
+        </div>
+      ) : (
+        <div key={isEditing ? 'edit' : 'profile'} className="profile-view">
+          <Outlet context={{ profile: currentProfile, setProfile }} />
+        </div>
+      )}
+
+      {isEditing && showAvatarModal && currentProfile && (
+        <div className="fixed inset-0 z-[140] flex items-center justify-center p-4">
+          <button
+            type="button"
+            className="absolute inset-0 bg-slate-900/45 backdrop-blur-[2px]"
+            onClick={() => setShowAvatarModal(false)}
+            aria-label="关闭头像编辑弹窗"
+          />
+          <div className="relative w-full max-w-xl rounded-2xl border border-amber-100/80 bg-white/95 p-4 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className="text-base font-semibold text-slate-900">修改头像</h3>
+              <button type="button" onClick={() => setShowAvatarModal(false)} className="btn-secondary !px-3 !py-2 text-xs">关闭</button>
+            </div>
+            <AvatarUpload
+              currentAvatarUrl={currentProfile.avatar_url || user?.avatar_url}
+              onUploadSuccess={(avatar_url) => {
+                setProfile((current) => current && { ...current, avatar_url })
+                setShowAvatarModal(false)
+                void refreshUser?.()
+              }}
+            />
+          </div>
+        </div>
+      )}
+    </ProfileChrome>
+  )
+}
+
+export const Profile: React.FC = () => {
+  const { profile } = useProfilePage()
   const preferences = useMemo(() => parseProfilePreferences(profile?.preferences), [profile?.preferences])
 
   const publicLinks = useMemo(() => {
@@ -96,24 +152,6 @@ export const Profile: React.FC = () => {
   }, [preferences.github_url, preferences.social_links, profile])
 
   return (
-    <ProfileChrome
-      profile={profile}
-      currentView="profile"
-      onFollowChange={handleFollowChange}
-    >
-      {error ? (
-        <ProfilePanel title="资料加载失败">
-          <div className="rounded-[24px] border border-rose-100 bg-rose-50 px-5 py-4 text-sm text-rose-600">{error}</div>
-        </ProfilePanel>
-      ) : loading && !profile ? (
-        <div className="space-y-6">
-          <div className="h-[26rem] animate-pulse rounded-[28px] glass-card" />
-          <div className="grid gap-6 lg:grid-cols-2">
-            <div className="h-64 animate-pulse rounded-[28px] glass-card" />
-            <div className="h-64 animate-pulse rounded-[28px] glass-card" />
-          </div>
-        </div>
-      ) : (
         <div className="space-y-6">
           <ProfilePanel title="资料总览">
             <div className="space-y-6">
@@ -195,8 +233,6 @@ export const Profile: React.FC = () => {
             <ContestHistory embedded />
           </ProfilePanel>
         </div>
-      )}
-    </ProfileChrome>
   )
 }
 

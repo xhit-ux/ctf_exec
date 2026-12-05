@@ -1,9 +1,24 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { useTheme } from '../context/ThemeContext'
 import { staticUrl } from '../utils/api'
 import ThemeSwitcher from '../components/common/ThemeSwitcher'
+import { randomTabAccent, type TabAccent } from '../utils/tabAccent'
+
+const PUBLIC_LINKS = [
+  { to: '/', label: '首页' },
+  { to: '/problems', label: '题目大厅' },
+  { to: '/contests', label: '赛事大厅' },
+  { to: '/scoreboard', label: '排行榜' },
+]
+
+const MEMBER_LINKS = [
+  { to: '/submissions', label: '提交记录' },
+  { to: '/team', label: '我的队伍' },
+]
+
+const ADMIN_LINK = { to: '/admin', label: '管理面板' }
 
 function getLevelInfo(score: number = 0) {
   if (score < 1000) return { title: '新手', color: 'text-zinc-600', bg: 'bg-zinc-100' }
@@ -23,6 +38,48 @@ export default function Header() {
   const { theme } = useTheme()
   const location = useLocation()
   const [menuOpen, setMenuOpen] = useState(false)
+  const [hoveredLink, setHoveredLink] = useState<string>()
+  const [focusedLink, setFocusedLink] = useState<string>()
+  const desktopNav = useRef<HTMLElement>(null)
+  const highlight = useRef<HTMLSpanElement>(null)
+  const accent = useRef<TabAccent>()
+  const lastTarget = useRef<string>()
+  const showAdmin = isAuthenticated && canAccessSiteAdmin(user?.role)
+  const desktopLinks = [...PUBLIC_LINKS, ...(isAuthenticated ? MEMBER_LINKS : []), ...(showAdmin ? [ADMIN_LINK] : [])]
+  const isActive = (to: string) => location.pathname === to || (to !== '/' && location.pathname.startsWith(`${to}/`))
+    || (to === '/contests' && location.pathname.startsWith('/contest/'))
+  const activeLink = desktopLinks.find(({ to }) => isActive(to))?.to
+  const highlightTarget = hoveredLink ?? focusedLink ?? activeLink
+
+  useLayoutEffect(() => {
+    const nav = desktopNav.current
+    const indicator = highlight.current
+    if (!nav || !indicator) return
+    const links = Array.from(nav.querySelectorAll<HTMLAnchorElement>('a[data-nav-link]'))
+    const target = links.find((link) => link.dataset.navLink === highlightTarget)
+    if (!target) {
+      indicator.style.opacity = '0'
+      return
+    }
+
+    if (highlightTarget !== lastTarget.current) {
+      accent.current = randomTabAccent(accent.current)
+      indicator.style.backgroundColor = accent.current.bg
+      lastTarget.current = highlightTarget
+    }
+
+    const position = () => {
+      indicator.style.width = `${target.offsetWidth}px`
+      indicator.style.height = `${target.offsetHeight}px`
+      indicator.style.transform = `translate(${target.offsetLeft}px, ${target.offsetTop}px)`
+      indicator.style.opacity = target.offsetWidth ? '1' : '0'
+    }
+    position()
+    const observer = new ResizeObserver(position)
+    observer.observe(nav)
+    links.forEach((link) => observer.observe(link))
+    return () => observer.disconnect()
+  }, [highlightTarget, isAuthenticated, showAdmin])
 
   const handleLogout = () => {
     logout()
@@ -48,19 +105,20 @@ export default function Header() {
     }
   }, [menuOpen])
 
-  const NavLinkItem = ({ to, children }: { to: string, children: React.ReactNode }) => {
-    const isActive = location.pathname === to || (to !== '/' && location.pathname.startsWith(to))
+  const renderMobileLink = ({ to, label }: { to: string; label: string }) => {
     return (
       <Link
+        key={to}
         to={to}
+        aria-current={isActive(to) ? 'page' : undefined}
         onClick={() => setMenuOpen(false)}
         className={`block px-3 py-2.5 rounded-lg text-sm font-medium transition-colors ${
-          isActive 
+          isActive(to)
             ? 'bg-amber-100 text-amber-900 dark:bg-amber-900/35 dark:text-amber-100' 
             : 'text-gray-600 hover:bg-amber-50 hover:text-gray-900 dark:text-gray-300 dark:hover:bg-gray-800 dark:hover:text-gray-100'
         }`}
       >
-        {children}
+        {label}
       </Link>
     )
   }
@@ -84,20 +142,33 @@ export default function Header() {
                 CTF Platform
               </h1>
             </Link>
-            <nav className="header-desktop-nav">
-              <NavLinkItem to="/">首页</NavLinkItem>
-              <NavLinkItem to="/problem">题目大厅</NavLinkItem>
-              <NavLinkItem to="/contests">赛事大厅</NavLinkItem>
-              <NavLinkItem to="/scoreboard">排行榜</NavLinkItem>
-              {isAuthenticated && (
-                <>
-                  <NavLinkItem to="/submissions">提交记录</NavLinkItem>
-                  <NavLinkItem to="/team">我的队伍</NavLinkItem>
-                  {canAccessSiteAdmin(user?.role) && (
-                    <NavLinkItem to="/admin">管理面板</NavLinkItem>
-                  )}
-                </>
-              )}
+            <nav
+              ref={desktopNav}
+              className="header-desktop-nav relative isolate"
+              aria-label="主导航"
+              onPointerLeave={() => setHoveredLink(undefined)}
+              onBlur={(event) => {
+                if (!event.currentTarget.contains(event.relatedTarget)) setFocusedLink(undefined)
+              }}
+            >
+              <span ref={highlight} className="header-nav-highlight" aria-hidden="true" />
+              {desktopLinks.map(({ to, label }) => (
+                <Link
+                  key={to}
+                  to={to}
+                  data-nav-link={to}
+                  aria-current={activeLink === to ? 'page' : undefined}
+                  onPointerEnter={(event) => {
+                    if (event.pointerType !== 'touch') setHoveredLink(to)
+                  }}
+                  onFocus={() => setFocusedLink(to)}
+                  className={`relative whitespace-nowrap rounded-lg px-3 py-2.5 text-sm font-medium transition-colors hover:text-slate-950 focus-visible:outline focus-visible:outline-2 focus-visible:outline-amber-500 dark:hover:text-white ${
+                    activeLink === to ? 'text-slate-950 dark:text-white' : 'text-gray-600 dark:text-gray-300'
+                  }`}
+                >
+                  {label}
+                </Link>
+              ))}
             </nav>
           </div>
 
@@ -222,19 +293,15 @@ export default function Header() {
 
           <div className="soft-card p-2.5 space-y-1.5">
             <div className="px-2 text-[11px] font-semibold tracking-[0.14em] uppercase text-slate-500 dark:text-gray-400">导航</div>
-            <NavLinkItem to="/">首页</NavLinkItem>
-            <NavLinkItem to="/problem">题目大厅</NavLinkItem>
-            <NavLinkItem to="/contests">赛事大厅</NavLinkItem>
-            <NavLinkItem to="/scoreboard">排行榜</NavLinkItem>
+            {PUBLIC_LINKS.map(renderMobileLink)}
           </div>
 
           {isAuthenticated && (
             <div className="soft-card p-2.5 space-y-1.5">
               <div className="px-2 text-[11px] font-semibold tracking-[0.14em] uppercase text-slate-500 dark:text-gray-400">我的</div>
-              <NavLinkItem to="/submissions">提交记录</NavLinkItem>
-              <NavLinkItem to="/team">我的队伍</NavLinkItem>
-              <NavLinkItem to="/profile">个人中心</NavLinkItem>
-              {canAccessSiteAdmin(user?.role) && <NavLinkItem to="/admin">管理面板</NavLinkItem>}
+              {MEMBER_LINKS.map(renderMobileLink)}
+              {renderMobileLink({ to: '/profile', label: '个人中心' })}
+              {showAdmin && renderMobileLink(ADMIN_LINK)}
             </div>
           )}
         </div>
