@@ -124,17 +124,40 @@ func TestContestVisibility(t *testing.T) {
 	authenticated.GET("/:id/challenges", handler.GetContestChallengesGin)
 	authenticated.GET("/:id/participants", handler.GetContestParticipantsGin)
 	authenticated.GET("/:id/my-submissions", handler.GetContestMySubmissionsGin)
+	authenticated.GET("/:id/enrollment", handler.GetContestEnrollmentGin)
 	authenticated.POST("/:id/join", handler.JoinContestGin)
 	authenticated.POST("/:id/leave", handler.LeaveContestGin)
-	request := func(method, path, token string, want int) *httptest.ResponseRecorder {
-		t.Helper()
-		req := httptest.NewRequest(method, "/api/contests"+path, nil)
+	management := router.Group("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdmin(users, admins))
+	management.GET("/enrollment-policy", handler.GetContestReviewPolicyGin)
+	management.PUT("/enrollment-policy", handler.SetContestReviewPolicyGin)
+	management.PATCH("/enrollments/:participantID", handler.ReviewContestEnrollmentGin)
+	management.GET("/invitations", handler.ListContestInvitationsGin)
+	management.POST("/invitations", handler.CreateContestInvitationGin)
+	management.DELETE("/invitations/:inviteID", handler.RevokeContestInvitationGin)
+	perform := func(method, path, token, body string) *httptest.ResponseRecorder {
+		endpoint := "/api/contests" + path
+		if strings.HasPrefix(path, "/admin/") {
+			endpoint = "/api" + path
+		}
+		req := httptest.NewRequest(method, endpoint, strings.NewReader(body))
 		req.Header.Set("Origin", origin)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
 		if token != "" {
 			req.AddCookie(&http.Cookie{Name: "ctf_access_token", Value: token})
 		}
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, req)
+		return response
+	}
+	request := func(method, path, token string, want int, payload ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		body := ""
+		if len(payload) != 0 {
+			body = payload[0]
+		}
+		response := perform(method, path, token, body)
 		if response.Code != want {
 			t.Fatalf("%s %s 返回 HTTP %d，预期 %d，响应 %s", method, path, response.Code, want, response.Body)
 		}
@@ -223,4 +246,133 @@ func TestContestVisibility(t *testing.T) {
 	}
 	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+privateID+"/scoreboard?type=team", playerToken, http.StatusOK)
+
+	manualID := newContest("审核与私有邀请", "private")
+	managementPath := "/admin/contests/" + manualID
+	request(http.MethodPut, managementPath+"/enrollment-policy", outsiderToken, http.StatusForbidden, `{"review_required":true}`)
+	request(http.MethodPut, managementPath+"/enrollment-policy", adminToken, http.StatusOK, `{"review_required":true}`)
+	request(http.MethodGet, managementPath+"/enrollment-policy", adminToken, http.StatusOK)
+	request(http.MethodGet, "/"+manualID, pendingToken, http.StatusForbidden)
+	request(http.MethodGet, "/"+manualID+"/enrollment", "", http.StatusUnauthorized)
+
+	type invitationResponse struct {
+		Invitation models.ContestInvitation `json:"invitation"`
+		Code       string                   `json:"code"`
+	}
+	createInvitation := func(uses string) invitationResponse {
+		t.Helper()
+		payload := `{"uses":` + uses + `,"expires_at":"` + time.Now().Add(time.Hour).UTC().Format(time.RFC3339) + `"}`
+		response := request(http.MethodPost, managementPath+"/invitations", adminToken, http.StatusCreated, payload)
+		var data invitationResponse
+		must(json.Unmarshal(response.Body.Bytes(), &data))
+		if data.Code == "" || data.Invitation.ID == "" || response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("创建邀请响应缺失凭据或缓存控制")
+		}
+		return data
+	}
+	single := createInvitation("1")
+	joinBody := func(code string) string { return `{"invite_code":"` + code + `"}` }
+	request(http.MethodPost, "/"+inviteID+"/join", pendingToken, http.StatusForbidden, joinBody(single.Code))
+	redeemResults := make(chan int, 2)
+	for _, token := range []string{pendingToken, outsiderToken} {
+		go func() {
+			redeemResults <- perform(http.MethodPost, "/"+manualID+"/join", token, joinBody(single.Code)).Code
+		}()
+	}
+	responses := map[int]int{<-redeemResults: 1}
+	responses[<-redeemResults]++
+	if responses[http.StatusOK] != 1 || responses[http.StatusForbidden] != 1 {
+		t.Fatalf("邀请并发使用结果错误：%v", responses)
+	}
+	status := func(token string) string {
+		t.Helper()
+		var result models.ContestEnrollment
+		response := request(http.MethodGet, "/"+manualID+"/enrollment", token, http.StatusOK)
+		must(json.Unmarshal(response.Body.Bytes(), &result))
+		return result.Status
+	}
+	approvedSubject, rejectedSubject := pendingToken, outsiderToken
+	if status(approvedSubject) == "" {
+		approvedSubject, rejectedSubject = rejectedSubject, approvedSubject
+	}
+	if status(approvedSubject) != "pending" || status(rejectedSubject) != "" {
+		t.Fatal("仅有效邀请可以建立待审核报名")
+	}
+	request(http.MethodGet, "/"+manualID, approvedSubject, http.StatusForbidden)
+	request(http.MethodGet, "/"+manualID+"/scoreboard", approvedSubject, http.StatusForbidden)
+
+	expired := createInvitation("1")
+	exec("UPDATE contest_invitations SET expires_at = CURRENT_TIMESTAMP - INTERVAL 1 SECOND WHERE id = ?", expired.Invitation.ID)
+	request(http.MethodPost, "/"+manualID+"/join", rejectedSubject, http.StatusForbidden, joinBody(expired.Code))
+	revoked := createInvitation("1")
+	request(http.MethodDelete, managementPath+"/invitations/"+revoked.Invitation.ID, adminToken, http.StatusNoContent)
+	request(http.MethodPost, "/"+manualID+"/join", rejectedSubject, http.StatusForbidden, joinBody(revoked.Code))
+	request(http.MethodPost, "/"+manualID+"/join", rejectedSubject, http.StatusOK, joinBody(createInvitation("1").Code))
+	if status(rejectedSubject) != "pending" {
+		t.Fatal("第二名选手的报名应等待审核")
+	}
+	invites := request(http.MethodGet, managementPath+"/invitations", adminToken, http.StatusOK)
+	if strings.Contains(invites.Body.String(), single.Code) || strings.Contains(invites.Body.String(), "code_digest") {
+		t.Fatal("邀请列表不应包含邀请码或摘要")
+	}
+
+	var entries struct {
+		Items []models.ContestParticipantItem `json:"items"`
+	}
+	adminEntries := request(http.MethodGet, "/"+manualID+"/participants", adminToken, http.StatusOK)
+	must(json.Unmarshal(adminEntries.Body.Bytes(), &entries))
+	if len(entries.Items) != 2 {
+		t.Fatalf("管理员应看到两份待审核报名：%+v", entries)
+	}
+	firstID := pendingID
+	if approvedSubject == outsiderToken {
+		for _, item := range entries.Items {
+			if item.UserID != nil && *item.UserID != pendingID {
+				firstID = *item.UserID
+			}
+		}
+	}
+	for _, item := range entries.Items {
+		if item.UserID == nil {
+			t.Fatal("个人报名缺少账号")
+		}
+		outcome := "rejected"
+		if *item.UserID == firstID {
+			outcome = "approved"
+		}
+		path := managementPath + "/enrollments/" + item.ID
+		payload := `{"status":"` + outcome + `","reason":"验收审核结果"}`
+		request(http.MethodPatch, path, observerToken, http.StatusForbidden, payload)
+		request(http.MethodPatch, path, adminToken, http.StatusOK, payload)
+		request(http.MethodPatch, path, adminToken, http.StatusConflict, payload)
+	}
+	if status(approvedSubject) != "approved" || status(rejectedSubject) != "rejected" {
+		t.Fatal("审核结果没有同步到报名状态")
+	}
+	request(http.MethodGet, "/"+manualID+"/scoreboard", approvedSubject, http.StatusOK)
+	request(http.MethodGet, "/"+manualID+"/scoreboard", rejectedSubject, http.StatusForbidden)
+	request(http.MethodGet, "/"+manualID+"/challenges", approvedSubject, http.StatusForbidden)
+	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 1 MINUTE WHERE id = ?", manualID)
+	request(http.MethodGet, "/"+manualID+"/challenges", approvedSubject, http.StatusOK)
+	request(http.MethodGet, "/"+manualID+"/challenges", rejectedSubject, http.StatusForbidden)
+	players := request(http.MethodGet, "/"+manualID+"/participants", approvedSubject, http.StatusOK)
+	must(json.Unmarshal(players.Body.Bytes(), &entries))
+	if len(entries.Items) != 1 || entries.Items[0].Status != "approved" {
+		t.Fatalf("参赛者名单应只公开正式报名：%+v", entries)
+	}
+
+	capacityID := newContest("报名容量", "public")
+	request(http.MethodPut, "/admin/contests/"+capacityID+"/enrollment-policy", adminToken, http.StatusOK,
+		`{"review_required":true,"max_entries":1}`)
+	capacityResults := make(chan int, 2)
+	for _, token := range []string{pendingToken, outsiderToken} {
+		go func() {
+			capacityResults <- perform(http.MethodPost, "/"+capacityID+"/join", token, "{}").Code
+		}()
+	}
+	capacityResponses := map[int]int{<-capacityResults: 1}
+	capacityResponses[<-capacityResults]++
+	if capacityResponses[http.StatusOK] != 1 || capacityResponses[http.StatusConflict] != 1 {
+		t.Fatalf("最后一个报名名额只能受理一个并发申请：%v", capacityResponses)
+	}
 }

@@ -299,6 +299,7 @@ func main() {
 			contestAuth := contests.Group("")
 			contestAuth.Use(middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore))
 			contestAuth.POST(":id/join", contestHandler.JoinContestGin)
+			contestAuth.GET(":id/enrollment", contestHandler.GetContestEnrollmentGin)
 			contestAuth.POST(":id/leave", contestHandler.LeaveContestGin)
 			contestAuth.GET(":id/challenges", contestHandler.GetContestChallengesGin)
 			contestAuth.GET(":id/participants", contestHandler.GetContestParticipantsGin)
@@ -365,6 +366,13 @@ func main() {
 				adminContests.PATCH(":id/challenges/:challengeID", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.UpdateContestChallengeGin)
 				adminContests.DELETE(":id/challenges/:challengeID", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.RemoveChallengeFromContestGin)
 				adminContests.GET(":id/submissions", middleware.RequireContestAdminView(userRepo, contestAdminRepo), contestHandler.ListContestSubmissionsGin)
+				enrollment := adminContests.Group("/:id", middleware.RequireContestAdmin(userRepo, contestAdminRepo))
+				enrollment.GET("/enrollment-policy", contestHandler.GetContestReviewPolicyGin)
+				enrollment.PUT("/enrollment-policy", contestHandler.SetContestReviewPolicyGin)
+				enrollment.PATCH("/enrollments/:participantID", contestHandler.ReviewContestEnrollmentGin)
+				enrollment.GET("/invitations", contestHandler.ListContestInvitationsGin)
+				enrollment.POST("/invitations", contestHandler.CreateContestInvitationGin)
+				enrollment.DELETE("/invitations/:inviteID", contestHandler.RevokeContestInvitationGin)
 			}
 		}
 		teams := api.Group("/teams")

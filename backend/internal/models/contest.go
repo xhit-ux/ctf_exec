@@ -134,7 +134,25 @@ type UpdateContestChallengeRequest struct {
 
 // JoinContestRequest 报名赛事请求。
 type JoinContestRequest struct {
-	TeamID *string `json:"team_id"`
+	TeamID     *string `json:"team_id"`
+	InviteCode string  `json:"invite_code"`
+}
+
+type ContestInvitation struct {
+	ID            string     `json:"id"`
+	ExpiresAt     time.Time  `json:"expires_at"`
+	UsesRemaining int        `json:"uses_remaining"`
+	RevokedAt     *time.Time `json:"revoked_at,omitempty"`
+}
+
+type ContestEnrollment struct {
+	Status string  `json:"status"`
+	TeamID *string `json:"team_id,omitempty"`
+}
+
+type ContestEnrollmentPolicy struct {
+	ReviewRequired bool   `json:"review_required"`
+	MaxEntries     uint32 `json:"max_entries"`
 }
 
 // LeaveContestRequest 退赛请求。

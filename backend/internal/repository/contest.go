@@ -624,14 +624,14 @@ func (r *ContestRepository) IsUserContestParticipant(contestID, userID string) (
 }
 
 // ListContestParticipants 查询赛事参赛者列表。
-func (r *ContestRepository) ListContestParticipants(contestID string, offset, limit int) ([]*models.ContestParticipantItem, int, error) {
+func (r *ContestRepository) ListContestParticipants(contestID string, includeUnapproved bool, offset, limit int) ([]*models.ContestParticipantItem, int, error) {
 	countQuery := `
 		SELECT COUNT(1)
 		FROM contest_participants cp
-		WHERE cp.contest_id = ?
+		WHERE cp.contest_id = ? AND (? OR cp.status = 'approved')
 	`
 	var total int
-	if err := r.db.QueryRow(countQuery, contestID).Scan(&total); err != nil {
+	if err := r.db.QueryRow(countQuery, contestID, includeUnapproved).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("统计参赛者失败: %w", err)
 	}
 
@@ -641,12 +641,12 @@ func (r *ContestRepository) ListContestParticipants(contestID string, offset, li
 		FROM contest_participants cp
 		LEFT JOIN users u ON cp.user_id = u.id
 		LEFT JOIN teams t ON cp.team_id = t.id
-		WHERE cp.contest_id = ?
-		ORDER BY cp.registered_at DESC
+		WHERE cp.contest_id = ? AND (? OR cp.status = 'approved')
+		ORDER BY cp.registered_at DESC, cp.id DESC
 		LIMIT ? OFFSET ?
 	`
 
-	rows, err := r.db.Query(query, contestID, limit, offset)
+	rows, err := r.db.Query(query, contestID, includeUnapproved, limit, offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询参赛者列表失败: %w", err)
 	}
