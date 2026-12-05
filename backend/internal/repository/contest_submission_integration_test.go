@@ -159,4 +159,53 @@ func TestContestFirstSolveMatchesOfficialTeam(t *testing.T) {
 	if len(records) != 1 {
 		t.Fatalf("参赛队员未能读取自己的私有赛事记录: %+v", records)
 	}
+
+	fixedContest, fixedProblem := uuid.NewString(), uuid.NewString()
+	execute("INSERT INTO contests (id, title) VALUES (?, 'Fixed score integration')", fixedContest)
+	execute("INSERT INTO problems (id, title, category, difficulty) VALUES (?, 'Fixed score fixture', 'misc', 'easy')", fixedProblem)
+	const fixedScore = 100
+	points := fixedScore
+	must(contests.AddChallengeToContest(fixedContest, fixedProblem, &models.ContestChallengeBindRequest{ContestScore: &points}))
+	must(contests.JoinContest(fixedContest, captain, &team.ID))
+	must(contests.JoinContest(fixedContest, other, &otherTeam.ID))
+
+	fixed := models.CreateSubmissionRequest{ProblemID: fixedProblem, ContestID: &fixedContest, TeamID: &team.ID, IsCorrect: true}
+	start = make(chan struct{})
+	for _, actor := range []string{captain, member} {
+		go func() {
+			<-start
+			saved, err := subs.CreateSubmission(actor, &fixed, 0)
+			results <- result{saved, err}
+		}()
+	}
+	close(start)
+	successes, conflicts = 0, 0
+	for range 2 {
+		got := <-results
+		if errors.Is(got.err, apperr.ErrConflict) {
+			conflicts++
+			continue
+		}
+		must(got.err)
+		successes++
+		if got.submission.ScoreAwarded != fixedScore || got.submission.UserID == nil ||
+			(*got.submission.UserID != captain && *got.submission.UserID != member) {
+			t.Fatalf("固定分值或操作者错误 %+v", got.submission)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("固定计分下同队成功 %d 次，冲突 %d 次", successes, conflicts)
+	}
+	otherFixed := fixed
+	otherFixed.TeamID = &otherTeam.ID
+	saved, err := subs.CreateSubmission(other, &otherFixed, 0)
+	must(err)
+	if saved.ScoreAwarded != fixedScore || saved.UserID == nil || *saved.UserID != other {
+		t.Fatalf("另一队的固定分值或操作者错误 %+v", saved)
+	}
+	fixedBoard, err := contests.GetContestScoreboardFromDB(fixedContest, true, 20)
+	must(err)
+	if len(fixedBoard) != 2 || fixedBoard[0].Score != fixedScore || fixedBoard[1].Score != fixedScore {
+		t.Fatalf("两队固定计分应各为 100 分 %+v", fixedBoard)
+	}
 }
