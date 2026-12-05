@@ -23,6 +23,7 @@ export function ProfileLayout() {
 
   const [profile, setProfile] = useState<UserProfile | null>(null)
   const [error, setError] = useState('')
+  const [reload, setReload] = useState(0)
   const [showAvatarModal, setShowAvatarModal] = useState(false)
 
   useEffect(() => {
@@ -36,7 +37,7 @@ export function ProfileLayout() {
       (err: Error) => { if (isActive) setError(err.message || '加载资料失败') },
     )
     return () => { isActive = false }
-  }, [username, viewer, isLoading])
+  }, [username, viewer, isLoading, reload])
 
   useEffect(() => {
     if (!isEditing) setShowAvatarModal(false)
@@ -83,7 +84,10 @@ export function ProfileLayout() {
     >
       {error ? (
         <ProfilePanel title="资料加载失败">
-          <div className="rounded-[24px] border border-rose-100 bg-rose-50 px-5 py-4 text-sm text-rose-600">{error}</div>
+          <div className="space-y-3 rounded-[24px] border border-rose-100 bg-rose-50 px-5 py-4 text-sm text-rose-600">
+            <p role="alert">{error}</p>
+            <button type="button" className="btn-secondary" onClick={() => setReload((current) => current + 1)}>重试</button>
+          </div>
         </ProfilePanel>
       ) : !currentProfile ? (
         <div className="space-y-6">
