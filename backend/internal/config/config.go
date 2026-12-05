@@ -201,6 +201,13 @@ type ContainerConfig struct {
 	PublicHost              string
 }
 
+func (c ContainerConfig) InstanceTTL() int {
+	if c.DefaultContainerTTL > 0 {
+		return c.DefaultContainerTTL
+	}
+	return 3600
+}
+
 // MinIOConfig MinIO 对象存储配置。
 type MinIOConfig struct {
 	Enabled       bool

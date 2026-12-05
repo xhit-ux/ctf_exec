@@ -502,8 +502,8 @@ func (r *ProblemRepository) cleanupProblemK8sResources(problemID string) {
 		if scanErr := rows.Scan(&t.userID, &t.problemID, &t.namespace, &t.pod); scanErr != nil {
 			continue
 		}
-		ns := buildChallengeNamespace(r.cfg.Container.NamespacePrefix, t.userID)
-		podName := buildChallengePodName(t.problemID, t.userID)
+		ns := k8s.ChallengeNamespace(r.cfg.Container.NamespacePrefix, t.userID)
+		podName := k8s.ChallengePodName(t.problemID, t.userID)
 		if t.namespace.Valid && strings.TrimSpace(t.namespace.String) != "" {
 			ns = strings.TrimSpace(t.namespace.String)
 		}
@@ -512,7 +512,7 @@ func (r *ProblemRepository) cleanupProblemK8sResources(problemID string) {
 		}
 		svcName := podName + "-svc"
 		ingName := podName + "-ing"
-		if err := r.destroyK8sResources(ns, podName, svcName, ingName, t.userID, t.problemID); err != nil {
+		if err := r.DestroyInstanceResources(ns, podName, svcName, ingName, t.userID, t.problemID); err != nil {
 			logger.Warn("清理 K8s 资源失败", "problem_id", t.problemID, "user_id", t.userID, "err", err)
 		}
 	}
@@ -798,7 +798,7 @@ func (r *ProblemRepository) upsertContainerTx(tx *sql.Tx, problemID string, req 
 	if memory == "" {
 		memory = "512Mi"
 	}
-	ttl := resolveGlobalContainerTTL(r.cfg.Container.DefaultContainerTTL)
+	ttl := r.cfg.Container.InstanceTTL()
 	var sidecarImage interface{}
 	if req.SidecarImage != nil {
 		v := strings.TrimSpace(*req.SidecarImage)
@@ -983,7 +983,7 @@ func (r *ProblemRepository) getProblemContainer(problemID string) (*models.Probl
 		container.Env = json.RawMessage(env.String)
 	}
 	if container.TTLSeconds <= 0 {
-		container.TTLSeconds = resolveGlobalContainerTTL(r.cfg.Container.DefaultContainerTTL)
+		container.TTLSeconds = r.cfg.Container.InstanceTTL()
 	}
 	if ingress.Valid {
 		v := ingress.String

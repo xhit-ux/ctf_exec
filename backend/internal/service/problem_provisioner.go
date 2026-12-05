@@ -1,4 +1,4 @@
-package repository
+package service
 
 import (
 	"context"
@@ -17,6 +17,7 @@ import (
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/notify"
 	"github.com/ctf_exec/backend/internal/rabbitmq"
+	"github.com/ctf_exec/backend/internal/repository"
 	"github.com/google/uuid"
 	amqp "github.com/rabbitmq/amqp091-go"
 	corev1 "k8s.io/api/core/v1"
@@ -28,8 +29,8 @@ type ProvisionerWorker struct {
 	cfg         config.Config
 	mq          *rabbitmq.Client
 	k8sClient   *k8s.Client
-	taskRepo    *TaskRepository
-	problemRepo *ProblemRepository
+	taskRepo    *repository.TaskRepository
+	problemRepo *repository.ProblemRepository
 	workerID    string
 	concurrency int
 	timeout     time.Duration
@@ -41,8 +42,8 @@ func NewProvisionerWorker(
 	cfg config.Config,
 	mq *rabbitmq.Client,
 	k8sClient *k8s.Client,
-	taskRepo *TaskRepository,
-	problemRepo *ProblemRepository,
+	taskRepo *repository.TaskRepository,
+	problemRepo *repository.ProblemRepository,
 ) *ProvisionerWorker {
 	host, _ := os.Hostname()
 	return &ProvisionerWorker{
@@ -75,6 +76,9 @@ func (pw *ProvisionerWorker) Start(ctx context.Context) error {
 				go pw.workerLoop(ctx, deliveries, i)
 			}
 			pw.wg.Wait()
+			// 等待 RabbitMQ 确认取消订阅，避免 Cancel 与 Close 同时占用同一个 channel。
+			for range deliveries {
+			}
 			_ = channel.Close()
 		}
 
@@ -119,18 +123,20 @@ func (pw *ProvisionerWorker) processDelivery(ctx context.Context, delivery amqp.
 	}
 
 	log.Printf("[Provisioner:%s:%d] 处理任务 %s", pw.workerID, idx, msg.TaskID)
+	pw.finishDelivery(ctx, delivery, pw.provisionTask(ctx, msg))
+}
 
+func (pw *ProvisionerWorker) provisionTask(ctx context.Context, msg taskMessage) error {
 	if err := pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusProvisioning,
 		"PROVISIONING_START", "info", "Worker 开始创建 k8s 资源", nil); err != nil {
-		pw.finishDelivery(ctx, delivery, err)
-		return
+		return err
 	}
 	pw.pushTaskWS(msg.TaskID, msg.UserID, models.TaskStatusProvisioning, "Worker 开始创建 k8s 资源", nil, nil, nil)
 
 	accessURL, instID, err := pw.doProvision(ctx, msg.TaskID, msg.UserID, msg.ProblemID)
 
 	if err != nil {
-		log.Printf("[Provisioner:%s:%d] 失败 task=%s: %v", pw.workerID, idx, msg.TaskID, err)
+		log.Printf("[Provisioner:%s] 失败 task=%s: %v", pw.workerID, msg.TaskID, err)
 		errStr := err.Error()
 		err = pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusFailed,
 			"FAILED", "error", errStr,
@@ -138,8 +144,7 @@ func (pw *ProvisionerWorker) processDelivery(ctx context.Context, delivery amqp.
 		if err == nil {
 			pw.pushTaskWS(msg.TaskID, msg.UserID, models.TaskStatusFailed, errStr, nil, &errStr, nil)
 		}
-		pw.finishDelivery(ctx, delivery, err)
-		return
+		return err
 	}
 
 	err = pw.taskRepo.TransitionTask(msg.TaskID, models.TaskStatusReady,
@@ -147,13 +152,13 @@ func (pw *ProvisionerWorker) processDelivery(ctx context.Context, delivery amqp.
 		map[string]interface{}{"access_url": accessURL, "instance_id": instID})
 	if err == nil {
 		pw.pushTaskWS(msg.TaskID, msg.UserID, models.TaskStatusReady, "实例就绪: "+accessURL, &accessURL, nil, nil)
-		log.Printf("[Provisioner:%s:%d] 完成 task=%s url=%s", pw.workerID, idx, msg.TaskID, accessURL)
+		log.Printf("[Provisioner:%s] 完成 task=%s url=%s", pw.workerID, msg.TaskID, accessURL)
 	}
-	pw.finishDelivery(ctx, delivery, err)
+	return err
 }
 
 func (pw *ProvisionerWorker) finishDelivery(ctx context.Context, delivery amqp.Delivery, stateErr error) {
-	if stateErr == nil || errors.Is(stateErr, errTaskFinished) || errors.Is(stateErr, apperr.ErrNotFound) {
+	if stateErr == nil || errors.Is(stateErr, repository.ErrTaskFinished) || errors.Is(stateErr, apperr.ErrNotFound) {
 		_ = delivery.Ack(false)
 		return
 	}
@@ -167,21 +172,21 @@ func (pw *ProvisionerWorker) finishDelivery(ctx context.Context, delivery amqp.D
 
 // doProvision 执行完整的 k8s 资源创建 + Pod 就绪等待。
 func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, problemID string) (string, string, error) {
-	spec, err := pw.problemRepo.getProblemContainerRuntimeSpec(problemID)
+	spec, err := pw.problemRepo.GetContainerSpec(problemID)
 	if err != nil {
 		return "", "", fmt.Errorf("获取容器配置失败: %w", err)
 	}
 
-	namespace := buildChallengeNamespace(pw.cfg.Container.NamespacePrefix, userID)
-	podName := buildChallengePodName(problemID, userID)
+	namespace := k8s.ChallengeNamespace(pw.cfg.Container.NamespacePrefix, userID)
+	podName := k8s.ChallengePodName(problemID, userID)
 	serviceName := podName + "-svc"
 	ingressName := podName + "-ing"
 	instanceID := uuid.New().String()
 
 	// 先写入 challenge_instances 记录（pending），刷新页面可看到状态
-	flagStr, flagEnvVars, _ := pw.problemRepo.resolveAndInjectFlag(problemID, userID)
-	ttl := resolveGlobalContainerTTL(pw.cfg.Container.DefaultContainerTTL)
-	if err := pw.problemRepo.upsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flagStr, ttl); err != nil {
+	flagStr, flagEnvVars := pw.problemRepo.ResolveChallengeFlag(problemID)
+	ttl := pw.cfg.Container.InstanceTTL()
+	if err := pw.problemRepo.UpsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flagStr, ttl); err != nil {
 		return "", "", err
 	}
 
@@ -193,7 +198,7 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 
 	// Create Pod
 	pw.taskRepo.WriteEventLog(taskID, "CREATING_POD", "info", "创建 Pod: "+podName)
-	pod, podErr := buildChallengePod(namespace, podName, spec, &pw.cfg, flagEnvVars)
+	pod, podErr := k8s.BuildChallengePod(namespace, podName, spec, &pw.cfg, flagEnvVars)
 	if podErr != nil {
 		return "", "", fmt.Errorf("构建 Pod 定义失败: %w", podErr)
 	}
@@ -203,7 +208,7 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 
 	// Create Service
 	pw.taskRepo.WriteEventLog(taskID, "CREATING_SVC", "info", "创建 Service: "+serviceName)
-	svc := buildChallengeService(namespace, serviceName, podName, spec)
+	svc := k8s.BuildChallengeService(namespace, serviceName, podName, spec)
 	if _, err := pw.k8sClient.CreateService(ctx, namespace, svc); err != nil {
 		pw.k8sClient.DeletePod(ctx, namespace, podName)
 		return "", "", fmt.Errorf("创建 Service 失败: %w", err)
@@ -214,8 +219,8 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 	var nodePort *int
 	if spec.ProblemType == "container_web" {
 		pw.taskRepo.WriteEventLog(taskID, "CREATING_INGRESS", "info", "创建 Ingress")
-		host := renderIngressHost(spec.IngressHostTpl, pw.cfg.Ingress.DomainTemplate, instanceID, problemID, userID, podName)
-		ing := buildChallengeIngress(namespace, ingressName, serviceName, host,
+		host := k8s.RenderIngressHost(spec.IngressHostTpl, pw.cfg.Ingress.DomainTemplate, instanceID, problemID, userID, podName)
+		ing := k8s.BuildChallengeIngress(namespace, ingressName, serviceName, host,
 			pw.cfg.Ingress.Class, pw.cfg.Ingress.TLSEnabled, pw.cfg.Ingress.TLSSecret)
 		if _, err := pw.k8sClient.CreateIngress(ctx, namespace, ing); err != nil {
 			pw.k8sClient.DeleteService(ctx, namespace, serviceName)
@@ -235,7 +240,7 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 			return "", "", fmt.Errorf("读取 NodePort 失败: %w", npErr)
 		}
 		nodePort = &np
-		accessURL = fmt.Sprintf("%s:%d", pw.problemRepo.resolveNodeHost(), np)
+		accessURL = fmt.Sprintf("%s:%d", k8s.ResolveNodeHost(pw.cfg.Container), np)
 	}
 
 	// Watch Pod until ready
@@ -255,8 +260,8 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 	}
 
 	// Write challenge_instances
-	if err := pw.problemRepo.markChallengeInstanceRunning(userID, problemID, accessURL, nodePort); err != nil {
-		_ = pw.problemRepo.destroyK8sResources(namespace, podName, serviceName, ingressName, userID, problemID)
+	if err := pw.problemRepo.MarkChallengeInstanceRunning(userID, problemID, accessURL, nodePort); err != nil {
+		_ = pw.problemRepo.DestroyInstanceResources(namespace, podName, serviceName, ingressName, userID, problemID)
 		return "", "", err
 	}
 
