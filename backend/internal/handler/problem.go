@@ -431,17 +431,12 @@ func (h *ProblemHandler) GetProblemInstanceGin(c *gin.Context) {
 		return
 	}
 
-	instance, err := h.repo.GetChallengeInstanceForUser(problemID, claims.UserID)
+	status, err := h.problems.GetInstanceStatus(problemID, claims.UserID)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
-	if instance == nil {
-		c.JSON(http.StatusOK, gin.H{"status": "idle", "instance": nil})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{"status": instance.Status, "instance": instance})
+	c.JSON(http.StatusOK, status)
 }
 
 // StartProblemInstanceGin 启动容器实例（异步任务模式）。

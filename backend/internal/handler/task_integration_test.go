@@ -18,6 +18,7 @@ import (
 	"github.com/ctf_exec/backend/internal/middleware"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/repository"
+	"github.com/ctf_exec/backend/internal/service"
 	"github.com/ctf_exec/backend/internal/utils"
 	"github.com/gin-gonic/gin"
 	_ "github.com/go-sql-driver/mysql"
@@ -75,7 +76,7 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 	ownerToken, owner := newAccount()
 	otherToken, _ := newAccount()
 	problem := uuid.NewString()
-	if _, err := db.ExecContext(t.Context(), "INSERT INTO problems (id, title, category, difficulty) VALUES (?, ?, ?, ?)",
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO problems (id, title, category, difficulty, type, status) VALUES (?, ?, ?, ?, 'container_web', 'ready')",
 		problem, "Task status integration", "misc", "easy"); err != nil {
 		t.Fatal(err)
 	}
@@ -85,10 +86,15 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 	}
 
 	router := gin.New()
-	router.GET("/api/tasks/:id/status", middleware.GinAuthMiddlewareWithRepo(users, store), NewTaskHandler(tasks).GetTaskStatusGin)
-	query := func(token, taskID string, want int) *httptest.ResponseRecorder {
+	auth := middleware.GinAuthMiddlewareWithRepo(users, store)
+	router.GET("/api/tasks/:id/status", auth, NewTaskHandler(tasks).GetTaskStatusGin)
+	cfg := &config.Config{}
+	problems := repository.NewProblemRepository(db, nil, cfg, nil, nil)
+	problemService := service.NewProblemService(problems, tasks, nil, "")
+	router.GET("/api/problems/:id/instance", auth, NewProblemHandler(problems, problemService, nil, cfg).GetProblemInstanceGin)
+	get := func(token, path string, want int) *httptest.ResponseRecorder {
 		t.Helper()
-		request := httptest.NewRequest(http.MethodGet, "/api/tasks/"+taskID+"/status", nil)
+		request := httptest.NewRequest(http.MethodGet, path, nil)
 		if token != "" {
 			request.AddCookie(&http.Cookie{Name: "ctf_access_token", Value: token})
 		}
@@ -98,6 +104,21 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 			t.Fatalf("任务状态返回 HTTP %d，预期 %d，响应 %s", response.Code, want, response.Body)
 		}
 		return response
+	}
+	query := func(token, taskID string, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		return get(token, "/api/tasks/"+taskID+"/status", want)
+	}
+	checkInstanceTask := func(token, want string) {
+		t.Helper()
+		response := get(token, "/api/problems/"+problem+"/instance", http.StatusOK)
+		var status service.ProblemInstanceStatus
+		if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil {
+			t.Fatal(err)
+		}
+		if status.TaskID != want || status.Status != "idle" || status.Instance != nil {
+			t.Fatalf("实例状态或待恢复任务不正确: %+v", status)
+		}
 	}
 	extract := func(response *httptest.ResponseRecorder) models.TaskStatusResponse {
 		t.Helper()
@@ -110,6 +131,8 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 	if got := extract(query(ownerToken, task.ID, http.StatusOK)); got.TaskID != task.ID || got.Status != models.TaskStatusPending {
 		t.Fatalf("待处理任务状态不正确 %+v", got)
 	}
+	checkInstanceTask(ownerToken, task.ID)
+	checkInstanceTask(otherToken, "")
 	for _, next := range []string{models.TaskStatusQueued, models.TaskStatusProvisioning, models.TaskStatusReady} {
 		if err := tasks.TransitionTask(task.ID, next, "STATUS", "info", "任务状态检查", nil); err != nil {
 			t.Fatal(err)
@@ -119,6 +142,7 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 		}
 	}
 	final := extract(query(ownerToken, task.ID, http.StatusOK))
+	checkInstanceTask(ownerToken, "")
 	if err := tasks.TransitionTask(task.ID, models.TaskStatusStarting, "STATUS", "info", "延迟到达的事件", nil); err == nil {
 		t.Fatal("终态任务不能被延迟事件改回启动状态")
 	}
@@ -146,6 +170,7 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 	if got := extract(query(newToken, newTask.ID, http.StatusOK)); got.Status != models.TaskStatusFailed || len(got.Events) != 1 {
 		t.Fatalf("失败任务状态不正确 %+v", got)
 	}
+	checkInstanceTask(newToken, newTask.ID)
 	if err := taskDB.Close(); err != nil {
 		t.Fatal(err)
 	}

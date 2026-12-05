@@ -90,6 +90,35 @@ func (s *ProblemService) queueImageBuild(detail *models.Problem) (bool, error) {
 	return true, nil
 }
 
+type ProblemInstanceStatus struct {
+	Status   string                    `json:"status"`
+	Instance *models.ChallengeInstance `json:"instance"`
+	TaskID   string                    `json:"task_id,omitempty"`
+}
+
+func (s *ProblemService) GetInstanceStatus(problemID, userID string) (ProblemInstanceStatus, error) {
+	task, err := s.taskRepo.GetTaskByUserAndProblem(userID, problemID)
+	if err != nil {
+		return ProblemInstanceStatus{}, err
+	}
+	instance, err := s.problemRepo.GetChallengeInstanceForUser(problemID, userID)
+	if err != nil {
+		return ProblemInstanceStatus{}, err
+	}
+	result := ProblemInstanceStatus{Status: "idle", Instance: instance}
+	if instance != nil {
+		result.Status = instance.Status
+	}
+	if result.Status == "running" || result.Status == "stopping" {
+		return result, nil
+	}
+	if task != nil && task.Status != models.TaskStatusReady &&
+		(result.Status != "destroyed" || !models.IsTaskTerminal(task.Status)) {
+		result.TaskID = task.ID
+	}
+	return result, nil
+}
+
 func (s *ProblemService) StartInstance(ctx context.Context, problemID, userID string) (models.TaskAcceptedResponse, bool, error) {
 	var result models.TaskAcceptedResponse
 	if err := s.problemRepo.RequirePracticeProblemAccess(problemID, userID, true); err != nil {

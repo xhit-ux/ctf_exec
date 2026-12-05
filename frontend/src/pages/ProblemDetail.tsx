@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { useParams, useSearchParams, Link } from 'react-router-dom'
 import { Submission } from '../types'
 import { apiUrl } from '../utils/api'
@@ -15,18 +15,29 @@ import type { ProblemHint, ProblemPrerequisiteRef, ProblemView } from '../utils/
 import {
   destroyProblemInstance,
   fetchProblemInstance,
+  fetchTaskStatus,
   startProblemInstance,
-  type TaskStatusResponse,
 } from '../utils/problemInstanceApi'
 import { listProblemHints, unlockProblemHint } from '../utils/problemHintsApi'
-import { wsHeartbeat, type WSMessageHandler } from '../utils/wsHeartbeat'
+import { wsHeartbeat } from '../utils/wsHeartbeat'
 
 type InstanceState = {
-  status: 'idle' | 'starting' | 'running' | 'stopping' | 'failed' | 'task_pending'
+  status: 'idle' | 'running' | 'stopping' | 'failed' | 'task_pending'
   endpoint: string
   note: string
   taskID?: string
-  taskStatus?: string
+}
+
+const TASK_STATUS_LABELS: Record<string, string> = {
+  pending: '任务排队中...',
+  queued: 'Worker 已认领，准备创建资源...',
+  provisioning: '正在创建 Kubernetes 资源...',
+  scheduling: '等待节点调度...',
+  pulling: '正在拉取容器镜像...',
+  starting: '容器启动中，等待就绪...',
+  ready: '实例就绪',
+  failed: '实例创建失败',
+  timeout: '实例创建超时',
 }
 
 function formatAttachmentSize(size?: number): string {
@@ -197,6 +208,10 @@ export default function ProblemDetail() {
     note: '',
   })
   const [sharedDismissed, setSharedDismissed] = useState(false)
+  const startingInstance = useRef<AbortController | null>(null)
+  const instanceProblemID = problem?.id === problemID && problem.type !== 'static' ? problemID : ''
+  const currentUserID = user?.id
+  const activeTaskID = instanceState.status === 'task_pending' ? instanceState.taskID : undefined
   const canEditProblem = user?.role === 'root' || user?.role === 'site_admin'
 	const [countdown, setCountdown] = useState<number | null>(null)
 	useEffect(() => { if (countdown !== null && countdown > 0) { const t = setInterval(() => setCountdown(p => (p && p > 0 ? p - 1 : 0)), 1000); return () => clearInterval(t) } }, [countdown !== null])
@@ -236,43 +251,31 @@ export default function ProblemDetail() {
   useEffect(() => {
     setInstanceState({ status: 'idle', endpoint: '', note: '' })
     setSharedDismissed(false)
-  }, [problemID])
+    return () => {
+      startingInstance.current?.abort()
+      startingInstance.current = null
+    }
+  }, [problemID, currentUserID])
 
   useEffect(() => {
-    if (!problemID || !problem || problem.type === 'static') {
-      setInstanceState({ status: 'idle', endpoint: '', note: '' })
-      return
+    if (!instanceProblemID || !currentUserID || sharedDismissed) return
+    const controller = new AbortController()
+    const setInitialState = (state: InstanceState) => {
+      setInstanceState((current) => current.status === 'idle' ? state : current)
     }
-    if (problem.deploy_mode === 'shared' && sharedDismissed) {
-      setInstanceState({ status: 'idle', endpoint: '', note: '已退出共享实例视图，不会影响其他用户。' })
-      return
-    }
-
-    // 优先使用后端 problem.instance 作为初始态。
-    if (problem.instance && problem.instance.status === 'running') {
-      const endpoint =
-        problem.connection_info?.http ||
-        problem.connection_info?.tcp ||
-        problem.instance.access_url ||
-        ''
-      setInstanceState({
-        status: 'running',
-        endpoint,
-        note: endpoint ? '实例运行中，可直接访问。' : '实例运行中，访问地址暂未返回。',
-      })
-      return
-    }
-
-    let cancelled = false
-    fetchProblemInstance(problemID)
+    fetchProblemInstance(instanceProblemID, controller.signal)
       .then((resp) => {
-        if (cancelled) return
+        if (controller.signal.aborted) return
         const serverStatus = String(resp.status || '').toLowerCase()
         const endpoint = resp.instance?.access_url || ''
         const remaining = remainingSecondsFromInstance(resp.instance)
         if (remaining && remaining > 0) setCountdown(remaining)
+        if (resp.task_id) {
+          setInitialState({ status: 'task_pending', endpoint: '', note: '正在读取任务状态...', taskID: resp.task_id })
+          return
+        }
         if (serverStatus === 'running') {
-          setInstanceState({
+          setInitialState({
             status: 'running',
             endpoint,
             note: endpoint ? '实例运行中，可直接访问。' : '实例运行中，访问地址暂未返回。',
@@ -280,20 +283,65 @@ export default function ProblemDetail() {
           return
         }
         if (serverStatus === 'failed') {
-          setInstanceState({ status: 'failed', endpoint: '', note: '实例创建失败，可重试启动。' })
-          return
+          setInitialState({ status: 'failed', endpoint: '', note: '实例创建失败，可重试启动。' })
         }
-        setInstanceState({ status: 'idle', endpoint: '', note: '' })
       })
-      .catch(() => {
-        if (cancelled) return
-        setInstanceState({ status: 'idle', endpoint: '', note: '' })
+      .catch((error) => {
+        if (!controller.signal.aborted) console.error('读取实例状态失败', error)
       })
 
-    return () => {
-      cancelled = true
+    return () => controller.abort()
+  }, [instanceProblemID, currentUserID, sharedDismissed])
+
+  useEffect(() => {
+    if (!activeTaskID || !instanceProblemID || !currentUserID) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let reading = false
+    const readStatus = async () => {
+      if (reading || controller.signal.aborted) return
+      reading = true
+      try {
+        const task = await fetchTaskStatus(activeTaskID, controller.signal)
+        if (controller.signal.aborted) return
+        if (!task) {
+          controller.abort()
+          setInstanceState({ status: 'failed', endpoint: '', note: '任务已不存在，可重试启动。' })
+          return
+        }
+        const label = TASK_STATUS_LABELS[task.status] ?? '正在处理任务...'
+        if (task.status === 'ready') {
+          controller.abort()
+          setInstanceState({ status: 'running', endpoint: task.access_url ?? '', note: label })
+          return
+        }
+        if (task.status === 'failed' || task.status === 'timeout') {
+          controller.abort()
+          setInstanceState({ status: 'failed', endpoint: '', note: task.error_message || label })
+          return
+        }
+        setInstanceState({ status: 'task_pending', endpoint: '', note: label, taskID: activeTaskID })
+      } catch {
+        if (controller.signal.aborted) return
+        setInstanceState({ status: 'task_pending', endpoint: '', note: '暂时无法读取任务状态，正在重试...', taskID: activeTaskID })
+      } finally {
+        reading = false
+      }
+      timer = setTimeout(readStatus, 2000)
     }
-  }, [problemID, problem, sharedDismissed])
+    const onTaskUpdate = (event: { task_id?: string } | null) => {
+      if (event?.task_id !== activeTaskID) return
+      clearTimeout(timer)
+      void readStatus()
+    }
+    wsHeartbeat.addMessageListener(onTaskUpdate)
+    void readStatus()
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+      wsHeartbeat.removeMessageListener(onTaskUpdate)
+    }
+  }, [activeTaskID, instanceProblemID, currentUserID])
 
   useEffect(() => {
     if (!problemID) return
@@ -390,103 +438,32 @@ export default function ProblemDetail() {
   }
 
   const startRealInstance = async () => {
-    if (!isContainerProblem || instanceState.status === 'starting' || instanceState.status === 'stopping')
+    if (!isContainerProblem || startingInstance.current || instanceState.status === 'task_pending' || instanceState.status === 'stopping')
       return
+    const controller = new AbortController()
+    startingInstance.current = controller
     setSharedDismissed(false)
     setInstanceState({ status: 'task_pending', endpoint: '', note: '正在提交创建任务...' })
 
     try {
-      const resp = await startProblemInstance(problem.id)
-      // 新 API 返回 { task_id, status, message }
-      const data = resp as unknown as { task_id?: string; status?: string; message?: string }
-      console.log('[ProblemDetail] startInstance response:', data)
-      const taskID = data.task_id || ''
+      const { task_id: taskID, status, message } = await startProblemInstance(problem.id, controller.signal)
+      if (controller.signal.aborted) return
       if (!taskID) {
         setInstanceState({ status: 'failed', endpoint: '', note: '未收到任务 ID，请重试。' })
         return
       }
-
-      const statusLabel: Record<string, string> = {
-        pending: '任务排队中...',
-        queued: 'Worker 已认领，准备创建资源...',
-        provisioning: '正在创建 K8s 资源...',
-        scheduling: '等待节点调度...',
-        pulling: '正在拉取容器镜像...',
-        starting: '容器启动中，等待就绪...',
-        ready: '实例就绪',
-        failed: '实例创建失败',
-        timeout: '实例创建超时',
-      }
-
-      const TASK_TIMEOUT_MS = 300_000
-      let timeoutTimer: ReturnType<typeof setTimeout> | null = null
-      let wsHandler: WSMessageHandler | null = null
-
-      const cleanup = () => {
-        if (timeoutTimer !== null) clearTimeout(timeoutTimer)
-        if (wsHandler) wsHeartbeat.removeMessageListener(wsHandler)
-      }
-
-      timeoutTimer = setTimeout(() => {
-        cleanup()
-        setInstanceState({
-          status: 'failed',
-          endpoint: '',
-          note: `实例创建超时 (300s)，taskID: ${taskID}，请联系管理员排查。`,
-          taskID,
-          taskStatus: 'timeout',
-        })
-      }, TASK_TIMEOUT_MS)
-
-      wsHandler = (eventData: any) => {
-        console.log('[ProblemDetail] WS event received:', eventData.status, 'task:', eventData.task_id?.slice(0, 8))
-        if (eventData.task_id !== taskID) return
-        const label = statusLabel[eventData.status] || eventData.status
-
-        if (eventData.status === 'ready') {
-          cleanup()
-          setInstanceState({
-            status: 'running',
-            endpoint: eventData.access_url || '',
-            note: label,
-            taskID,
-            taskStatus: eventData.status,
-          })
-          return
-        }
-
-        if (eventData.status === 'failed' || eventData.status === 'timeout') {
-          cleanup()
-          setInstanceState({
-            status: 'failed',
-            endpoint: '',
-            note: eventData.error_message || eventData.message || label,
-            taskID,
-            taskStatus: eventData.status,
-          })
-          return
-        }
-
-        setInstanceState({
-          status: 'task_pending',
-          endpoint: '',
-          note: eventData.message || label,
-          taskID,
-          taskStatus: eventData.status,
-        })
-      }
-
-      wsHeartbeat.addMessageListener(wsHandler)
-      console.log('[ProblemDetail] WS listener registered for task:', taskID.slice(0, 8))
-      setInstanceState({ status: 'task_pending', endpoint: '', note: '任务已提交，等待调度...', taskID })
+      setInstanceState({ status: 'task_pending', endpoint: '', note: message || TASK_STATUS_LABELS[status] || '已提交创建任务', taskID })
     } catch (err) {
+      if (controller.signal.aborted) return
       const message = err instanceof Error ? err.message : '实例启动失败'
       setInstanceState({ status: 'failed', endpoint: '', note: message })
+    } finally {
+      if (startingInstance.current === controller) startingInstance.current = null
     }
   }
 
   const destroyRealInstance = async () => {
-    if (!isContainerProblem || instanceState.status === 'stopping' || instanceState.status === 'starting')
+    if (!isContainerProblem || instanceState.status === 'stopping' || instanceState.status === 'task_pending')
       return
     if (isSharedDeployment) {
       setInstanceState((prev) => ({ ...prev, status: 'stopping', note: '正在退出共享实例视图...' }))
@@ -711,10 +688,8 @@ export default function ProblemDetail() {
                   当前无实例，点击下方按钮启动容器实例。
                 </p>
               )}
-              {instanceState.status === 'starting' && (
-                <p className="text-sm text-gray-500">
-                  正在启动容器实例（Pod -&gt; Service -&gt; Ingress）...
-                </p>
+              {instanceState.status === 'task_pending' && (
+                <p className="text-sm text-gray-500" role="status">{instanceState.note}</p>
               )}
               {instanceState.status === 'stopping' && (
                 <p className="text-sm text-gray-500">
@@ -762,11 +737,11 @@ export default function ProblemDetail() {
                 <button
                   onClick={startRealInstance}
                   disabled={
-                    instanceState.status === 'starting' || instanceState.status === 'stopping'
+                    instanceState.status === 'task_pending' || instanceState.status === 'stopping'
                   }
                   className="w-full bg-blue-600 text-white px-4 py-2 rounded hover:bg-blue-700 disabled:opacity-60"
                 >
-                  {instanceState.status === 'starting'
+                  {instanceState.status === 'task_pending'
                     ? '启动中...'
                     : instanceState.status === 'running'
                       ? '续期/重启实例'
@@ -776,7 +751,7 @@ export default function ProblemDetail() {
                   onClick={destroyRealInstance}
                   disabled={
                     instanceState.status === 'idle' ||
-                    instanceState.status === 'starting' ||
+                    instanceState.status === 'task_pending' ||
                     instanceState.status === 'stopping'
                   }
                   className="w-full bg-gray-700 text-white px-4 py-2 rounded hover:bg-gray-800 disabled:opacity-60"

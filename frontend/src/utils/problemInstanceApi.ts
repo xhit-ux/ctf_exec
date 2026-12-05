@@ -21,6 +21,7 @@ type InstanceResponse = {
   status: string
   instance: ChallengeInstance | null
   message?: string
+  task_id?: string
 }
 
 async function ensureOk(response: Response, fallback: string): Promise<Response> {
@@ -29,16 +30,17 @@ async function ensureOk(response: Response, fallback: string): Promise<Response>
   throw new Error(message)
 }
 
-export async function fetchProblemInstance(problemID: string): Promise<InstanceResponse> {
-  const response = await apiFetch(apiUrl(`/api/problems/${encodeURIComponent(problemID)}/instance`))
+export async function fetchProblemInstance(problemID: string, signal?: AbortSignal): Promise<InstanceResponse> {
+  const response = await apiFetch(apiUrl(`/api/problems/${encodeURIComponent(problemID)}/instance`), { signal }, { disableGlobalError: true })
   await ensureOk(response, '获取实例状态失败')
   return response.json()
 }
 
-export async function startProblemInstance(problemID: string): Promise<InstanceResponse> {
+export async function startProblemInstance(problemID: string, signal?: AbortSignal): Promise<TaskAcceptedResponse> {
   const response = await apiFetch(apiUrl(`/api/problems/${encodeURIComponent(problemID)}/instance/start`), {
     method: 'POST',
-  })
+    signal,
+  }, { disableGlobalError: true })
   await ensureOk(response, '启动实例失败')
   return response.json()
 }
@@ -77,8 +79,9 @@ export type TaskAcceptedResponse = {
   message: string
 }
 
-export async function fetchTaskStatus(taskID: string): Promise<TaskStatusResponse> {
-  const response = await apiFetch(apiUrl(`/api/tasks/${encodeURIComponent(taskID)}/status`))
+export async function fetchTaskStatus(taskID: string, signal: AbortSignal): Promise<TaskStatusResponse | null> {
+  const response = await apiFetch(apiUrl(`/api/tasks/${encodeURIComponent(taskID)}/status`), { signal }, { disableGlobalError: true })
+  if (response.status === 404) return null
   await ensureOk(response, '获取任务状态失败')
   return response.json()
 }
