@@ -148,7 +148,7 @@ func main() {
 	authService := service.NewAuthService(userRepo, siteConfigRepo, redisClient.Client, sessionStore, cfg)
 	go authService.DeliverEmailChangeNotices(ctx)
 	userService := service.NewUserService(userRepo)
-	_ = service.NewProblemService(probRepo)
+	problemService := service.NewProblemService(probRepo, taskRepo, mqClient, cfg.RabbitMQ.QueueChallenge)
 
 	leaderboardService := service.NewLeaderboardService(redisClient.Client, userRepo, teamRepo, cfg)
 	contestService := service.NewContestService(contestRepo, contestAdminRepo)
@@ -158,7 +158,7 @@ func main() {
 	// Handler
 	authHandler := handler.NewAuthHandler(authService, userService, cfg.AuthCookie)
 	userHandler := handler.NewUserHandler(userRepo, authService, redisClient.Client, sessionStore)
-	probHandler := handler.NewProblemHandler(probRepo, contestRepo, contestAdminRepo, taskRepo, mqClient, minioClient, cfg)
+	probHandler := handler.NewProblemHandler(probRepo, problemService, minioClient, cfg)
 	subHandler := handler.NewSubmissionHandler(subRepo, probRepo, submissionService)
 	taskHandler := handler.NewTaskHandler(taskRepo)
 	uploadHandler := handler.NewUploadHandler(userRepo)

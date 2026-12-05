@@ -1893,49 +1893,17 @@ func (r *ProblemRepository) RunImageBuildPipeline(task *models.ImageBuildTask, u
 	log.Printf("[build-pipeline] task=%s completed success image=%s", taskID, imageRef)
 }
 
-func (r *ProblemRepository) StartImageBuildPipelineForProblem(problemID string) (bool, error) {
-	detail, err := r.GetAdminProblemByID(problemID)
-	if err != nil {
-		return false, err
-	}
-	if detail.Type != "container_web" && detail.Type != "container_tcp" {
-		return false, nil
-	}
-	if detail.Container == nil {
-		return false, nil
-	}
-
-	task, err := r.GetLatestImageBuildTask(problemID)
-	if err != nil {
-		return false, err
-	}
-	if task == nil {
-		return false, apperr.New(apperr.ErrBadRequest, "请先上传镜像包")
-	}
-
-	status := strings.ToLower(strings.TrimSpace(task.Status))
-	if status == "success" {
-		return false, nil
-	}
-	if status == "running" {
-		return false, apperr.New(apperr.ErrBadRequest, "镜像构建进行中，请稍后重试发布")
-	}
-
-	_, err = r.db.Exec(`
+func (r *ProblemRepository) ClaimImageBuildTask(taskID string) (bool, error) {
+	result, err := r.db.Exec(`
 		UPDATE image_build_tasks
 		SET status = 'running', current_step = 'queued', error_log = NULL, finished_at = NULL, started_at = NOW(), worker_id = NULL
-		WHERE id = ?
-	`, strings.TrimSpace(task.ID))
+		WHERE id = ? AND status NOT IN ('running', 'success')
+	`, strings.TrimSpace(taskID))
 	if err != nil {
 		return false, fmt.Errorf("启动构建任务失败: %w", err)
 	}
-
-	task.Status = "running"
-	task.CurrentStep = "queued"
-	task.ErrorLog = nil
-	go r.RunImageBuildPipeline(task, "auto")
-	log.Printf("[build-pipeline] task=%s problem=%s queued by publish", strings.TrimSpace(task.ID), strings.TrimSpace(problemID))
-	return true, nil
+	changed, err := result.RowsAffected()
+	return changed == 1, err
 }
 
 func (r *ProblemRepository) GetProblemChallengePort(problemID string) (int, error) {

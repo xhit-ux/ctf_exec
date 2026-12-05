@@ -8,6 +8,7 @@ import (
 
 	"github.com/ctf_exec/backend/internal/middleware"
 	"github.com/ctf_exec/backend/internal/models"
+	"github.com/ctf_exec/backend/internal/service"
 	"github.com/gin-gonic/gin"
 )
 
@@ -36,7 +37,7 @@ func (h *ProblemHandler) GetProblemsGin(c *gin.Context) {
 		query.UserID = claims.UserID
 	}
 	if query.Category != "" {
-		query.Category = normalizeProblemCategory(query.Category)
+		query.Category = service.NormalizeProblemCategory(query.Category)
 		if query.Category == "" {
 			writeBadRequest(c, "分类参数无效")
 			return
@@ -46,7 +47,7 @@ func (h *ProblemHandler) GetProblemsGin(c *gin.Context) {
 		writeBadRequest(c, "难度参数无效")
 		return
 	}
-	if query.Type != "" && normalizeProblemType(query.Type) == "" {
+	if query.Type != "" && service.NormalizeProblemType(query.Type) == "" {
 		writeBadRequest(c, "题目类型参数无效")
 		return
 	}
@@ -76,7 +77,7 @@ func (h *ProblemHandler) GetProblemsGin(c *gin.Context) {
 		}
 	}
 
-	result, err := h.repo.ListPublicProblems(c.Request.Context(), query)
+	result, err := h.problems.GetProblems(c.Request.Context(), query)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return

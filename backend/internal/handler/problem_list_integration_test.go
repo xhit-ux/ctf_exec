@@ -16,6 +16,7 @@ import (
 
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/repository"
+	"github.com/ctf_exec/backend/internal/service"
 	"github.com/gin-gonic/gin"
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
@@ -96,9 +97,10 @@ func TestPublicProblemCatalog(t *testing.T) {
 	}
 
 	repo := repository.NewProblemRepository(db, nil, nil, nil, nil)
-	handler := &ProblemHandler{repo: repo}
+	handler := NewProblemHandler(repo, service.NewProblemService(repo, nil, nil, ""), nil, nil)
 	router := gin.New()
 	router.GET("/api/problems", handler.GetProblemsGin)
+	router.GET("/api/problems/:id", handler.GetProblemDetailGin)
 	request := func(query string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		response := httptest.NewRecorder()
@@ -113,6 +115,16 @@ func TestPublicProblemCatalog(t *testing.T) {
 		if err := json.Unmarshal(response.Body.Bytes(), result); err != nil {
 			t.Fatal(err)
 		}
+	}
+	detailResponse := httptest.NewRecorder()
+	router.ServeHTTP(detailResponse, httptest.NewRequest(http.MethodGet, "/api/problems/"+ids[1], nil))
+	var detail models.Problem
+	if detailResponse.Code != http.StatusOK {
+		t.Fatalf("已发布题目详情返回 %d: %s", detailResponse.Code, detailResponse.Body)
+	}
+	decode(detailResponse, &detail)
+	if detail.ID != ids[1] || detail.Description == nil || *detail.Description != "题目 1 的搜索特征" {
+		t.Fatalf("题目详情数据错误: %+v", detail)
 	}
 	base := "q=" + url.QueryEscape(prefix)
 	legacy := request(base, http.StatusOK)
