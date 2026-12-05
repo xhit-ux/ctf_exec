@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import PageHeader from '../components/common/PageHeader'
 import Pagination from '../components/common/Pagination'
 import ProblemCard from '../components/problem/ProblemCard'
@@ -15,7 +15,9 @@ const initialPage = { items: [] as ProblemView[], total: 0, page: 1 }
 
 export default function Problems() {
   const { user, isAuthenticated, isLoading: authLoading } = useAuth()
-  const [filters, setFilters] = useState(initialFilters)
+  const [searchParams] = useSearchParams()
+  const initialQuery = (searchParams.get('q') ?? searchParams.get('keyword') ?? '').slice(0, 128)
+  const [filters, setFilters] = useState(() => ({ ...initialFilters, q: initialQuery }))
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [catalog, setCatalog] = useState(initialPage)
@@ -23,6 +25,11 @@ export default function Problems() {
   const [error, setError] = useState('')
   const [reload, setReload] = useState(0)
   const isPublisher = user?.role === 'root' || user?.role === 'site_admin' || user?.role === 'contest_admin'
+
+  useEffect(() => {
+    setFilters(previous => previous.q === initialQuery ? previous : { ...previous, q: initialQuery })
+    setPage(1)
+  }, [initialQuery])
 
   useEffect(() => {
     if (authLoading) return

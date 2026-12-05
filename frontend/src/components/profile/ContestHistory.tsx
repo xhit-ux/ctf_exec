@@ -64,7 +64,7 @@ export default function ContestHistory({ subject, embedded = false }: ContestHis
           {result.items.map((contest) => (
             <Link
               key={contest.contest_id}
-              to={`/contest/${encodeURIComponent(contest.contest_id)}/scoreboard`}
+              to={`/contest/${encodeURIComponent(contest.contest_id)}/board`}
               className="block rounded-[24px] border border-slate-200/80 bg-white p-5 transition hover:border-sky-400"
             >
               <p className="text-xs text-slate-500">{new Date(contest.end_time).toLocaleDateString('zh-CN')}</p>
