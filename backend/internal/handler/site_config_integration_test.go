@@ -1,0 +1,167 @@
+//go:build integration
+
+package handler
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ctf_exec/backend/internal/authsession"
+	"github.com/ctf_exec/backend/internal/config"
+	"github.com/ctf_exec/backend/internal/middleware"
+	"github.com/ctf_exec/backend/internal/models"
+	"github.com/ctf_exec/backend/internal/repository"
+	"github.com/ctf_exec/backend/internal/service"
+	"github.com/ctf_exec/backend/internal/utils"
+	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestSiteConfigControlsRegistration(t *testing.T) {
+	dsn, err := mysql.ParseDSN(os.Getenv("CTF_TEST_MYSQL"))
+	if err != nil || dsn.Net != "tcp" || dsn.DBName != "ctf_exec" {
+		t.Fatal("需要通过 CTF_TEST_MYSQL 配置独立 MySQL")
+	}
+	redisAddress := os.Getenv("CTF_TEST_REDIS")
+	for _, address := range []string{dsn.Addr, redisAddress} {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			t.Fatal("测试服务必须监听本机回环地址")
+		}
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared, err := sql.Open("mysql", dsn.FormatDSN())
+	must(err)
+	defer shared.Close()
+	schema := "site_config_" + uuid.NewString()[:8]
+	_, err = shared.ExecContext(t.Context(), "CREATE DATABASE "+schema+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+	must(err)
+	defer func() {
+		if _, err := shared.Exec("DROP DATABASE " + schema); err != nil {
+			t.Error(err)
+		}
+	}()
+	dsn.DBName = schema
+	db, err := sql.Open("mysql", dsn.FormatDSN())
+	must(err)
+	defer db.Close()
+	for _, table := range []string{"users", "user_activity_logs", "refresh_tokens"} {
+		var name, ddl string
+		must(shared.QueryRowContext(t.Context(), "SHOW CREATE TABLE "+table).Scan(&name, &ddl))
+		_, err := db.ExecContext(t.Context(), ddl)
+		must(err)
+	}
+	cache := redis.NewClient(&redis.Options{Addr: redisAddress})
+	defer cache.Close()
+	users := repository.NewUserRepository(db)
+	settings := repository.NewSiteConfigRepository(db)
+	sessions := authsession.NewStore(cache, db)
+	cfg := config.Config{
+		JWT: config.JWTConfig{
+			Secret:                      uuid.NewString() + uuid.NewString(),
+			AccessExpiration:            time.Minute,
+			RefreshExpiration:           time.Hour,
+			RememberMeRefreshExpiration: 24 * time.Hour,
+		},
+		Session:    config.SessionConfig{UserMaxActiveSessions: 4},
+		AuthCookie: config.AuthCookieConfig{AccessTokenName: "ctf_access_token", RefreshTokenName: "ctf_refresh_token"},
+	}
+	utils.InitJWTConfig(cfg.JWT)
+	auth := NewAuthHandler(service.NewAuthService(users, settings, cache, sessions, &cfg), service.NewUserService(users), cfg.AuthCookie)
+	admin := NewSiteConfigHandler(settings)
+	router := gin.New()
+	required := middleware.GinAuthMiddlewareWithRepo(users, sessions)
+	const path = "/api/admin/site-config"
+	router.GET(path, required, middleware.RequireRoot(), admin.GetSiteConfigGin)
+	router.PUT(path, required, middleware.RequireRoot(), admin.UpdateSiteConfigGin)
+	router.GET("/api/auth/registration-hints", auth.RegistrationHintsGin)
+	router.POST("/api/auth/register", auth.RegisterGin)
+
+	passwordHash, err := utils.HashPassword(uuid.NewString())
+	must(err)
+	account := func(role string) string {
+		t.Helper()
+		name := "site_config_" + uuid.NewString()[:8]
+		user, err := users.CreateUser(&models.RegisterRequest{Username: name, Email: name + "@example.invalid"}, passwordHash, "127.0.0.1")
+		must(err)
+		_, err = db.ExecContext(t.Context(), "UPDATE users SET role=? WHERE id=?", role, user.ID)
+		must(err)
+		token, claims, err := utils.GenerateAccessToken(user.ID, user.Username, role)
+		must(err)
+		must(sessions.CreateSession(t.Context(), claims))
+		return token
+	}
+	root, siteAdmin, user := account(models.RoleRoot), account(models.RoleSiteAdmin), account(models.RoleUser)
+	request := func(method, path, token, body string, expected int) []byte {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "ctf_access_token", Value: token})
+		}
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != expected {
+			t.Fatalf("%s %s 返回 %d，预期 %d，响应 %s", method, path, response.Code, expected, response.Body)
+		}
+		return response.Body.Bytes()
+	}
+	get := func() models.SiteConfig {
+		t.Helper()
+		var result models.SiteConfig
+		must(json.Unmarshal(request(http.MethodGet, path, root, "", http.StatusOK), &result))
+		return result
+	}
+	const closed = `{"site_name":"独立验收站点","site_notice":"","registration_enabled":false,"email_verification_required":true,"default_contest_visibility":"private"}`
+	request(http.MethodGet, path, "", "", http.StatusUnauthorized)
+	for _, token := range []string{siteAdmin, user} {
+		request(http.MethodGet, path, token, "", http.StatusForbidden)
+		request(http.MethodPut, path, token, closed, http.StatusForbidden)
+	}
+	request(http.MethodPut, path, root, closed, http.StatusOK)
+	baseline := get()
+	if baseline.RegistrationEnabled || !baseline.EmailVerificationRequired {
+		t.Fatalf("未保存注册设置 %+v", baseline)
+	}
+	for _, invalid := range []string{
+		strings.TrimSuffix(closed, "}") + `,"unexpected":true}`,
+		strings.Replace(closed, "private", "unknown", 1),
+		strings.Replace(closed, `"registration_enabled":false,`, "", 1),
+		strings.Replace(closed, `"email_verification_required":true`, `"email_verification_required":null`, 1),
+		closed + "{}",
+	} {
+		request(http.MethodPut, path, root, invalid, http.StatusBadRequest)
+		if got := get(); got != baseline {
+			t.Fatalf("无效请求修改了站点配置 %+v", got)
+		}
+	}
+	newName := "site_user_" + uuid.NewString()[:8]
+	registration, err := json.Marshal(models.RegisterRequest{Username: newName, Email: newName + "@example.invalid", Password: uuid.NewString() + "A9!"})
+	must(err)
+	request(http.MethodPost, "/api/auth/register", "", string(registration), http.StatusForbidden)
+	open := strings.Replace(closed, `"registration_enabled":false`, `"registration_enabled":true`, 1)
+	request(http.MethodPut, path, root, open, http.StatusOK)
+	request(http.MethodPost, "/api/auth/register", "", string(registration), http.StatusBadRequest)
+	withoutEmail := strings.Replace(open, `"email_verification_required":true`, `"email_verification_required":false`, 1)
+	request(http.MethodPut, path, root, withoutEmail, http.StatusOK)
+	var hints models.RegistrationHints
+	must(json.Unmarshal(request(http.MethodGet, "/api/auth/registration-hints", "", "", http.StatusOK), &hints))
+	if !hints.RegistrationEnabled || hints.EmailVerificationRequired {
+		t.Fatalf("公开的注册开关与管理设置不同 %+v", hints)
+	}
+	request(http.MethodPost, "/api/auth/register", "", string(registration), http.StatusCreated)
+}

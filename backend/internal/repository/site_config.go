@@ -95,7 +95,7 @@ func (r *SiteConfigRepository) GetSiteConfig() (*models.SiteConfig, error) {
 }
 
 // UpdateSiteConfig 更新站点配置并写入审计日志。
-func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, req *models.UpdateSiteConfigRequest, ipAddress string) error {
+func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, cfg models.SiteConfig, ipAddress string) error {
 	if err := r.ensureTable(); err != nil {
 		return err
 	}
@@ -118,11 +118,11 @@ func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, req *models.U
 	`
 
 	entries := map[string]string{
-		"site_name":                   req.SiteName,
-		"site_notice":                 req.SiteNotice,
-		"registration_enabled":        strconv.FormatBool(req.RegistrationEnabled),
-		"email_verification_required": strconv.FormatBool(req.EmailVerificationRequired),
-		"default_contest_visibility":  req.DefaultContestVisibility,
+		"site_name":                   cfg.SiteName,
+		"site_notice":                 cfg.SiteNotice,
+		"registration_enabled":        strconv.FormatBool(cfg.RegistrationEnabled),
+		"email_verification_required": strconv.FormatBool(cfg.EmailVerificationRequired),
+		"default_contest_visibility":  cfg.DefaultContestVisibility,
 	}
 
 	for key, value := range entries {
