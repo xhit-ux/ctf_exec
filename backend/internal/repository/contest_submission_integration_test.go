@@ -132,4 +132,31 @@ func TestContestFirstSolveMatchesOfficialTeam(t *testing.T) {
 	if score != 89 || solves != 1 || correct != 1 {
 		t.Fatalf("同队提交和积分状态不一致 %d %d %d", score, solves, correct)
 	}
+
+	execute("UPDATE contests SET end_time = NOW() - INTERVAL 1 SECOND WHERE id = ?", contestID)
+	records, hasMore, err := contests.ListContestHistory(t.Context(), member, false, false, 0, 6)
+	must(err)
+	wantRank := board[1].Rank
+	if *board[0].TeamID == team.ID {
+		wantRank = board[0].Rank
+	}
+	if len(records) != 1 || hasMore || !records[0].Team || records[0].Score != 56 || records[0].Rank != wantRank || records[0].ParticipantCount != 2 {
+		t.Fatalf("队员的历史成绩应与赛事榜单一致: %+v", records)
+	}
+	teamRecords, _, err := contests.ListContestHistory(t.Context(), team.ID, true, false, 0, 6)
+	must(err)
+	if len(teamRecords) != 1 || teamRecords[0] != records[0] {
+		t.Fatalf("队伍与参赛队员的履历不一致: %+v", teamRecords)
+	}
+	execute("UPDATE contests SET visibility = 'private' WHERE id = ?", contestID)
+	records, _, err = contests.ListContestHistory(t.Context(), member, false, false, 0, 6)
+	must(err)
+	if len(records) != 0 {
+		t.Fatalf("公开履历包含私有赛事: %+v", records)
+	}
+	records, _, err = contests.ListContestHistory(t.Context(), member, false, true, 0, 6)
+	must(err)
+	if len(records) != 1 {
+		t.Fatalf("参赛队员未能读取自己的私有赛事记录: %+v", records)
+	}
 }

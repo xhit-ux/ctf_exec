@@ -180,6 +180,16 @@ type ContestParticipantScope struct {
 	TeamID *string
 }
 
+type ContestHistoryEntry struct {
+	ContestID        string    `json:"contest_id"`
+	Title            string    `json:"title"`
+	EndTime          time.Time `json:"end_time"`
+	Rank             int       `json:"rank"`
+	Score            int       `json:"score"`
+	ParticipantCount int       `json:"participant_count"`
+	Team             bool      `json:"team"`
+}
+
 // ContestParticipantItem 赛事参赛者条目。
 type ContestParticipantItem struct {
 	ID           string    `json:"id"`

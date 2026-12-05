@@ -1,72 +1,95 @@
-import React from 'react'
+import React, { useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
+import { apiUrl } from '../../utils/api'
+import { apiFetch } from '../../utils/authClient'
 
-interface ContestHistoryProps {
+type ContestHistoryEntry = {
+  contest_id: string
+  title: string
+  end_time: string
+  rank: number
+  score: number
+  participant_count: number
+  team: boolean
+}
+
+type ContestHistoryResponse = {
+  items: ContestHistoryEntry[]
+  has_more: boolean
+}
+
+type ContestHistoryProps = {
+  subject: { username: string } | { teamID: string }
   embedded?: boolean
 }
 
-export default function ContestHistory({ embedded = false }: ContestHistoryProps) {
-  const mockContests = [
-    { id: 1, name: '第五届全国大学生信息安全竞赛', date: '2025-10-20', rank: 3, score: 2450, total_teams: 120, award: '一等奖' },
-    { id: 2, name: 'DEFCON CTF Qualifier 2025', date: '2025-05-15', rank: 45, score: 1200, total_teams: 500, award: '优胜奖' },
-    { id: 3, name: '校校联合网络攻防演练', date: '2024-12-01', rank: 1, score: 3600, total_teams: 50, award: '特等奖' },
-  ]
+export default function ContestHistory({ subject, embedded = false }: ContestHistoryProps) {
+  const endpoint = 'teamID' in subject
+    ? `/api/teams/${encodeURIComponent(subject.teamID)}/contest-history`
+    : `/api/users/profile/${encodeURIComponent(subject.username)}/contest-history`
+  const [page, setPage] = useState(1)
+  const [retry, setRetry] = useState(0)
+  const [result, setResult] = useState<ContestHistoryResponse | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    setResult(null)
+    setFailed(false)
+    apiFetch(apiUrl(`${endpoint}?page=${page}`), { signal: controller.signal }, { disableGlobalError: true })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('无法读取赛事履历')
+        const history: ContestHistoryResponse = await response.json()
+        if (!controller.signal.aborted) setResult(history)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true)
+      })
+    return () => controller.abort()
+  }, [endpoint, page, retry])
 
   return (
-    <div className={embedded ? 'space-y-6' : 'mt-8 border-t border-slate-100 pt-8'}>
-      {!embedded && (
-        <h3 className="flex items-center gap-2 text-lg font-semibold tracking-tight text-slate-950">
-          <svg className="w-5 h-5 text-sky-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 002-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
-          </svg>
-          参赛历史与战绩
-        </h3>
+    <section className={embedded ? 'space-y-4' : 'mt-8 space-y-4 border-t border-slate-100 pt-8'}>
+      {!embedded && <h3 className="text-lg font-semibold text-slate-950">赛事履历</h3>}
+      {failed && (
+        <div className="flex items-center gap-3 text-sm" role="alert">
+          <p>无法读取赛事履历。</p>
+          <button type="button" className="btn-secondary" onClick={() => setRetry(retry + 1)}>重试</button>
+        </div>
       )}
-
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-        {mockContests.map(contest => (
-          <div key={contest.id} className="relative overflow-hidden rounded-[24px] border border-slate-200/80 bg-white p-5 shadow-[0_20px_60px_-45px_rgba(15,23,42,0.45)] transition hover:-translate-y-0.5 hover:border-slate-300">
-            {contest.rank <= 3 && (
-              <div className="absolute right-0 top-0 rounded-bl-2xl bg-amber-300 px-3 py-1 text-[10px] font-black uppercase tracking-[0.18em] text-amber-900 shadow-sm">
-                Top 3
-              </div>
-            )}
-            <div className="space-y-5">
-              <div>
-                <p className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-400">{contest.date}</p>
-                <h4 className="mt-2 pr-8 text-lg font-semibold tracking-tight text-slate-950" title={contest.name}>
-                  {contest.name}
-                </h4>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div className="rounded-2xl bg-slate-50 px-4 py-3">
-                  <p className="text-xs uppercase tracking-[0.22em] text-slate-400">排名</p>
-                  <p className="mt-1 text-2xl font-semibold text-sky-700">#{contest.rank}</p>
-                  <p className="mt-1 text-xs text-slate-500">共 {contest.total_teams} 支队伍</p>
+      {!failed && !result && <p className="text-sm text-slate-500" role="status">正在读取赛事履历...</p>}
+      {result && result.items.length === 0 && <p className="text-sm text-slate-500">暂无已结束的赛事记录。</p>}
+      {result && result.items.length > 0 && (
+        <div className="grid gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {result.items.map((contest) => (
+            <Link
+              key={contest.contest_id}
+              to={`/contest/${encodeURIComponent(contest.contest_id)}/scoreboard`}
+              className="block rounded-[24px] border border-slate-200/80 bg-white p-5 transition hover:border-sky-400"
+            >
+              <p className="text-xs text-slate-500">{new Date(contest.end_time).toLocaleDateString('zh-CN')}</p>
+              <h4 className="mt-2 break-words text-lg font-semibold text-slate-950">{contest.title}</h4>
+              <dl className="mt-4 grid grid-cols-2 gap-3 text-sm">
+                <div className="rounded-2xl bg-slate-50 p-3">
+                  <dt className="text-slate-500">排名</dt>
+                  <dd className="mt-1 font-semibold text-sky-700">{contest.rank} / {contest.participant_count} {contest.team ? '队' : '人'}</dd>
                 </div>
-                <div className="rounded-2xl bg-slate-50 px-4 py-3 text-right">
-                  <p className="text-xs uppercase tracking-[0.22em] text-slate-400">积分</p>
-                  <p className="mt-1 text-2xl font-semibold text-slate-950">{contest.score}</p>
-                  <p className="mt-1 text-xs text-slate-500">points</p>
+                <div className="rounded-2xl bg-slate-50 p-3">
+                  <dt className="text-slate-500">积分</dt>
+                  <dd className="mt-1 font-semibold text-slate-950">{contest.score}</dd>
                 </div>
-              </div>
-
-              <div className="flex items-center justify-between">
-                <span className={`inline-flex rounded-full px-3 py-1 text-xs font-semibold ${
-                  contest.award.includes('一等') || contest.award.includes('特等')
-                    ? 'bg-rose-50 text-rose-600'
-                    : contest.award.includes('二等')
-                    ? 'bg-orange-50 text-orange-600'
-                    : 'bg-sky-50 text-sky-600'
-                }`}>
-                  {contest.award}
-                </span>
-                <span className="text-sm font-medium text-slate-500">演示数据</span>
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
-    </div>
+              </dl>
+            </Link>
+          ))}
+        </div>
+      )}
+      {result && (page > 1 || result.has_more) && (
+        <div className="flex items-center gap-3">
+          <button type="button" className="btn-secondary" onClick={() => setPage(page - 1)} disabled={page === 1}>上一页</button>
+          <span className="text-sm text-slate-500">第 {page} 页</span>
+          <button type="button" className="btn-secondary" onClick={() => setPage(page + 1)} disabled={!result.has_more}>下一页</button>
+        </div>
+      )}
+    </section>
   )
 }
