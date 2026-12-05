@@ -90,6 +90,7 @@ export type ContestSubmissionItem = {
   problem_id: number
   contest_id?: string
   is_correct: boolean
+  score_awarded: number
   ip_address?: string
   created_at: string
   username?: string
@@ -222,8 +223,9 @@ export async function fetchContestParticipants(contestID: string, page = 1, page
   return await response.json() as PagedResult<ContestParticipantItem>
 }
 
-export async function fetchContestMySubmissions(contestID: string, page = 1, pageSize = 20): Promise<PagedResult<ContestSubmissionItem>> {
-  const response = await apiFetch(apiUrl(`/api/contests/${contestID}/my-submissions?page=${page}&page_size=${pageSize}`))
+export async function fetchContestMySubmissions(contestID: string, page = 1, pageSize = 20, result: '' | 'correct' | 'wrong' = ''): Promise<PagedResult<ContestSubmissionItem>> {
+  const query = new URLSearchParams({ page: String(page), page_size: String(pageSize), result })
+  const response = await apiFetch(apiUrl(`/api/contests/${contestID}/my-submissions?${query}`))
   await mustOK(response, '获取我的提交失败')
   return await response.json() as PagedResult<ContestSubmissionItem>
 }

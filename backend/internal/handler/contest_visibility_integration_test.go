@@ -83,8 +83,8 @@ func TestContestVisibility(t *testing.T) {
 	otherAdminID, otherAdminToken := newAccount(models.RoleUser)
 	playerID, playerToken := newAccount(models.RoleUser)
 	pendingID, pendingToken := newAccount(models.RoleUser)
-	captainID, _ := newAccount(models.RoleUser)
-	_, outsiderToken := newAccount(models.RoleUser)
+	captainID, captainToken := newAccount(models.RoleUser)
+	outsiderID, outsiderToken := newAccount(models.RoleUser)
 	prefix := "Contest access " + uuid.NewString()[:8]
 	start := time.Now().Add(time.Hour).Truncate(time.Second)
 	end := start.Add(time.Hour)
@@ -214,7 +214,48 @@ func TestContestVisibility(t *testing.T) {
 	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusOK)
 	request(http.MethodGet, "/"+privateID+"/challenges", outsiderToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+privateID+"/participants", playerToken, http.StatusOK)
-	request(http.MethodGet, "/"+privateID+"/my-submissions", playerToken, http.StatusOK)
+	submissionPath := "/" + privateID + "/my-submissions"
+	problemID := uuid.NewString()
+	exec("INSERT INTO problems (id, title, category, difficulty, status) VALUES (?, '参赛提交范围', 'misc', 'easy', 'ready')", problemID)
+	captainSubmission, playerSubmission := uuid.NewString(), uuid.NewString()
+	exec(`INSERT INTO submissions (id, user_id, team_id, problem_id, contest_id, is_correct, score_awarded, ip_address)
+		VALUES (?, ?, ?, ?, ?, TRUE, 100, '192.0.2.11'), (?, ?, ?, ?, ?, FALSE, 0, '192.0.2.12'),
+		       (?, ?, NULL, ?, NULL, TRUE, 50, NULL), (?, ?, ?, ?, ?, TRUE, 75, NULL),
+		       (?, ?, NULL, ?, ?, TRUE, 25, NULL)`,
+		captainSubmission, captainID, team.ID, problemID, privateID, playerSubmission, playerID, team.ID, problemID, privateID,
+		uuid.NewString(), playerID, problemID, uuid.NewString(), playerID, team.ID, problemID, publicID,
+		uuid.NewString(), outsiderID, problemID, privateID)
+	readSubmissions := func(token, query string) ([]models.ContestSubmissionItem, int) {
+		t.Helper()
+		var data struct {
+			Items []models.ContestSubmissionItem `json:"items"`
+			Total int                            `json:"total"`
+		}
+		response := request(http.MethodGet, submissionPath+query, token, http.StatusOK)
+		must(json.Unmarshal(response.Body.Bytes(), &data))
+		return data.Items, data.Total
+	}
+	for _, identity := range []struct{ id, token string }{{captainID, captainToken}, {playerID, playerToken}} {
+		seen := map[string]bool{}
+		for _, page := range []string{"1", "2"} {
+			items, total := readSubmissions(identity.token, "?page_size=1&page="+page)
+			if total != 2 || len(items) != 1 || items[0].UserID == nil || items[0].Username == nil {
+				t.Fatalf("赛事历史的提交范围或操作者错误：%+v %d", items, total)
+			}
+			item := items[0]
+			if seen[item.ID] || (item.ID != captainSubmission && item.ID != playerSubmission) ||
+				(item.IPAddress != nil) != (*item.UserID == identity.id) {
+				t.Fatalf("赛事历史分页或来源地址权限错误：%+v", item)
+			}
+			seen[item.ID] = true
+		}
+		items, total := readSubmissions(identity.token, "?result=correct")
+		if total != 1 || len(items) != 1 || items[0].ID != captainSubmission || items[0].ScoreAwarded != 100 {
+			t.Fatalf("赛事提交的筛选或得分错误：%+v", items)
+		}
+	}
+	request(http.MethodGet, submissionPath, outsiderToken, http.StatusForbidden)
+	request(http.MethodGet, submissionPath+"?result=invalid", playerToken, http.StatusBadRequest)
 
 	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP WHERE id = ?", privateID)
 	must(teams.DissolveTeam(captainID))
@@ -223,4 +264,8 @@ func TestContestVisibility(t *testing.T) {
 	}
 	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+privateID+"/scoreboard?type=team", playerToken, http.StatusOK)
+	items, total := readSubmissions(playerToken, "")
+	if total != 2 || len(items) != 2 {
+		t.Fatalf("解散后的正式参赛主体缺少提交记录：%+v", items)
+	}
 }

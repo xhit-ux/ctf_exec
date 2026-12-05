@@ -442,7 +442,14 @@ func (h *ContestHandler) GetContestMySubmissionsGin(c *gin.Context) {
 	}
 
 	offset := (page - 1) * pageSize
-	items, total, err := h.repo.ListContestMySubmissions(contest.ID, claims.UserID, offset, pageSize)
+	result := strings.TrimSpace(c.Query("result"))
+	switch result {
+	case "", "correct", "wrong":
+	default:
+		writeBadRequest(c, "判题结果筛选无效")
+		return
+	}
+	items, total, err := h.repo.ListContestMySubmissions(contest.ID, claims.UserID, result, offset, pageSize)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
