@@ -773,7 +773,7 @@ func (r *UserRepository) FollowUser(followerID, followeeID string) error {
 		var mysqlErr *mysql.MySQLError
 		if errors.As(err, &mysqlErr) {
 			if mysqlErr.Number == 1062 {
-				return apperr.New(apperr.ErrConflict, "已关注该用户")
+				return nil
 			}
 			if mysqlErr.Number == 1452 {
 				return apperr.New(apperr.ErrNotFound, "目标用户不存在")
@@ -788,17 +788,9 @@ func (r *UserRepository) FollowUser(followerID, followeeID string) error {
 // UnfollowUser 删除关注关系。
 func (r *UserRepository) UnfollowUser(followerID, followeeID string) error {
 	query := `DELETE FROM user_follows WHERE follower_id = ? AND followee_id = ?`
-	result, err := r.db.Exec(query, followerID, followeeID)
+	_, err := r.db.Exec(query, followerID, followeeID)
 	if err != nil {
 		return fmt.Errorf("取消关注失败: %w", err)
-	}
-
-	rows, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("获取取消关注结果失败: %w", err)
-	}
-	if rows == 0 {
-		return apperr.New(apperr.ErrNotFound, "尚未关注该用户")
 	}
 
 	return nil
@@ -1055,7 +1047,7 @@ func (r *UserRepository) GetFollowing(targetUserID string, viewerUserID string, 
 	return items, total, nil
 }
 
-// GetMutualFollowing 获取 viewer 与 target 的共同关注列表。
+// GetMutualFollowing 查询本人互关或两名用户共同关注的人。
 func (r *UserRepository) GetMutualFollowing(targetUserID, viewerUserID string, offset int, limit int, keyword string) ([]*models.FollowUser, int, error) {
 	if offset < 0 {
 		offset = 0
@@ -1068,17 +1060,19 @@ func (r *UserRepository) GetMutualFollowing(targetUserID, viewerUserID string, o
 	escapedKeyword := escapeLikePattern(trimmed)
 	likeKeyword := "%" + escapedKeyword + "%"
 
-	var total int
-	countQuery := `
-		SELECT COUNT(*)
+	match := "f2.followee_id = f1.followee_id AND f2.follower_id = ?"
+	if targetUserID == viewerUserID {
+		match = "f2.follower_id = f1.followee_id AND f2.followee_id = ?"
+	}
+	relationships := `
 		FROM user_follows f1
-		JOIN user_follows f2 ON f1.followee_id = f2.followee_id
+		JOIN user_follows f2 ON ` + match + `
 		JOIN users u ON u.id = f1.followee_id AND u.is_active = 1
 		WHERE f1.follower_id = ?
-			AND f2.follower_id = ?
 			AND (? = '' OR u.username LIKE ? ESCAPE '\\' OR u.display_name LIKE ? ESCAPE '\\')
 	`
-	if err := r.db.QueryRow(countQuery, targetUserID, viewerUserID, trimmed, likeKeyword, likeKeyword).Scan(&total); err != nil {
+	var total int
+	if err := r.db.QueryRow("SELECT COUNT(*) "+relationships, viewerUserID, targetUserID, trimmed, likeKeyword, likeKeyword).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("统计共同关注总数失败: %w", err)
 	}
 
@@ -1088,18 +1082,12 @@ func (r *UserRepository) GetMutualFollowing(targetUserID, viewerUserID string, o
 			u.username,
 			COALESCE(u.display_name, ''),
 			COALESCE(u.avatar_url, ''),
-			COALESCE(u.bio, '')
-		FROM user_follows f1
-		JOIN user_follows f2 ON f1.followee_id = f2.followee_id
-		JOIN users u ON u.id = f1.followee_id AND u.is_active = 1
-		WHERE f1.follower_id = ?
-			AND f2.follower_id = ?
-			AND (? = '' OR u.username LIKE ? ESCAPE '\\' OR u.display_name LIKE ? ESCAPE '\\')
+			COALESCE(u.bio, '') ` + relationships + `
 		ORDER BY u.username ASC
 		LIMIT ? OFFSET ?
 	`
 
-	rows, err := r.db.Query(query, targetUserID, viewerUserID, trimmed, likeKeyword, likeKeyword, limit, offset)
+	rows, err := r.db.Query(query, viewerUserID, targetUserID, trimmed, likeKeyword, likeKeyword, limit, offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询共同关注列表失败: %w", err)
 	}

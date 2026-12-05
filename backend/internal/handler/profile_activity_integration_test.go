@@ -72,6 +72,9 @@ func TestProfileSubmissionActivityPrivacy(t *testing.T) {
 	handler := NewUserHandler(users, nil, cache, sessions)
 	router.GET("/api/users/profile/:username", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions), handler.GetProfileGin)
 	router.PUT("/api/users/profile", middleware.GinAuthMiddlewareWithRepo(users, sessions), handler.UpdateProfileGin)
+	router.POST("/api/users/:username/follow", middleware.GinAuthMiddlewareWithRepo(users, sessions), handler.FollowUserGin)
+	router.DELETE("/api/users/:username/follow", middleware.GinAuthMiddlewareWithRepo(users, sessions), handler.UnfollowUserGin)
+	router.GET("/api/users/:username/mutual", middleware.GinAuthMiddlewareWithRepo(users, sessions), handler.GetMutualFollowingGin)
 	request := func(method, path, credential, body string, wantStatus int) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
@@ -132,5 +135,61 @@ func TestProfileSubmissionActivityPrivacy(t *testing.T) {
 	request(http.MethodPut, "/api/users/profile", token, `{"display_name":"本人的资料","activity_public":false}`, http.StatusOK)
 	if result := profile(""); result.SubmissionActivity != nil {
 		t.Fatal("关闭公开开关后仍返回提交活动")
+	}
+
+	targetName := "follow_" + uuid.NewString()[:8]
+	target, err := users.CreateUser(&models.RegisterRequest{Username: targetName, Email: targetName + "@example.invalid"}, password, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := users.FollowUser(target.ID, user.ID); err != nil {
+		t.Fatal(err)
+	}
+	follow := func(method string, following bool, count int) {
+		t.Helper()
+		resp := request(method, "/api/users/"+targetName+"/follow", token, "", http.StatusOK)
+		var state struct {
+			Following bool `json:"is_following"`
+			Followers int  `json:"followers_count"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &state); err != nil {
+			t.Fatal(err)
+		}
+		if state.Following != following || state.Followers != count {
+			t.Fatalf("关注状态与计数错误 %+v", state)
+		}
+	}
+	follow(http.MethodPost, true, 1)
+	follow(http.MethodPost, true, 1)
+	thirdName := "follow_" + uuid.NewString()[:8]
+	third, err := users.CreateUser(&models.RegisterRequest{Username: thirdName, Email: thirdName + "@example.invalid"}, password, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, follower := range []string{user.ID, target.ID} {
+		if err := users.FollowUser(follower, third.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mutual := func(subject, expected string) {
+		t.Helper()
+		resp := request(http.MethodGet, "/api/users/"+subject+"/mutual", token, "", http.StatusOK)
+		var result struct {
+			Items []models.FollowUser `json:"items"`
+			Total int                 `json:"total"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &result); err != nil {
+			t.Fatal(err)
+		}
+		if result.Total != 1 || len(result.Items) != 1 || result.Items[0].Username != expected {
+			t.Fatalf("关注关系查询结果错误 %+v", result)
+		}
+	}
+	mutual(username, targetName)
+	mutual(targetName, thirdName)
+	follow(http.MethodDelete, false, 0)
+	follow(http.MethodDelete, false, 0)
+	if following, err := users.IsFollowing(target.ID, user.ID); err != nil || !following {
+		t.Fatalf("取消关注影响了反向关注关系 %v", err)
 	}
 }
