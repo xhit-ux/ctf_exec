@@ -701,31 +701,42 @@ func (r *ContestRepository) ListContestParticipants(contestID string, offset, li
 	return items, total, nil
 }
 
-// ListContestMySubmissions 查询用户在指定赛事中的提交记录。
-func (r *ContestRepository) ListContestMySubmissions(contestID, userID string, offset, limit int) ([]*models.ContestSubmissionItem, int, error) {
-	countQuery := `
-		SELECT COUNT(1)
-		FROM submissions s
-		WHERE s.contest_id = ? AND s.user_id = ?
+// ListContestMySubmissions 查询正式参赛主体在指定赛事中的提交记录。
+func (r *ContestRepository) ListContestMySubmissions(contestID, userID, result string, offset, limit int) ([]*models.ContestSubmissionItem, int, error) {
+	where := `
+		WHERE s.contest_id = ?
+		AND EXISTS (
+			SELECT 1 FROM contest_roster_members roster
+			JOIN contest_participants cp ON cp.id = roster.participant_id AND cp.contest_id = roster.contest_id
+			WHERE roster.contest_id = s.contest_id AND roster.user_id = ? AND cp.status = 'approved'
+			AND (cp.team_id = s.team_id OR (s.team_id IS NULL AND cp.user_id = s.user_id))
+		)
 	`
+	args := []any{contestID, userID}
+	if result != "" {
+		where += " AND s.is_correct = ?"
+		args = append(args, result == "correct")
+	}
 	var total int
-	if err := r.db.QueryRow(countQuery, contestID, userID).Scan(&total); err != nil {
+	if err := r.db.QueryRow("SELECT COUNT(1) FROM submissions s"+where, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("统计赛事提交失败: %w", err)
 	}
 
 	query := `
-		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, s.is_correct, s.ip_address, s.created_at,
+		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, s.is_correct, s.score_awarded,
+		       CASE WHEN s.user_id = ? THEN s.ip_address END, s.created_at,
 		       u.username, u.display_name, t.name, p.title
 		FROM submissions s
 		LEFT JOIN users u ON s.user_id = u.id
 		LEFT JOIN teams t ON s.team_id = t.id
 		LEFT JOIN problems p ON s.problem_id = p.id
-		WHERE s.contest_id = ? AND s.user_id = ?
-		ORDER BY s.created_at DESC
+	` + where + `
+		ORDER BY s.created_at DESC, s.id DESC
 		LIMIT ? OFFSET ?
 	`
 
-	rows, err := r.db.Query(query, contestID, userID, limit, offset)
+	queryArgs := append([]any{userID}, args...)
+	rows, err := r.db.Query(query, append(queryArgs, limit, offset)...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询赛事提交失败: %w", err)
 	}
@@ -751,6 +762,7 @@ func (r *ContestRepository) ListContestMySubmissions(contestID, userID string, o
 			&problemIDVal,
 			&contestIDVal,
 			&item.IsCorrect,
+			&item.ScoreAwarded,
 			&ipAddress,
 			&item.CreatedAt,
 			&username,
@@ -800,7 +812,7 @@ func (r *ContestRepository) ListContestMySubmissions(contestID, userID string, o
 		items = append(items, item)
 	}
 
-	return items, total, nil
+	return items, total, rows.Err()
 }
 
 // ListContestSubmissions 查询赛事提交审计记录。
@@ -832,7 +844,7 @@ func (r *ContestRepository) ListContestSubmissions(contestID string, offset, lim
 	}
 
 	query := `
-		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, s.is_correct, s.ip_address, s.created_at,
+		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, s.is_correct, s.score_awarded, s.ip_address, s.created_at,
 		       u.username, u.display_name, t.name, p.title
 		FROM submissions s
 		LEFT JOIN users u ON s.user_id = u.id
@@ -873,6 +885,7 @@ func (r *ContestRepository) ListContestSubmissions(contestID string, offset, lim
 			&problemIDVal,
 			&contestIDVal,
 			&item.IsCorrect,
+			&item.ScoreAwarded,
 			&ipAddress,
 			&item.CreatedAt,
 			&username,

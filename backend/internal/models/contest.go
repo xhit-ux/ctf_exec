@@ -211,6 +211,7 @@ type ContestSubmissionItem struct {
 	ProblemID    string    `json:"problem_id"`
 	ContestID    *string   `json:"contest_id,omitempty"`
 	IsCorrect    bool      `json:"is_correct"`
+	ScoreAwarded int       `json:"score_awarded"`
 	IPAddress    *string   `json:"ip_address,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	Username     *string   `json:"username,omitempty"`
