@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/ctf_exec/backend/internal/apperr"
@@ -52,6 +53,7 @@ func NewSubmissionService(
 
 // SubmitFlag 提交 flag
 func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag string, contestID *string, clientIP string) (*models.Submission, error) {
+	receivedAt := time.Now()
 	if err := validateSubmissionInput(problemID, flag); err != nil {
 		return nil, err
 	}
@@ -88,7 +90,7 @@ func (s *SubmissionServiceImpl) SubmitFlag(userID string, problemID string, flag
 		if s.contestSvc == nil {
 			return nil, apperr.New(apperr.ErrBadRequest, "赛事服务不可用")
 		}
-		scope, err := s.contestSvc.ValidateContestSubmission(*contestID, userID, problemID)
+		scope, err := s.contestSvc.ValidateContestSubmission(*contestID, userID, problemID, receivedAt)
 		if err != nil {
 			return nil, err
 		}
