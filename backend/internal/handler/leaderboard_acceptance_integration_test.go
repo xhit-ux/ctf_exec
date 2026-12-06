@@ -41,13 +41,16 @@ func TestGlobalLeaderboardSnapshotThroughHTTP(t *testing.T) {
 	must(err)
 	defer db.Close()
 	users := repository.NewUserRepository(db)
+	teams := repository.NewTeamRepository(db)
 	submissions := repository.NewSubmissionRepository(db)
-	leaderboard := service.NewLeaderboardService(nil, users, repository.NewTeamRepository(db), nil)
+	leaderboard := service.NewLeaderboardService(nil, users, teams, nil)
 	handler := NewUserHandler(users, nil, nil, nil)
 	router := gin.New()
 	const endpoint = "/api/users/leaderboard"
 	router.GET(endpoint, handler.GetLeaderboardGin)
 	router.GET(endpoint+"/search", handler.GetLeaderboardUserByUsernameGin)
+	const teamEndpoint = "/api/teams/leaderboard"
+	router.GET(teamEndpoint, NewTeamHandler(teams, service.NewTeamService(teams)).GetTeamLeaderboardGin)
 	call := func(url string, out any) {
 		t.Helper()
 		resp := httptest.NewRecorder()
@@ -117,5 +120,58 @@ func TestGlobalLeaderboardSnapshotThroughHTTP(t *testing.T) {
 				t.Fatalf("榜单分页与用户名查询结果不同 %+v 和 %+v", rows, want)
 			}
 		}
+	}
+
+	third := addUser()
+	_, err = submissions.CreateSubmission(third.ID, &models.CreateSubmissionRequest{ProblemID: problemID, IsCorrect: true}, 100)
+	must(err)
+	teamA, err := teams.CreateTeam(first.ID, uuid.NewString()[:16])
+	must(err)
+	teamB, err := teams.CreateTeam(second.ID, uuid.NewString()[:16])
+	must(err)
+	teamC, err := teams.CreateTeam(third.ID, uuid.NewString()[:16])
+	must(err)
+	must(teams.JoinTeam(zero.ID, teamA.InviteCode))
+	teamPage := func(query string) []models.TeamLeaderboardEntry {
+		t.Helper()
+		var data struct {
+			Items []models.TeamLeaderboardEntry `json:"items"`
+		}
+		call(teamEndpoint+query, &data)
+		return data.Items
+	}
+	readRanks := func() map[string]models.TeamLeaderboardEntry {
+		t.Helper()
+		ranks := map[string]models.TeamLeaderboardEntry{}
+		for _, entry := range teamPage("?page_size=100") {
+			ranks[entry.ID] = entry
+		}
+		for _, id := range []string{teamA.ID, teamB.ID, teamC.ID} {
+			want, found := ranks[id]
+			if !found {
+				t.Fatalf("榜单缺少队伍 %s", id)
+			}
+			paged := teamPage("?page_size=1&page=" + strconv.Itoa(want.Rank))
+			if len(paged) != 1 || paged[0] != want {
+				t.Fatalf("第 %d 名的分页结果不一致: %+v", want.Rank, paged)
+			}
+		}
+		return ranks
+	}
+	for range 2 {
+		must(leaderboard.RefreshGlobalLeaderboardSnapshot())
+		ranks := readRanks()
+		a, b, c := ranks[teamA.ID], ranks[teamB.ID], ranks[teamC.ID]
+		if a.TotalScore != 100 || a.AvgScore != 50 || a.MemberCount != 2 || a.Rank <= b.Rank || a.Rank <= c.Rank {
+			t.Fatalf("队伍人均积分排序错误: %+v %+v %+v", a, b, c)
+		}
+		if b.AvgScore != 100 || c.AvgScore != 100 || (b.Rank < c.Rank) != (b.ID < c.ID) {
+			t.Fatalf("同分队伍排序错误: %+v %+v", b, c)
+		}
+	}
+	must(teams.LeaveTeam(zero.ID))
+	must(leaderboard.RefreshGlobalLeaderboardSnapshot())
+	if updated := readRanks()[teamA.ID]; updated.AvgScore != 100 || updated.MemberCount != 1 {
+		t.Fatalf("队员退出后快照结果错误: %+v", updated)
 	}
 }
