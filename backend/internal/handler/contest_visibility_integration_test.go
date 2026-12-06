@@ -147,6 +147,8 @@ func TestContestVisibility(t *testing.T) {
 	authenticated.POST("/:id/join", handler.JoinContestGin)
 	authenticated.POST("/:id/leave", handler.LeaveContestGin)
 	management := router.Group("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdmin(users, admins))
+	management.DELETE("/challenges/:challengeID", handler.RemoveChallengeFromContestGin)
+	router.DELETE("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireSiteAdminOrRoot(), handler.DeleteContestGin)
 	management.GET("/enrollment-policy", handler.GetContestReviewPolicyGin)
 	management.PUT("/enrollment-policy", handler.SetContestReviewPolicyGin)
 	management.PATCH("/enrollments/:participantID", handler.ReviewContestEnrollmentGin)
@@ -256,6 +258,9 @@ func TestContestVisibility(t *testing.T) {
 	request(http.MethodPost, "/"+publicID+"/join", outsiderToken, http.StatusOK)
 	request(http.MethodPost, "/"+publicID+"/leave", outsiderToken, http.StatusOK)
 	request(http.MethodPost, "/"+inviteID+"/leave", pendingToken, http.StatusOK)
+	request(http.MethodDelete, "/admin/contests/"+privateID, adminToken, http.StatusConflict)
+	request(http.MethodDelete, "/admin/contests/"+privateID, otherAdminToken, http.StatusForbidden)
+
 	problemPath := "/problems/" + problemID
 	privateQuery := "?contest_id=" + privateID
 	privateAsset := problemPath + "/attachment" + privateQuery
@@ -332,6 +337,20 @@ func TestContestVisibility(t *testing.T) {
 	}
 	request(http.MethodGet, submissionPath, outsiderToken, http.StatusForbidden)
 	request(http.MethodGet, submissionPath+"?result=invalid", playerToken, http.StatusBadRequest)
+	historyScore := 100
+	bound := models.ContestChallengeBindRequest{ContestScore: &historyScore}
+	emptyID := newContest("可删除赛事", "private")
+	must(contests.AddChallengeToContest(privateID, problemID, &bound))
+	must(contests.AddChallengeToContest(emptyID, problemID, &bound))
+	request(http.MethodDelete, "/admin/contests/"+publicID+"/challenges/"+problemID, adminToken, http.StatusNotFound)
+	request(http.MethodDelete, "/admin/contests/"+privateID+"/challenges/"+problemID, adminToken, http.StatusConflict)
+	request(http.MethodDelete, "/admin/contests/"+privateID, adminToken, http.StatusConflict)
+	request(http.MethodDelete, "/admin/contests/"+emptyID+"/challenges/"+problemID, adminToken, http.StatusOK)
+	request(http.MethodDelete, "/admin/contests/"+emptyID, adminToken, http.StatusOK)
+	request(http.MethodGet, "/"+emptyID, adminToken, http.StatusNotFound)
+	if persists, err := contests.IsProblemInContest(privateID, problemID); err != nil || !persists {
+		t.Fatalf("已计分赛题的关联应保留：%v", err)
+	}
 
 	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP WHERE id = ?", privateID)
 	must(teams.DissolveTeam(captainID))

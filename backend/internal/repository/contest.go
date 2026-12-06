@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -137,21 +138,34 @@ func (r *ContestRepository) UpdateContest(contestID string, req *models.UpdateCo
 	return nil
 }
 
-func (r *ContestRepository) DeleteContest(contestID string) error {
-	result, err := r.db.Exec(`DELETE FROM contests WHERE id = ?`, contestID)
+func (r *ContestRepository) DeleteContest(ctx context.Context, contestID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("开启赛事删除事务失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	var lockedID string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM contests WHERE id = ? FOR UPDATE`, contestID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperr.New(apperr.ErrNotFound, "赛事不存在")
+		}
+		return fmt.Errorf("锁定待删除赛事失败: %w", err)
+	}
+	var hasHistory bool
+	if err := tx.QueryRowContext(ctx, `SELECT
+		EXISTS(SELECT 1 FROM contest_participants WHERE contest_id = ?) OR
+		EXISTS(SELECT 1 FROM submissions WHERE contest_id = ?) OR
+		EXISTS(SELECT 1 FROM contest_scores WHERE contest_id = ?)`, contestID, contestID, contestID).Scan(&hasHistory); err != nil {
+		return fmt.Errorf("检查赛事历史失败: %w", err)
+	}
+	if hasHistory {
+		return apperr.New(apperr.ErrConflict, "赛事已有报名、提交或成绩记录，无法删除")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contests WHERE id = ?`, contestID); err != nil {
 		return fmt.Errorf("删除赛事失败: %w", err)
 	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("获取影响行数失败: %w", err)
-	}
-	if rowsAffected == 0 {
-		return apperr.New(apperr.ErrNotFound, "赛事不存在")
-	}
-
-	return nil
+	return tx.Commit()
 }
 
 // AddChallengeToContest 编排题目入赛事，写入 contest_challenges 全部 5 个计分字段。
@@ -269,21 +283,33 @@ func validateDynamicContestScores(initial, minimum, decay *int) error {
 	return nil
 }
 
-func (r *ContestRepository) RemoveChallengeFromContest(contestID string, challengeID string) error {
-	result, err := r.db.Exec(`DELETE FROM contest_challenges WHERE contest_id = ? AND challenge_id = ?`, contestID, challengeID)
+func (r *ContestRepository) RemoveChallengeFromContest(ctx context.Context, contestID, challengeID string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
+		return fmt.Errorf("开启赛题移除事务失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	var lockedID string
+	if err := tx.QueryRowContext(ctx, `SELECT challenge_id FROM contest_challenges
+		WHERE contest_id = ? AND challenge_id = ? FOR UPDATE`, contestID, challengeID).Scan(&lockedID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperr.New(apperr.ErrNotFound, "赛事题目关联不存在")
+		}
+		return fmt.Errorf("锁定待移除赛题失败: %w", err)
+	}
+	var solved bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM submissions
+		WHERE contest_id = ? AND problem_id = ? AND is_correct = 1)`, contestID, challengeID).Scan(&solved); err != nil {
+		return fmt.Errorf("检查赛题解题记录失败: %w", err)
+	}
+	if solved {
+		return apperr.New(apperr.ErrConflict, "赛题已有正确提交，无法移除")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM contest_challenges WHERE contest_id = ? AND challenge_id = ?`, contestID, challengeID); err != nil {
 		return fmt.Errorf("移除赛事题目失败: %w", err)
 	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("获取影响行数失败: %w", err)
-	}
-	if rowsAffected == 0 {
-		return apperr.New(apperr.ErrNotFound, "赛事题目关联不存在")
-	}
-
-	return nil
+	return tx.Commit()
 }
 
 // ListContestChallengesForUser 返回赛事题目（user 视角）。
