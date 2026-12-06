@@ -16,7 +16,6 @@ import (
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/utils"
 	"github.com/google/uuid"
-	corev1 "k8s.io/api/core/v1"
 )
 
 func enrichChallengeInstance(instance *models.ChallengeInstance) {
@@ -401,7 +400,10 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 	}
 
 	isShared := spec.DeployMode == "shared"
-	flagValue, flagEnvVars := r.ResolveChallengeFlag(cleanProblemID)
+	flag, err := r.ResolveChallengeFlag(cleanProblemID)
+	if err != nil {
+		return nil, err
+	}
 	globalTTL := r.cfg.Container.InstanceTTL()
 
 	if isShared {
@@ -481,7 +483,7 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 
 	ttlSeconds := cfg.Container.InstanceTTL()
 
-	if err := r.UpsertChallengeInstancePending(instanceID, cleanUserID, cleanProblemID, podName, namespace, flagValue, ttlSeconds); err != nil {
+	if err := r.UpsertChallengeInstancePending(instanceID, cleanUserID, cleanProblemID, podName, namespace, flag.Value, ttlSeconds); err != nil {
 		return nil, err
 	}
 
@@ -495,7 +497,7 @@ func (r *ProblemRepository) StartChallengeInstance(ctx context.Context, problemI
 		return nil, fmt.Errorf("创建命名空间失败: %w", err)
 	}
 
-	pod, podErr := k8s.BuildChallengePod(namespace, podName, spec, cfg, flagEnvVars)
+	pod, podErr := k8s.BuildChallengePod(namespace, podName, spec, cfg, flag)
 	if podErr != nil {
 		_ = r.markChallengeInstanceFailed(cleanUserID, cleanProblemID)
 		return nil, fmt.Errorf("构建 Pod 定义失败: %w", podErr)
@@ -772,31 +774,42 @@ func (r *ProblemRepository) ExtendChallengeInstance(ctx context.Context, problem
 	return r.finalizeChallengeInstance(inst), nil
 }
 
-func (r *ProblemRepository) ResolveChallengeFlag(problemID string) (string, []corev1.EnvVar) {
-	flag, fErr := r.getProblemFlag(problemID)
-	if fErr != nil || flag == nil {
-		return "", nil
+func (r *ProblemRepository) ResolveChallengeFlag(problemID string) (*models.ContainerFlag, error) {
+	flag, err := r.getProblemFlag(problemID)
+	if err != nil {
+		return nil, err
 	}
-	var flagValue string
+	delivery := &models.ContainerFlag{}
+	if flag == nil {
+		return delivery, nil
+	}
 	switch flag.FlagType {
 	case "dynamic":
-		flagValue = utils.GenerateDynamicFlag(r.cfg.Flag.Template)
+		delivery.Value = utils.GenerateDynamicFlag(r.cfg.Flag.Template)
 	case "static":
 		if flag.FlagPattern != nil {
-			flagValue = *flag.FlagPattern
+			delivery.Value = *flag.FlagPattern
 		}
-		// flag_pattern 为空 → 旧数据未存明文，需重新保存一次 flag 配置。
-		// 注意：不能用 flag_example — example 是展示用格式提示（如 flag{xxx}），并非答案。
 	}
-	var envVars []corev1.EnvVar
-	if flag.FlagInject == "env" && flagValue != "" {
-		envKey := flag.FlagEnvKey
-		if envKey == "" {
-			envKey = "EXEC_FLAG"
+	if flag.FlagInject == "sidecar" {
+		if delivery.Value == "" || flag.FlagRule == utils.FlagRuleRegex {
+			return nil, apperr.New(apperr.ErrBadRequest, "Flag 文件需要可直接提交的答案，请更新题目配置")
 		}
-		envVars = []corev1.EnvVar{{Name: envKey, Value: flagValue}}
+		filePath := ""
+		if flag.FlagSidecarPattern != nil {
+			filePath = *flag.FlagSidecarPattern
+		}
+		delivery.FilePath, err = utils.FlagMountPath(filePath)
+		if err != nil {
+			return nil, apperr.Wrap(apperr.ErrBadRequest, err.Error(), err)
+		}
+	} else if flag.FlagInject == "env" && delivery.Value != "" {
+		delivery.EnvKey = flag.FlagEnvKey
+		if delivery.EnvKey == "" {
+			delivery.EnvKey = "EXEC_FLAG"
+		}
 	}
-	return flagValue, envVars
+	return delivery, nil
 }
 
 func (r *ProblemRepository) UpsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flagValue string, ttlSeconds int) error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -28,6 +29,25 @@ var ErrFlagSubmissionEmpty = errors.New("提交内容不能为空")
 const MaxFlagPatternLength = 512
 const MaxFlagSubmissionLength = 4096
 const regexEvalTimeout = 200 * time.Millisecond
+
+func FlagMountPath(input string) (string, error) {
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "/flag", nil
+	}
+	if len(input) > 255 || input == "/" || !path.IsAbs(input) || path.Clean(input) != input || strings.ContainsAny(input, "\\\x00\r\n") {
+		return "", fmt.Errorf("Flag 文件必须使用规范的容器绝对路径")
+	}
+	for _, reserved := range []string{"/proc", "/sys", "/dev", "/var/run/secrets"} {
+		if input == reserved || strings.HasPrefix(input, reserved+"/") {
+			return "", fmt.Errorf("Flag 文件不能使用系统保留路径")
+		}
+	}
+	if input == "/tmp" {
+		return "", fmt.Errorf("Flag 文件不能覆盖临时目录")
+	}
+	return input, nil
+}
 
 var (
 	regexCacheMu sync.RWMutex
