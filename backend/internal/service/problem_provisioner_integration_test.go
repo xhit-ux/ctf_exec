@@ -65,6 +65,51 @@ func TestProvisionerRejectsStaticProblem(t *testing.T) {
 	if _, err := db.ExecContext(ctx, "INSERT INTO problems (id, title, category, difficulty, type, status) VALUES (?, ?, 'misc', 'easy', 'static', 'ready')", problemID, "静态题"); err != nil {
 		t.Fatal(err)
 	}
+	app := NewProblemService(problems, tasks, mq, cfg.RabbitMQ.QueueChallenge)
+	type startResult struct {
+		accepted models.TaskAcceptedResponse
+		created  bool
+		err      error
+	}
+	const requests = 12
+	start := make(chan struct{})
+	results := make(chan startResult, requests)
+	for range requests {
+		go func() {
+			<-start
+			accepted, created, err := app.StartInstance(ctx, problemID, user.ID)
+			results <- startResult{accepted, created, err}
+		}()
+	}
+	close(start)
+	var taskID string
+	var createdCount int
+	for range requests {
+		result := <-results
+		if result.err != nil || result.accepted.TaskID == "" || result.accepted.Status != models.TaskStatusPending {
+			t.Errorf("提交任务失败: %+v", result)
+		}
+		if taskID == "" {
+			taskID = result.accepted.TaskID
+		}
+		if result.accepted.TaskID != taskID {
+			t.Errorf("并发请求返回多个任务编号: %s, %s", taskID, result.accepted.TaskID)
+		}
+		if result.created {
+			createdCount++
+		}
+	}
+	if t.Failed() || createdCount != 1 {
+		t.Fatalf("并发请求应创建一个待调度任务，实际创建 %d 个", createdCount)
+	}
+	var taskCount int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM task_instances WHERE user_id = ? AND problem_id = ?", user.ID, problemID).Scan(&taskCount); err != nil {
+		t.Fatal(err)
+	}
+	if taskCount != 1 {
+		t.Fatalf("任务记录数量应为 1，实际为 %d", taskCount)
+	}
+
 	worker := NewProvisionerWorker(cfg, mq, nil, tasks, problems)
 	stopped := make(chan error, 1)
 	go func() { stopped <- worker.Start(ctx) }()
@@ -75,15 +120,10 @@ func TestProvisionerRejectsStaticProblem(t *testing.T) {
 		}
 	}()
 
-	app := NewProblemService(problems, tasks, mq, cfg.RabbitMQ.QueueChallenge)
-	accepted, created, err := app.StartInstance(ctx, problemID, user.ID)
-	if err != nil || !created || accepted.Status != models.TaskStatusPending {
-		t.Fatalf("提交任务失败: %+v, %t, %v", accepted, created, err)
-	}
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		task, err := tasks.GetTaskByID(accepted.TaskID)
+		task, err := tasks.GetTaskByID(taskID)
 		if err != nil {
 			t.Fatal(err)
 		}
