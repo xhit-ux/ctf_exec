@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { apiUrl } from '../utils/api'
 import { apiFetch, setAuthTokens } from '../utils/authClient'
@@ -13,6 +13,7 @@ export default function Login() {
     const [loading, setLoading] = useState(false)
     const [error, setError] = useState('')
     const navigate = useNavigate()
+    const location = useLocation()
     const { login } = useAuth()
 
     const handleLogin = async (e: React.FormEvent) => {
@@ -50,8 +51,10 @@ export default function Login() {
             // 使用 context 的 login 方法更新全局状态
             login(data.user)
 
-            // 重定向到首页
-            navigate('/')
+            const from = location.state?.from
+            const path = from?.pathname
+            const canReturn = typeof path === 'string' && path.startsWith('/') && !path.startsWith('//') && !path.includes('\\')
+            navigate(canReturn ? { pathname: path, search: from.search, hash: from.hash } : '/', { replace: true })
         } catch (err) {
             setError(fromUnknownError(err, '登录失败，请重试'))
         } finally {

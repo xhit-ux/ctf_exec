@@ -26,6 +26,7 @@ import EditProfile from './pages/EditProfile'
 import FollowList from './pages/FollowList'
 import ContestLayout from './pages/contest/ContestLayout'
 import ContestOverview from './pages/contest/ContestOverview'
+import ContestEnrollmentPage from './pages/contest/ContestEnrollment'
 import ContestProblems from './pages/contest/ContestProblems'
 import ContestScoreboard from './pages/contest/ContestScoreboard'
 import ContestMySubmissions from './pages/contest/ContestMySubmissions'
@@ -129,6 +130,7 @@ export default function App() {
             <Route path="contests/:cid/scoreboard" element={<SpecContestScoreboardRedirect />} />
             <Route path="contests/:cid/manage" element={<SpecContestManageRedirect />} />
             <Route path="contests/:cid/problems/:id" element={<SpecContestProblemDetailRedirect />} />
+            <Route path="contest/:contestId/enroll" element={<ContestEnrollmentPage />} />
             <Route path="contest/:contestId" element={<ContestLayout />}>
               <Route index element={<ContestOverview />} />
               <Route path="problems" element={<ContestProblems />} />
