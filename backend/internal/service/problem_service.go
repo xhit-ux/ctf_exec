@@ -100,6 +100,9 @@ type ProblemInstanceStatus struct {
 }
 
 func (s *ProblemService) GetInstanceStatus(problemID, userID string) (ProblemInstanceStatus, error) {
+	if err := s.problemRepo.RequirePracticeProblemAccess(problemID, userID, true); err != nil {
+		return ProblemInstanceStatus{}, err
+	}
 	task, err := s.taskRepo.GetTaskByUserAndProblem(userID, problemID)
 	if err != nil {
 		return ProblemInstanceStatus{}, err
@@ -145,6 +148,17 @@ func (s *ProblemService) StartInstance(ctx context.Context, problemID, userID st
 		return result, false, errors.Join(ErrProblemQueueUnavailable, err, stateErr)
 	}
 	return models.TaskAcceptedResponse{TaskID: task.ID, Status: models.TaskStatusPending, Message: "任务已提交，正在等待调度"}, true, nil
+}
+
+func (s *ProblemService) ExtendInstance(ctx context.Context, problemID, userID string) (*models.ChallengeInstance, error) {
+	if err := s.problemRepo.RequirePracticeProblemAccess(problemID, userID, true); err != nil {
+		return nil, err
+	}
+	return s.problemRepo.ExtendChallengeInstance(ctx, problemID, userID)
+}
+
+func (s *ProblemService) DestroyInstance(problemID, userID string) error {
+	return s.problemRepo.DestroyChallengeInstance(problemID, userID)
 }
 
 func NormalizeProblemType(raw string) string {
