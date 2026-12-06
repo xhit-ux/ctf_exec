@@ -315,6 +315,10 @@ func (r *ContestRepository) RemoveChallengeFromContest(ctx context.Context, cont
 // ListContestChallengesForUser 返回赛事题目（user 视角）。
 // current_score 由 service 层根据 solve_count + 动态参数计算并覆盖。
 func (r *ContestRepository) ListContestChallengesForUser(contestID, userID string) ([]*models.ContestChallengeView, error) {
+	return r.listContestChallengesForUser(contestID, userID, "")
+}
+
+func (r *ContestRepository) listContestChallengesForUser(contestID, userID, problemID string) ([]*models.ContestChallengeView, error) {
 	query := `WITH solves AS (` + approvedContestSolvesQuery + `)
 		SELECT p.id, p.title, p.category, p.difficulty,
 		       cc.contest_score, cc.is_dynamic_score, cc.initial_score, cc.min_score, cc.decay_constant,
@@ -334,11 +338,11 @@ func (r *ContestRepository) ListContestChallengesForUser(contestID, userID strin
 		JOIN problems p ON p.id = cc.challenge_id
 		LEFT JOIN contest_roster_members roster ON roster.contest_id = cc.contest_id AND roster.user_id = ?
 		LEFT JOIN contest_participants viewer ON viewer.id = roster.participant_id AND viewer.status = 'approved'
-		WHERE cc.contest_id = ?
+		WHERE cc.contest_id = ? AND p.status = 'ready' AND (? = '' OR p.id = ?)
 		ORDER BY cc.sort_order ASC, p.id ASC
 	`
 
-	rows, err := r.db.Query(query, contestID, userID, contestID)
+	rows, err := r.db.Query(query, contestID, userID, contestID, problemID, problemID)
 	if err != nil {
 		return nil, fmt.Errorf("查询赛事题目失败: %w", err)
 	}
