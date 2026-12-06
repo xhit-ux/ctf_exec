@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -323,12 +325,20 @@ func (h *ProblemHandler) GetProblemAttachmentDownloadGin(c *gin.Context) {
 		writeBadRequest(c, "无效的题目ID")
 		return
 	}
-	userID := ""
+	userID, role := "", ""
 	if claims, err := middleware.GetClaims(c); err == nil {
 		userID = claims.UserID
+		role = claims.Role
 	}
-	if err := h.repo.RequirePracticeProblemAccess(id, userID, true); err != nil {
-		writeError(c, err, http.StatusInternalServerError)
+	contestID := strings.TrimSpace(c.Query("contest_id"))
+	var accessErr error
+	if contestID != "" {
+		_, accessErr = h.repo.RequireContestProblemAccess(id, contestID, userID, role)
+	} else {
+		accessErr = h.repo.RequirePracticeProblemAccess(id, userID, true)
+	}
+	if accessErr != nil {
+		writeError(c, accessErr, http.StatusInternalServerError)
 		return
 	}
 
@@ -342,7 +352,8 @@ func (h *ProblemHandler) GetProblemAttachmentDownloadGin(c *gin.Context) {
 		return
 	}
 
-	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, attachment.FileName))
+	c.Header("Cache-Control", "private, no-store")
+	c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": attachment.FileName}))
 	c.Header("Content-Length", fmt.Sprintf("%d", attachment.FileSize))
 
 	if attachment.BucketName == "local" {
@@ -376,7 +387,7 @@ func (h *ProblemHandler) GetProblemAttachmentDownloadGin(c *gin.Context) {
 			c.Header("Content-Length", fmt.Sprintf("%d", info.Size))
 		}
 	}
-	if c.GetHeader("Content-Type") == "" {
+	if c.Writer.Header().Get("Content-Type") == "" {
 		c.Header("Content-Type", "application/octet-stream")
 	}
 
@@ -607,18 +618,27 @@ func (h *ProblemHandler) GetProblemDetailGin(c *gin.Context) {
 		return
 	}
 
-	userID := ""
+	c.Header("Cache-Control", "private, no-store")
+	userID, role := "", ""
 	if claims, err := middleware.GetClaims(c); err == nil {
 		userID = claims.UserID
+		role = claims.Role
 	}
 
-	item, err := h.problems.GetProblemDetail(id, userID)
+	contestID := strings.TrimSpace(c.Query("contest_id"))
+	item, err := h.problems.GetProblemDetail(id, userID, role, contestID)
 	if err != nil {
-		writeError(c, err, http.StatusNotFound)
+		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
 	if item.Attachment != nil {
 		item.Attachment.DownloadURL = fmt.Sprintf("/api/problems/%s/attachment", id)
+		if contestID != "" {
+			item.Attachment.DownloadURL += "?contest_id=" + url.QueryEscape(contestID)
+		}
+		item.Attachment.BucketName = ""
+		item.Attachment.ObjectKey = ""
+		item.Attachment.FilePath = ""
 	}
 	c.JSON(http.StatusOK, item)
 }

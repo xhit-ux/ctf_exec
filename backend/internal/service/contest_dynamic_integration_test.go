@@ -43,7 +43,7 @@ func TestContestDynamicScoring(t *testing.T) {
 	}
 	contestID, problemID := uuid.NewString(), uuid.NewString()
 	exec("INSERT INTO contests (id, title) VALUES (?, 'Dynamic scoring')", contestID)
-	exec("INSERT INTO problems (id, title, category, difficulty) VALUES (?, 'Decaying problem', 'misc', 'easy')", problemID)
+	exec("INSERT INTO problems (id, title, category, difficulty, status) VALUES (?, 'Decaying problem', 'misc', 'easy', 'ready')", problemID)
 
 	userA, userB, userC := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	teamA, teamB := uuid.NewString(), uuid.NewString()

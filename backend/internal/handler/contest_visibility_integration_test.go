@@ -3,13 +3,16 @@
 package handler
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +103,22 @@ func TestContestVisibility(t *testing.T) {
 	publicID := newContest("public", "public")
 	inviteID := newContest("invite", "invite_only")
 	privateID := newContest("private", "public")
+	problemID, prerequisiteID := uuid.NewString(), uuid.NewString()
+	exec(`INSERT INTO problems (id, title, category, difficulty, status)
+		VALUES (?, '参赛提交范围', 'misc', 'easy', 'ready'), (?, '练习前置', 'misc', 'easy', 'ready')`, problemID, prerequisiteID)
+	exec("INSERT INTO problem_prerequisites (problem_id, prerequisite_id) VALUES (?, ?)", problemID, prerequisiteID)
+	points := 100
+	for _, id := range []string{inviteID, privateID} {
+		must(contests.AddChallengeToContest(id, problemID, &models.ContestChallengeBindRequest{ContestScore: &points}))
+	}
+	staticPath := t.TempDir()
+	file := []byte("测试赛事附件\n")
+	const fileName = "contest-file.txt"
+	must(os.WriteFile(filepath.Join(staticPath, fileName), file, 0600))
+	problemConfig := &config.Config{Upload: config.UploadConfig{StaticPath: staticPath}}
+	problems := repository.NewProblemRepository(db, nil, problemConfig, nil, nil)
+	_, err = problems.ReplaceProblemAttachment(problemID, fileName, "local", fileName, int64(len(file)), fmt.Sprintf("%x", sha256.Sum256(file)))
+	must(err)
 	must(admins.AddContestAdmin(observerID, inviteID, models.ContestAdminRoleObserver, adminID))
 	must(admins.AddContestAdmin(otherAdminID, publicID, models.ContestAdminRoleAdmin, adminID))
 	team, err := teams.CreateTeam(captainID, uuid.NewString()[:16])
@@ -134,9 +153,14 @@ func TestContestVisibility(t *testing.T) {
 	management.GET("/invitations", handler.ListContestInvitationsGin)
 	management.POST("/invitations", handler.CreateContestInvitationGin)
 	management.DELETE("/invitations/:inviteID", handler.RevokeContestInvitationGin)
+	problemHandler := NewProblemHandler(problems, service.NewProblemService(problems, nil, nil, ""), nil, problemConfig)
+	problemRoutes := router.Group("/api/problems", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions))
+	problemRoutes.GET("/detail", problemHandler.GetProblemDetailGin)
+	problemRoutes.GET("/:id", problemHandler.GetProblemDetailGin)
+	problemRoutes.GET("/:id/attachment", problemHandler.GetProblemAttachmentDownloadGin)
 	perform := func(method, path, token, body string) *httptest.ResponseRecorder {
 		endpoint := "/api/contests" + path
-		if strings.HasPrefix(path, "/admin/") {
+		if strings.HasPrefix(path, "/admin/") || strings.HasPrefix(path, "/problems/") {
 			endpoint = "/api" + path
 		}
 		req := httptest.NewRequest(method, endpoint, strings.NewReader(body))
@@ -232,14 +256,21 @@ func TestContestVisibility(t *testing.T) {
 	request(http.MethodPost, "/"+publicID+"/join", outsiderToken, http.StatusOK)
 	request(http.MethodPost, "/"+publicID+"/leave", outsiderToken, http.StatusOK)
 	request(http.MethodPost, "/"+inviteID+"/leave", pendingToken, http.StatusOK)
+	problemPath := "/problems/" + problemID
+	privateQuery := "?contest_id=" + privateID
+	privateAsset := problemPath + "/attachment" + privateQuery
+	request(http.MethodGet, problemPath+privateQuery, "", http.StatusUnauthorized)
+	request(http.MethodGet, privateAsset, "", http.StatusUnauthorized)
+	request(http.MethodGet, problemPath+privateQuery, playerToken, http.StatusForbidden)
+	request(http.MethodGet, privateAsset, playerToken, http.StatusForbidden)
+	request(http.MethodGet, problemPath+"?contest_id="+inviteID, observerToken, http.StatusOK)
+	request(http.MethodGet, problemPath+"/attachment", playerToken, http.StatusForbidden)
 
 	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 1 MINUTE WHERE id = ?", privateID)
 	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusOK)
 	request(http.MethodGet, "/"+privateID+"/challenges", outsiderToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+privateID+"/participants", playerToken, http.StatusOK)
 	submissionPath := "/" + privateID + "/my-submissions"
-	problemID := uuid.NewString()
-	exec("INSERT INTO problems (id, title, category, difficulty, status) VALUES (?, '参赛提交范围', 'misc', 'easy', 'ready')", problemID)
 	captainSubmission, playerSubmission := uuid.NewString(), uuid.NewString()
 	exec(`INSERT INTO submissions (id, user_id, team_id, problem_id, contest_id, is_correct, score_awarded, ip_address)
 		VALUES (?, ?, ?, ?, ?, TRUE, 100, '192.0.2.11'), (?, ?, ?, ?, ?, FALSE, 0, '192.0.2.12'),
@@ -248,6 +279,28 @@ func TestContestVisibility(t *testing.T) {
 		captainSubmission, captainID, team.ID, problemID, privateID, playerSubmission, playerID, team.ID, problemID, privateID,
 		uuid.NewString(), playerID, problemID, uuid.NewString(), playerID, team.ID, problemID, publicID,
 		uuid.NewString(), outsiderID, problemID, privateID)
+	for _, endpoint := range []string{problemPath + privateQuery, "/problems/detail" + privateQuery + "&id=" + problemID} {
+		request(http.MethodGet, endpoint, otherAdminToken, http.StatusForbidden)
+		response := request(http.MethodGet, endpoint, playerToken, http.StatusOK)
+		var item models.Problem
+		must(json.Unmarshal(response.Body.Bytes(), &item))
+		if !item.IsSolved || item.Attachment == nil || item.Attachment.DownloadURL != "/api"+privateAsset ||
+			item.Attachment.ObjectKey != "" || item.Attachment.BucketName != "" || len(item.Prerequisites) != 0 {
+			t.Fatalf("赛事题目详情的范围或附件信息错误: %+v", item)
+		}
+	}
+	request(http.MethodGet, privateAsset, otherAdminToken, http.StatusForbidden)
+	download := request(http.MethodGet, privateAsset, playerToken, http.StatusOK)
+	if string(file) != download.Body.String() || download.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatal("赛事附件内容或缓存设置错误")
+	}
+	exec("UPDATE problems SET status = 'hidden' WHERE id = ?", problemID)
+	request(http.MethodGet, problemPath+privateQuery, playerToken, http.StatusNotFound)
+	request(http.MethodGet, privateAsset, playerToken, http.StatusNotFound)
+	if hidden := request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusOK); hidden.Body.String() != "[]" {
+		t.Fatal("下架题目仍在赛事列表中显示")
+	}
+	exec("UPDATE problems SET status = 'ready' WHERE id = ?", problemID)
 	readSubmissions := func(token, query string) ([]models.ContestSubmissionItem, int) {
 		t.Helper()
 		var data struct {

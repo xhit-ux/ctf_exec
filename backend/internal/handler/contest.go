@@ -324,7 +324,7 @@ func (h *ContestHandler) GetContestChallengesGin(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !contest.CanReadRestricted() || (contest.AdminRole == "" && h.svc.GetContestStatus(&contest.Contest) != "running") {
+	if !contest.CanReadChallengesAt(time.Now()) {
 		writeForbidden(c, "当前无权查看赛事题目")
 		return
 	}
