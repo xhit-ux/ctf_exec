@@ -127,16 +127,12 @@ func (s *ProblemService) StartInstance(ctx context.Context, problemID, userID st
 	if err := s.problemRepo.RequirePracticeProblemAccess(problemID, userID, true); err != nil {
 		return result, false, err
 	}
-	existing, err := s.taskRepo.GetTaskByUserAndProblem(userID, problemID)
+	task, created, err := s.taskRepo.GetOrCreateTask(ctx, userID, problemID)
 	if err != nil {
 		return result, false, err
 	}
-	if existing != nil && !models.IsTaskTerminal(existing.Status) {
-		return models.TaskAcceptedResponse{TaskID: existing.ID, Status: existing.Status, Message: "已有进行中的创建任务"}, false, nil
-	}
-	task, err := s.taskRepo.CreateTask(userID, problemID)
-	if err != nil {
-		return result, false, err
+	if !created {
+		return models.TaskAcceptedResponse{TaskID: task.ID, Status: task.Status, Message: "已有进行中的创建任务"}, false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

@@ -80,7 +80,7 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 		problem, "Task status integration", "misc", "easy"); err != nil {
 		t.Fatal(err)
 	}
-	task, err := tasks.CreateTask(owner.UserID, problem)
+	task, _, err := tasks.GetOrCreateTask(t.Context(), owner.UserID, problem)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +160,7 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 	}
 	query(ownerToken, task.ID, http.StatusUnauthorized)
 	newToken, claims := newAccount()
-	newTask, err := tasks.CreateTask(claims.UserID, problem)
+	newTask, _, err := tasks.GetOrCreateTask(t.Context(), claims.UserID, problem)
 	if err != nil {
 		t.Fatal(err)
 	}
