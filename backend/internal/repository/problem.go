@@ -1042,15 +1042,14 @@ func (r *ProblemRepository) getProblemContainer(problemID string) (*models.Probl
 	return container, nil
 }
 
-// GetActiveInstanceFlagValue 取该用户在该题目下的当前 running/pending 实例的 flag_value（明文）。
-// 不存在时返回 ("", nil)。
+// GetActiveInstanceFlagValue 读取当前用户已就绪且未到期的实例答案。
 func (r *ProblemRepository) GetActiveInstanceFlagValue(userID, problemID string) (string, error) {
 	var flag sql.NullString
 	err := r.db.QueryRow(`
 		SELECT flag_value
 		FROM challenge_instances
 		WHERE user_id = ? AND problem_id = ?
-		  AND status IN ('running', 'pending')
+		  AND status = 'running' AND expired_at > CURRENT_TIMESTAMP
 		LIMIT 1
 	`, strings.TrimSpace(userID), strings.TrimSpace(problemID)).Scan(&flag)
 	if err != nil {
