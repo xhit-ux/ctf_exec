@@ -91,10 +91,12 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 	cfg := &config.Config{}
 	problems := repository.NewProblemRepository(db, nil, cfg, nil, nil)
 	problemService := service.NewProblemService(problems, tasks, nil, "")
-	router.GET("/api/problems/:id/instance", auth, NewProblemHandler(problems, problemService, nil, cfg).GetProblemInstanceGin)
-	get := func(token, path string, want int) *httptest.ResponseRecorder {
+	problemHandler := NewProblemHandler(problems, problemService, nil, cfg)
+	router.GET("/api/problems/:id/instance", auth, problemHandler.GetProblemInstanceGin)
+	router.POST("/api/problems/:id/instance/extend", auth, problemHandler.ExtendProblemInstanceGin)
+	call := func(method, token, path string, want int) *httptest.ResponseRecorder {
 		t.Helper()
-		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request := httptest.NewRequest(method, path, nil)
 		if token != "" {
 			request.AddCookie(&http.Cookie{Name: "ctf_access_token", Value: token})
 		}
@@ -107,11 +109,12 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 	}
 	query := func(token, taskID string, want int) *httptest.ResponseRecorder {
 		t.Helper()
-		return get(token, "/api/tasks/"+taskID+"/status", want)
+		return call(http.MethodGet, token, "/api/tasks/"+taskID+"/status", want)
 	}
+	instancePath := "/api/problems/" + problem + "/instance"
 	checkInstanceTask := func(token, want string) {
 		t.Helper()
-		response := get(token, "/api/problems/"+problem+"/instance", http.StatusOK)
+		response := call(http.MethodGet, token, instancePath, http.StatusOK)
 		var status service.ProblemInstanceStatus
 		if err := json.Unmarshal(response.Body.Bytes(), &status); err != nil {
 			t.Fatal(err)
@@ -171,6 +174,21 @@ func TestTaskStatusRequiresActiveOwner(t *testing.T) {
 		t.Fatalf("失败任务状态不正确 %+v", got)
 	}
 	checkInstanceTask(newToken, newTask.ID)
+	prerequisite := uuid.NewString()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO problems (id, title, category, difficulty, status)
+		VALUES (?, '实例前置题', 'misc', 'easy', 'ready')`, prerequisite); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(t.Context(), "INSERT INTO problem_prerequisites (problem_id, prerequisite_id) VALUES (?, ?)", problem, prerequisite); err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodGet, newToken, instancePath, http.StatusForbidden)
+	call(http.MethodPost, newToken, instancePath+"/extend", http.StatusForbidden)
+	if _, err := db.ExecContext(t.Context(), "UPDATE problems SET status = 'hidden' WHERE id = ?", problem); err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodGet, newToken, instancePath, http.StatusNotFound)
+	call(http.MethodPost, newToken, instancePath+"/extend", http.StatusNotFound)
 	if err := taskDB.Close(); err != nil {
 		t.Fatal(err)
 	}

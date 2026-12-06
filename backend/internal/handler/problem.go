@@ -490,7 +490,7 @@ func (h *ProblemHandler) DestroyProblemInstanceGin(c *gin.Context) {
 		return
 	}
 
-	if err := h.repo.DestroyChallengeInstance(problemID, claims.UserID); err != nil {
+	if err := h.problems.DestroyInstance(problemID, claims.UserID); err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
@@ -508,7 +508,7 @@ func (h *ProblemHandler) ExtendProblemInstanceGin(c *gin.Context) {
 		writeBadRequest(c, "无效的题目ID")
 		return
 	}
-	instance, err := h.repo.ExtendChallengeInstance(c.Request.Context(), problemID, claims.UserID)
+	instance, err := h.problems.ExtendInstance(c.Request.Context(), problemID, claims.UserID)
 	if err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
