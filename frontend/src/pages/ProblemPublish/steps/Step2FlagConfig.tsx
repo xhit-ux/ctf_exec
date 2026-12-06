@@ -232,8 +232,8 @@ export default function Step3FlagConfig() {
                   : 'border-gray-200 bg-transparent'
               }`}
             >
-              <span className="font-bold text-gray-900">Sidecar</span>
-              <span className="text-sm text-gray-500 mt-1">由 sidecar 容器写入指定路径</span>
+              <span className="font-bold text-gray-900">只读文件</span>
+              <span className="text-sm text-gray-500 mt-1">题目容器启动前写入指定路径</span>
             </button>
           </div>
         </div>
@@ -251,7 +251,7 @@ export default function Step3FlagConfig() {
           </div>
         ) : (
           <div>
-            <label className="block text-sm font-medium text-gray-700">Sidecar 写入路径（flag_sidecar_pattern）</label>
+            <label className="block text-sm font-medium text-gray-700">容器内的文件路径</label>
             <input
               type="text"
               value={state.flagSidecarPattern || ''}

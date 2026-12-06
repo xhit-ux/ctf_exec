@@ -17,14 +17,16 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-func BuildChallengePod(namespace, podName string, spec *models.ContainerRuntimeSpec, cfg *config.Config, extraEnv []corev1.EnvVar) (*corev1.Pod, error) {
+func BuildChallengePod(namespace, podName string, spec *models.ContainerRuntimeSpec, cfg *config.Config, flag *models.ContainerFlag) (*corev1.Pod, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("容器配置为空")
 	}
 	imageRef := strings.TrimSpace(spec.ImageName) + ":" + strings.TrimSpace(spec.ImageTag)
 
 	envVars := convertEnv(spec.Env)
-	envVars = mergeEnvVars(envVars, extraEnv)
+	if flag != nil && flag.EnvKey != "" {
+		envVars = mergeEnvVars(envVars, []corev1.EnvVar{{Name: flag.EnvKey, Value: flag.Value}})
+	}
 
 	container := corev1.Container{
 		Name:            "challenge",
@@ -91,6 +93,35 @@ func BuildChallengePod(namespace, podName string, spec *models.ContainerRuntimeS
 				{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 			},
 		},
+	}
+	if flag != nil && flag.FilePath != "" {
+		if cfg == nil || cfg.Flag.InitImage == "" {
+			return nil, fmt.Errorf("Flag 文件注入需要配置 FLAG_INIT_IMAGE")
+		}
+		const volumeName = "instance-flag"
+		// Kata 通过共享文件系统挂载容器间的 Flag 文件。
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
+			Name: volumeName,
+			VolumeSource: corev1.VolumeSource{
+				EmptyDir: &corev1.EmptyDirVolumeSource{},
+			},
+		})
+		pod.Spec.InitContainers = []corev1.Container{{
+			Name:            "write-instance-flag",
+			Image:           cfg.Flag.InitImage,
+			ImagePullPolicy: corev1.PullIfNotPresent,
+			Command:         []string{"sh", "-ec", `umask 022; printf '%s' "$CTF_INSTANCE_FLAG" > /run/ctf-flag/flag`},
+			Env:             []corev1.EnvVar{{Name: "CTF_INSTANCE_FLAG", Value: flag.Value}},
+			VolumeMounts:    []corev1.VolumeMount{{Name: volumeName, MountPath: "/run/ctf-flag"}},
+			SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: ptr.To(false),
+				ReadOnlyRootFilesystem:   ptr.To(true),
+				Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+			},
+		}}
+		pod.Spec.Containers[0].VolumeMounts = append(pod.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{
+			Name: volumeName, MountPath: flag.FilePath, SubPath: "flag", ReadOnly: true,
+		})
 	}
 	if spec.UseKata || (cfg != nil && cfg.Container.RequireKata) {
 		if cfg == nil || strings.TrimSpace(cfg.Container.KataRuntimeClass) == "" {

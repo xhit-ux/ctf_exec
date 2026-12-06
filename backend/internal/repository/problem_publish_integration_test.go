@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/ctf_exec/backend/internal/apperr"
+	"github.com/ctf_exec/backend/internal/config"
+	"github.com/ctf_exec/backend/internal/models"
 	"github.com/google/uuid"
 )
 
@@ -65,6 +67,26 @@ func TestProblemPublishResultSurvivesDraftRemoval(t *testing.T) {
 	if _, err := repo.GetProblemPublishStatus(uuid.NewString()); !errors.Is(err, apperr.ErrNotFound) {
 		t.Fatalf("未知题目不应返回成功发布状态: %v", err)
 	}
+	t.Run("读取保存后的文件注入配置", func(t *testing.T) {
+		problems := &ProblemRepository{db: db, cfg: &config.Config{Flag: config.FlagConfig{Template: "flag{%s}"}}}
+		path := "/challenge/answer"
+		save := models.SaveProblemFlagRequest{FlagType: "static", FlagRule: "exact", FlagValue: "verify-file-value", FlagInject: "sidecar", FlagSidecarPattern: &path}
+		if err := problems.UpsertProblemFlag(source, &save); err != nil {
+			t.Fatal(err)
+		}
+		file, err := problems.ResolveChallengeFlag(source)
+		if err != nil || file.FilePath != path || file.Value != save.FlagValue || file.EnvKey != "" {
+			t.Fatalf("文件注入未按保存的配置生成: %v", err)
+		}
+		path = "../answer"
+		if err := problems.UpsertProblemFlag(source, &save); !errors.Is(err, apperr.ErrBadRequest) {
+			t.Fatalf("无效容器路径应在保存时拒绝: %v", err)
+		}
+		resolved, err := problems.ResolveChallengeFlag(source)
+		if err != nil || *resolved != *file {
+			t.Fatalf("拒绝修改后应保留原配置: %v", err)
+		}
+	})
 
 	t.Run("并发领取构建任务", func(t *testing.T) {
 		taskID := uuid.NewString()

@@ -184,9 +184,12 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 	instanceID := uuid.New().String()
 
 	// 先写入 challenge_instances 记录（pending），刷新页面可看到状态
-	flagStr, flagEnvVars := pw.problemRepo.ResolveChallengeFlag(problemID)
+	flag, err := pw.problemRepo.ResolveChallengeFlag(problemID)
+	if err != nil {
+		return "", "", err
+	}
 	ttl := pw.cfg.Container.InstanceTTL()
-	if err := pw.problemRepo.UpsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flagStr, ttl); err != nil {
+	if err := pw.problemRepo.UpsertChallengeInstancePending(instanceID, userID, problemID, podName, namespace, flag.Value, ttl); err != nil {
 		return "", "", err
 	}
 
@@ -198,7 +201,7 @@ func (pw *ProvisionerWorker) doProvision(ctx context.Context, taskID, userID, pr
 
 	// Create Pod
 	pw.taskRepo.WriteEventLog(taskID, "CREATING_POD", "info", "创建 Pod: "+podName)
-	pod, podErr := k8s.BuildChallengePod(namespace, podName, spec, &pw.cfg, flagEnvVars)
+	pod, podErr := k8s.BuildChallengePod(namespace, podName, spec, &pw.cfg, flag)
 	if podErr != nil {
 		return "", "", fmt.Errorf("构建 Pod 定义失败: %w", podErr)
 	}

@@ -2,6 +2,12 @@ package models
 
 import "encoding/json"
 
+type ContainerFlag struct {
+	Value    string
+	EnvKey   string
+	FilePath string
+}
+
 type ContainerRuntimeSpec struct {
 	ProblemType    string
 	DeployMode     string

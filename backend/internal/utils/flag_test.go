@@ -5,6 +5,19 @@ import (
 	"testing"
 )
 
+func TestFlagMountPath(t *testing.T) {
+	for input, want := range map[string]string{"": "/flag", " /run/answer ": "/run/answer", "/tmp/flag": "/tmp/flag"} {
+		if got, err := FlagMountPath(input); got != want || err != nil {
+			t.Fatalf("路径 %q 返回 %q 和 %v，预期 %q", input, got, err, want)
+		}
+	}
+	for _, input := range []string{"flag", "/", "/tmp", "/run/../flag", "/proc/flag", "/var/run/secrets/flag"} {
+		if _, err := FlagMountPath(input); err == nil {
+			t.Fatalf("应拒绝文件路径 %q", input)
+		}
+	}
+}
+
 func TestGenerateDynamicFlag_DefaultTemplate_UsesUUID32(t *testing.T) {
 	re := regexp.MustCompile(`^flag\{[0-9a-f]{32}\}$`)
 	for i := 0; i < 5; i++ {

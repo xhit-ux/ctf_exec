@@ -726,10 +726,8 @@ func (r *ProblemRepository) upsertFlagTx(tx *sql.Tx, problemID string, req *mode
 				return hashErr
 			}
 			flagHash = h
-			// env 注入需要明文 flag，一并存入 flag_pattern
-			if strings.TrimSpace(req.FlagInject) == "env" && req.FlagValue != "" {
-				flagPattern = strings.TrimSpace(req.FlagValue)
-			}
+			// 实例注入使用原始答案，判题继续使用哈希。
+			flagPattern = strings.TrimSpace(req.FlagValue)
 		case utils.FlagRuleRegex, utils.FlagRuleContains:
 			pattern := strings.TrimSpace(req.FlagValue)
 			if pattern == "" {
@@ -747,11 +745,19 @@ func (r *ProblemRepository) upsertFlagTx(tx *sql.Tx, problemID string, req *mode
 	}
 
 	var sidecarPattern interface{}
-	if req.FlagSidecarPattern != nil {
-		v := strings.TrimSpace(*req.FlagSidecarPattern)
-		if v != "" {
-			sidecarPattern = v
+	if flagInject == "sidecar" {
+		if flagRule == utils.FlagRuleRegex {
+			return apperr.New(apperr.ErrBadRequest, "Flag 文件需要可直接提交的答案，正则规则请选择环境变量")
 		}
+		filePath := ""
+		if req.FlagSidecarPattern != nil {
+			filePath = *req.FlagSidecarPattern
+		}
+		mountPath, err := utils.FlagMountPath(filePath)
+		if err != nil {
+			return apperr.Wrap(apperr.ErrBadRequest, err.Error(), err)
+		}
+		sidecarPattern = mountPath
 	}
 	var example interface{}
 	if req.FlagExample != nil {

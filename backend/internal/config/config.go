@@ -252,7 +252,8 @@ type RabbitMQConfig struct {
 
 // FlagConfig 动态 flag 生成配置。
 type FlagConfig struct {
-	Template string
+	Template  string
+	InitImage string
 }
 
 // IngressConfig Web 题域名与 TLS 配置。
@@ -768,7 +769,8 @@ func loadFlagConfig() (*FlagConfig, error) {
 		}
 	}
 	return &FlagConfig{
-		Template: template,
+		Template:  template,
+		InitImage: strings.TrimSpace(getEnv("FLAG_INIT_IMAGE", "docker.io/rancher/mirrored-library-busybox:1.36.1")),
 	}, nil
 }
 
