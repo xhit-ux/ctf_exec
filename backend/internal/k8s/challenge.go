@@ -92,7 +92,10 @@ func BuildChallengePod(namespace, podName string, spec *models.ContainerRuntimeS
 			},
 		},
 	}
-	if spec.UseKata && cfg != nil && strings.TrimSpace(cfg.Container.KataRuntimeClass) != "" {
+	if spec.UseKata || (cfg != nil && cfg.Container.RequireKata) {
+		if cfg == nil || strings.TrimSpace(cfg.Container.KataRuntimeClass) == "" {
+			return nil, fmt.Errorf("题目容器要求 Kata，请配置 KATA_RUNTIME_CLASS")
+		}
 		pod.Spec.RuntimeClassName = ptr.To(strings.TrimSpace(cfg.Container.KataRuntimeClass))
 	}
 	return pod, nil

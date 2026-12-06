@@ -196,6 +196,7 @@ type ContainerConfig struct {
 	MaxConcurrentContainers int
 	DefaultContainerTTL     int
 	NamespacePrefix         string
+	RequireKata             bool
 	KataRuntimeClass        string
 	InfraNodeName           string // INFRA_NODE_NAME, registry 固定节点
 	PublicHost              string
@@ -700,12 +701,21 @@ func loadBotProtectionConfig() (*BotProtectionConfig, error) {
 }
 
 func loadContainerConfig() (*ContainerConfig, error) {
+	requireKata, err := strconv.ParseBool(strings.TrimSpace(getEnv("CONTAINER_REQUIRE_KATA", "false")))
+	if err != nil {
+		return nil, fmt.Errorf("CONTAINER_REQUIRE_KATA 必须为布尔值")
+	}
+	kataClass := strings.TrimSpace(getEnv("KATA_RUNTIME_CLASS", "kata"))
+	if requireKata && kataClass == "" {
+		return nil, fmt.Errorf("要求 Kata 时必须配置 KATA_RUNTIME_CLASS")
+	}
 	return &ContainerConfig{
 		KubeconfigPath:          getEnv("KUBECONFIG_PATH", ""),
 		MaxConcurrentContainers: getEnvInt("MAX_CONCURRENT_CONTAINERS", 5),
 		DefaultContainerTTL:     getEnvInt("DEFAULT_CONTAINER_TTL", 3600),
 		NamespacePrefix:         getEnv("NAMESPACE_PREFIX", "ctf"),
-		KataRuntimeClass:        getEnv("KATA_RUNTIME_CLASS", "kata"),
+		RequireKata:             requireKata,
+		KataRuntimeClass:        kataClass,
 		InfraNodeName:           getEnv("INFRA_NODE_NAME", ""),
 		PublicHost:              strings.TrimSpace(getEnv("CHALLENGE_PUBLIC_HOST", "")),
 	}, nil
