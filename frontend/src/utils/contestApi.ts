@@ -455,14 +455,16 @@ export async function fetchContestSubmissions(contestID: string, params?: {
   page?: number
   page_size?: number
   user_id?: string
-  problem_id?: number
+  team_id?: string
+  problem_id?: string
   result?: 'correct' | 'wrong' | ''
 }): Promise<PagedResult<ContestSubmissionItem>> {
   const search = new URLSearchParams()
   if (params?.page) search.set('page', String(params.page))
   if (params?.page_size) search.set('page_size', String(params.page_size))
   if (params?.user_id) search.set('user_id', params.user_id)
-  if (params?.problem_id) search.set('problem_id', String(params.problem_id))
+  if (params?.team_id) search.set('team_id', params.team_id)
+  if (params?.problem_id) search.set('problem_id', params.problem_id)
   if (params?.result) search.set('result', params.result)
 
   const suffix = search.toString() ? `?${search.toString()}` : ''

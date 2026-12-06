@@ -166,16 +166,46 @@ func (r *ProblemRepository) GetFlagHashByProblemID(id string) (string, error) {
 }
 
 func (r *ProblemRepository) GetProblemByID(id string) (*models.Problem, error) {
-	return r.getProblemByID(id, "")
+	return r.getProblemByID(id, "", nil)
 }
 
 // GetProblemByIDForUser 按用户视角返回详情（含 instance/connection_info/hints/prerequisites/is_solved/is_locked）。
 // userID 为空表示匿名访问，等价于 GetProblemByID。
 func (r *ProblemRepository) GetProblemByIDForUser(id, userID string) (*models.Problem, error) {
-	return r.getProblemByID(id, strings.TrimSpace(userID))
+	return r.getProblemByID(id, strings.TrimSpace(userID), nil)
 }
 
-func (r *ProblemRepository) getProblemByID(id, userID string) (*models.Problem, error) {
+func (r *ProblemRepository) RequireContestProblemAccess(problemID, contestID, userID, role string) (*models.ContestView, error) {
+	if userID == "" {
+		return nil, apperr.New(apperr.ErrUnauthorized, "请先登录")
+	}
+	contests := NewContestRepository(r.db)
+	view, err := contests.GetContestView(contestID, userID, role)
+	if err != nil {
+		return nil, err
+	}
+	if !view.CanReadChallengesAt(time.Now()) {
+		return nil, apperr.New(apperr.ErrForbidden, "当前无权查看赛事题目")
+	}
+	bound, err := contests.IsProblemInContest(contestID, problemID)
+	if err != nil {
+		return nil, err
+	}
+	if !bound {
+		return nil, apperr.New(apperr.ErrNotFound, "赛事题目不存在")
+	}
+	return view, r.RequirePracticeProblemAccess(problemID, userID, false)
+}
+
+func (r *ProblemRepository) GetContestProblemByIDForUser(id, contestID, userID, role string) (*models.Problem, error) {
+	contest, err := r.RequireContestProblemAccess(id, contestID, userID, role)
+	if err != nil {
+		return nil, err
+	}
+	return r.getProblemByID(id, userID, contest)
+}
+
+func (r *ProblemRepository) getProblemByID(id, userID string, contest *models.ContestView) (*models.Problem, error) {
 	query := `
 		SELECT p.id, p.title, p.author, p.category, p.type, p.description, p.platform_score,
 		       p.difficulty, p.deploy_mode, p.use_kata, p.status, p.created_at, p.updated_at,
@@ -227,16 +257,36 @@ func (r *ProblemRepository) getProblemByID(id, userID string) (*models.Problem, 
 	}
 	p.Attachment = attachment
 
-	// 提示与前置依赖（platform scope）。
-	if hints, hintErr := r.ListProblemHints(p.ID, userID, nil); hintErr == nil {
-		p.Hints = hints
+	if contest != nil {
+		items, err := NewContestRepository(r.db).listContestChallengesForUser(contest.ID, userID, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(items) == 0 {
+			return nil, apperr.New(apperr.ErrNotFound, "赛事题目不存在")
+		}
+		p.IsSolved = items[0].IsSolved
+		p.SolvesCount = items[0].SolveCount
+		if contest.IsParticipant && contest.IsRunningAt(time.Now()) {
+			p.Hints, err = r.ListProblemHints(p.ID, userID, &contest.ID)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
-	if prereqs, prErr := r.ListProblemPrerequisites(p.ID, userID); prErr == nil {
-		p.Prerequisites = prereqs
+
+	// 提示与前置依赖（platform scope）。
+	if contest == nil {
+		if hints, hintErr := r.ListProblemHints(p.ID, userID, nil); hintErr == nil {
+			p.Hints = hints
+		}
+		if prereqs, prErr := r.ListProblemPrerequisites(p.ID, userID); prErr == nil {
+			p.Prerequisites = prereqs
+		}
 	}
 
 	// 容器实例 + connection_info（仅容器题）。
-	if userID != "" && (p.Type == "container_web" || p.Type == "container_tcp") {
+	if contest == nil && userID != "" && (p.Type == "container_web" || p.Type == "container_tcp") {
 		inst, instErr := r.GetChallengeInstanceForUser(p.ID, userID)
 		if instErr == nil && inst != nil {
 			p.Instance = &models.InstanceView{
@@ -252,7 +302,7 @@ func (r *ProblemRepository) getProblemByID(id, userID string) (*models.Problem, 
 	}
 
 	// is_solved / is_locked（仅有 userID 时计算）。
-	if userID != "" {
+	if contest == nil && userID != "" {
 		var solved int
 		_ = r.db.QueryRow(`SELECT COUNT(*) FROM submissions
 			WHERE problem_id = ? AND user_id = ? AND is_correct = 1 AND contest_id IS NULL`,
@@ -998,15 +1048,14 @@ func (r *ProblemRepository) getProblemContainer(problemID string) (*models.Probl
 	return container, nil
 }
 
-// GetActiveInstanceFlagValue 取该用户在该题目下的当前 running/pending 实例的 flag_value（明文）。
-// 不存在时返回 ("", nil)。
+// GetActiveInstanceFlagValue 读取当前用户已就绪且未到期的实例答案。
 func (r *ProblemRepository) GetActiveInstanceFlagValue(userID, problemID string) (string, error) {
 	var flag sql.NullString
 	err := r.db.QueryRow(`
 		SELECT flag_value
 		FROM challenge_instances
 		WHERE user_id = ? AND problem_id = ?
-		  AND status IN ('running', 'pending')
+		  AND status = 'running' AND expired_at > CURRENT_TIMESTAMP
 		LIMIT 1
 	`, strings.TrimSpace(userID), strings.TrimSpace(problemID)).Scan(&flag)
 	if err != nil {

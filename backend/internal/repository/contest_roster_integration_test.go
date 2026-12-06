@@ -119,7 +119,7 @@ func TestContestRosterFreeze(t *testing.T) {
 	checkRoster(departing, nil)
 	problem := uuid.NewString()
 	cleanup("DELETE FROM problems WHERE id = ?", problem)
-	exec("INSERT INTO problems (id, title, category, difficulty) VALUES (?, ?, 'misc', 'easy')", problem, "Roster problem")
+	exec("INSERT INTO problems (id, title, category, difficulty, status) VALUES (?, ?, 'misc', 'easy', 'ready')", problem, "Roster problem")
 	exec("INSERT INTO contest_challenges (contest_id, challenge_id, contest_score) VALUES (?, ?, 100)", contest, problem)
 	submission := uuid.NewString()
 	cleanup("DELETE FROM submissions WHERE id = ?", submission)

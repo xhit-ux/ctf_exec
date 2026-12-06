@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,6 +56,7 @@ func TestStaticSubmissionAndHistory(t *testing.T) {
 	store := authsession.NewStore(cache, db)
 	users := repository.NewUserRepository(db)
 	contests := repository.NewContestRepository(db)
+	admins := repository.NewContestAdminRepository(db)
 	problems := repository.NewProblemRepository(db, nil, nil, nil, nil)
 	submissions := repository.NewSubmissionRepository(db)
 	contestService := service.NewContestService(contests, nil)
@@ -65,6 +67,9 @@ func TestStaticSubmissionAndHistory(t *testing.T) {
 	group := router.Group("/api/submissions", middleware.GinAuthMiddlewareWithRepo(users, store))
 	group.POST("", handler.SubmitFlagGin)
 	group.GET("/me", handler.GetMySubmissionsGin)
+	audit := NewContestHandler(contests, users, admins, contestService)
+	router.GET("/api/admin/contests/:id/submissions", middleware.GinAuthMiddlewareWithRepo(users, store),
+		middleware.RequireContestAdminView(users, admins), audit.ListContestSubmissionsGin)
 
 	utils.InitJWTConfig(config.JWTConfig{Secret: uuid.NewString(), AccessExpiration: time.Minute})
 	hash, err := utils.HashPassword(uuid.NewString())
@@ -214,6 +219,39 @@ func TestStaticSubmissionAndHistory(t *testing.T) {
 	must(db.QueryRowContext(t.Context(), "SELECT score, solved_count FROM contest_scores WHERE contest_id = ? AND user_id = ?", contestID, user.ID).Scan(&score, &solved))
 	if score != 4*fixedScore || solved != 4 {
 		t.Fatalf("赛事累计得分 %d，解出 %d 道", score, solved)
+	}
+
+	auditPath := "/api/admin/contests/" + contestID + "/submissions"
+	request(http.MethodGet, auditPath, "", nil, http.StatusUnauthorized)
+	request(http.MethodGet, auditPath, otherToken, nil, http.StatusForbidden)
+	must(admins.AddContestAdmin(other.ID, contestID, models.ContestAdminRoleObserver, user.ID))
+	must(admins.AddContestAdmin(user.ID, contestID, models.ContestAdminRoleAdmin, user.ID))
+	request(http.MethodGet, "/api/admin/contests/"+uuid.NewString()+"/submissions", otherToken, nil, http.StatusForbidden)
+	request(http.MethodGet, auditPath+"?result=unknown", otherToken, nil, http.StatusBadRequest)
+	observerBody := request(http.MethodGet, auditPath+"?page_size=2&result=correct&user_id="+user.ID, otherToken, nil, http.StatusOK)
+	if strings.Contains(string(observerBody), `"ip_address"`) || strings.Contains(string(observerBody), `"flag"`) {
+		t.Fatal("观察员响应包含提交来源或 Flag")
+	}
+	var page struct {
+		Items []*models.ContestSubmissionItem `json:"items"`
+		Total int                             `json:"total"`
+	}
+	must(json.Unmarshal(observerBody, &page))
+	if page.Total != 4 || len(page.Items) != 2 {
+		t.Fatalf("提交审计分页返回 %d 条，预期共 4 条且当前页有 2 条", page.Total)
+	}
+	problemID := page.Items[0].ProblemID
+	must(json.Unmarshal(request(http.MethodGet, auditPath+"?problem_id="+problemID, token, nil, http.StatusOK), &page))
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].IPAddress == nil || page.Items[0].ProblemID != problemID {
+		t.Fatalf("赛事管理员提交审计返回错误: %+v", page)
+	}
+	team, err := repository.NewTeamRepository(db).CreateTeam(other.ID, uuid.NewString()[:16])
+	must(err)
+	execute(`INSERT INTO submissions (id, user_id, team_id, problem_id, contest_id, flag, is_correct)
+		VALUES (?, ?, ?, ?, ?, 'audit-test-value', 0)`, uuid.NewString(), other.ID, team.ID, problemID, contestID)
+	must(json.Unmarshal(request(http.MethodGet, auditPath+"?result=wrong&team_id="+team.ID, token, nil, http.StatusOK), &page))
+	if page.Total != 1 || len(page.Items) != 1 || page.Items[0].TeamID == nil || *page.Items[0].TeamID != team.ID {
+		t.Fatalf("按参赛队伍筛选返回错误: %+v", page)
 	}
 
 	preview, _ := account()

@@ -324,7 +324,7 @@ func (h *ContestHandler) GetContestChallengesGin(c *gin.Context) {
 	if !ok {
 		return
 	}
-	if !contest.CanReadRestricted() || (contest.AdminRole == "" && h.svc.GetContestStatus(&contest.Contest) != "running") {
+	if !contest.CanReadChallengesAt(time.Now()) {
 		writeForbidden(c, "当前无权查看赛事题目")
 		return
 	}
@@ -499,6 +499,10 @@ func (h *ContestHandler) ListAdminContestsGin(c *gin.Context) {
 
 // ListContestSubmissionsGin 查询赛事提交审计记录（contest_admin+）。
 func (h *ContestHandler) ListContestSubmissionsGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
 	contestID := strings.TrimSpace(c.Param("id"))
 	if contestID == "" {
 		writeBadRequest(c, "缺少赛事ID")
@@ -511,21 +515,26 @@ func (h *ContestHandler) ListContestSubmissionsGin(c *gin.Context) {
 		return
 	}
 
-	problemID := ""
-	problemIDRaw := strings.TrimSpace(c.Query("problem_id"))
-	if problemIDRaw != "" {
-		problemID = problemIDRaw
-	}
-
 	result := strings.ToLower(strings.TrimSpace(c.Query("result")))
 	if result != "" && result != "correct" && result != "wrong" {
 		writeBadRequest(c, "result 仅支持 correct/wrong")
 		return
 	}
 
-	userID := strings.TrimSpace(c.Query("user_id"))
+	canReadIP, err := authz.CanManageContest(&models.User{ID: claims.UserID, Role: claims.Role}, contestID, h.contestAdminRepo)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	filter := repository.ContestSubmissionFilter{
+		UserID:    strings.TrimSpace(c.Query("user_id")),
+		TeamID:    strings.TrimSpace(c.Query("team_id")),
+		ProblemID: strings.TrimSpace(c.Query("problem_id")),
+		Result:    result,
+		IncludeIP: canReadIP,
+	}
 	offset := (page - 1) * pageSize
-	items, total, err := h.repo.ListContestSubmissions(contestID, offset, pageSize, userID, problemID, result)
+	items, total, err := h.repo.ListContestSubmissions(contestID, offset, pageSize, filter)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
@@ -536,6 +545,7 @@ func (h *ContestHandler) ListContestSubmissionsGin(c *gin.Context) {
 		totalPages = (total + pageSize - 1) / pageSize
 	}
 
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, gin.H{
 		"items":       items,
 		"page":        page,
