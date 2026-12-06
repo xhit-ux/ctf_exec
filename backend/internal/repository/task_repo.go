@@ -27,18 +27,46 @@ func NewTaskRepository(db *sql.DB) *TaskRepository {
 	return &TaskRepository{db: db}
 }
 
-// CreateTask 创建任务记录（状态 = pending）。
-func (r *TaskRepository) CreateTask(userID, problemID string) (*models.TaskInstance, error) {
+// GetOrCreateTask 在用户行锁内复用进行中的任务或创建待调度任务。
+func (r *TaskRepository) GetOrCreateTask(ctx context.Context, userID, problemID string) (*models.TaskInstance, bool, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, fmt.Errorf("开启任务事务失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	var lockedUser string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ? AND is_active = 1 FOR UPDATE`, userID).Scan(&lockedUser); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, false, apperr.New(apperr.ErrForbidden, "当前用户无法启动实例")
+		}
+		return nil, false, fmt.Errorf("锁定任务所属用户失败: %w", err)
+	}
+	task, err := r.scanTask(tx.QueryRowContext(ctx, latestUserProblemTaskQuery, userID, problemID))
+	if err != nil {
+		return nil, false, err
+	}
+	if task != nil && !models.IsTaskTerminal(task.Status) {
+		return task, false, tx.Commit()
+	}
+
 	id := uuid.New().String()
 	now := time.Now().Format("2006-01-02 15:04:05")
-	_, err := r.db.Exec(`
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO task_instances (id, user_id, problem_id, status, created_at, updated_at)
 		VALUES (?, ?, ?, 'pending', ?, ?)
 	`, id, userID, problemID, now, now)
 	if err != nil {
-		return nil, fmt.Errorf("创建任务记录失败: %w", err)
+		return nil, false, fmt.Errorf("创建任务记录失败: %w", err)
 	}
-	return r.GetTaskByID(id)
+	task, err = r.scanTask(tx.QueryRowContext(ctx, taskSelectQuery+` WHERE id = ?`, id))
+	if err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, fmt.Errorf("保存待调度任务失败: %w", err)
+	}
+	return task, true, nil
 }
 
 // ClaimTask Worker 认领一个 pending 任务（并发安全 — SELECT FOR UPDATE SKIP LOCKED）。
@@ -84,24 +112,10 @@ func (r *TaskRepository) ClaimTask(ctx context.Context, workerID string) (*model
 
 // GetTaskByID 按 ID 查询任务。
 func (r *TaskRepository) GetTaskByID(id string) (*models.TaskInstance, error) {
-	return r.scanTask(r.db.QueryRow(`
-		SELECT id, user_id, problem_id,
-		       instance_id, pod_name, namespace, access_url, node_port,
-		       status, error_message, k8s_reason,
-		       retry_count, max_retry,
-		       claimed_by,
-		       IFNULL(DATE_FORMAT(claimed_at, '%Y-%m-%d %H:%i:%s'), ''),
-		       IFNULL(DATE_FORMAT(started_at, '%Y-%m-%d %H:%i:%s'), ''),
-		       IFNULL(DATE_FORMAT(finished_at, '%Y-%m-%d %H:%i:%s'), ''),
-		       IFNULL(DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s'), ''),
-		       IFNULL(DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s'), '')
-		FROM task_instances WHERE id = ?
-	`, id))
+	return r.scanTask(r.db.QueryRow(taskSelectQuery+` WHERE id = ?`, id))
 }
 
-// GetTaskByUserAndProblem 查询用户对某题目的最近一个任务。
-func (r *TaskRepository) GetTaskByUserAndProblem(userID, problemID string) (*models.TaskInstance, error) {
-	return r.scanTask(r.db.QueryRow(`
+const taskSelectQuery = `
 		SELECT id, user_id, problem_id,
 		       instance_id, pod_name, namespace, access_url, node_port,
 		       status, error_message, k8s_reason,
@@ -112,11 +126,16 @@ func (r *TaskRepository) GetTaskByUserAndProblem(userID, problemID string) (*mod
 		       IFNULL(DATE_FORMAT(finished_at, '%Y-%m-%d %H:%i:%s'), ''),
 		       IFNULL(DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s'), ''),
 		       IFNULL(DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s'), '')
-		FROM task_instances
+		FROM task_instances`
+
+const latestUserProblemTaskQuery = taskSelectQuery + `
 		WHERE user_id = ? AND problem_id = ?
-		ORDER BY created_at DESC
-		LIMIT 1
-	`, userID, problemID))
+		ORDER BY (status NOT IN ('ready', 'failed', 'timeout')) DESC, created_at DESC, updated_at DESC, id DESC
+		LIMIT 1`
+
+// GetTaskByUserAndProblem 优先查询进行中的任务，其次查询最近完成的任务。
+func (r *TaskRepository) GetTaskByUserAndProblem(userID, problemID string) (*models.TaskInstance, error) {
+	return r.scanTask(r.db.QueryRow(latestUserProblemTaskQuery, userID, problemID))
 }
 
 func (r *TaskRepository) scanTask(row *sql.Row) (*models.TaskInstance, error) {
