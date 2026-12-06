@@ -3,7 +3,7 @@ import { useParams, useSearchParams, Link } from 'react-router-dom'
 import { Submission } from '../types'
 import { apiUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
-import { readSafeErrorMessage } from '../utils/error'
+import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
 import { useAuth } from '../context/AuthContext'
 import ProblemMarkdown from '../components/problem/ProblemMarkdown'
 import {
@@ -18,7 +18,7 @@ import {
   fetchTaskStatus,
   startProblemInstance,
 } from '../utils/problemInstanceApi'
-import { listProblemHints, unlockProblemHint } from '../utils/problemHintsApi'
+import { unlockProblemHint } from '../utils/problemHintsApi'
 import { wsHeartbeat } from '../utils/wsHeartbeat'
 
 type InstanceState = {
@@ -196,6 +196,7 @@ export default function ProblemDetail() {
   const contestID = searchParams.get('contest_id') || undefined
 
   const [problem, setProblem] = useState<ProblemView | null>(null)
+  const [problemError, setProblemError] = useState('')
   const [hints, setHints] = useState<ProblemHint[]>([])
   const [pendingHint, setPendingHint] = useState<string | null>(null)
   const [flag, setFlag] = useState('')
@@ -221,9 +222,11 @@ export default function ProblemDetail() {
 	}, [problem?.instance?.remaining_seconds, problem?.instance?.expires_at])
 
   useEffect(() => {
+    setProblem(null)
+    setProblemError('')
     setHints([])
     if (!problemID) {
-      setProblem(null)
+      setProblemError('题目不存在')
       return
     }
 
@@ -232,21 +235,21 @@ export default function ProblemDetail() {
     setMsg(null)
     setFlag('')
 
-    apiFetch(apiUrl(`/api/problems/${encodeURIComponent(problemID)}`))
-      .then((res) => {
+    const query = contestID ? `?${new URLSearchParams({ contest_id: contestID })}` : ''
+    apiFetch(apiUrl(`/api/problems/${encodeURIComponent(problemID)}${query}`))
+      .then(async (res) => {
         if (res.ok) return res.json()
-        throw new Error('Failed to fetch problem')
+        throw new Error(await readSafeErrorMessage(res, '读取题目失败'))
       })
-      .then(async (data) => {
+      .then((data) => {
         if (!active) return
         const view = normalizeProblem(data)
         setProblem(view)
-        const scopedHints = contestID ? await listProblemHints(problemID, contestID) : view.hints ?? []
-        if (active) setHints(scopedHints)
+        setHints(view.hints ?? [])
       })
-      .catch((err) => console.error(err))
+      .catch((err) => { if (active) setProblemError(fromUnknownError(err, '读取题目失败')) })
     return () => { active = false }
-  }, [problemID, contestID])
+  }, [problemID, contestID, currentUserID])
 
   useEffect(() => {
     setInstanceState({ status: 'idle', endpoint: '', note: '' })
@@ -388,7 +391,7 @@ export default function ProblemDetail() {
     }
   }, [problemID])
 
-  if (!problem) return <div className="p-10 text-center">题目加载中或未找到...</div>
+  if (!problem) return <div className="p-10 text-center">{problemError || '正在加载题目…'}</div>
 
   const isContainerProblem = problem.type !== 'static'
   const isSharedDeployment = isContainerProblem && problem.deploy_mode === 'shared'

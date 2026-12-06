@@ -32,6 +32,14 @@ func (c *ContestView) CanReadRestricted() bool {
 	return c.IsParticipant || c.AdminRole == ContestAdminRoleAdmin || c.AdminRole == ContestAdminRoleObserver
 }
 
+func (c *Contest) IsRunningAt(at time.Time) bool {
+	return (c.StartTime == nil || !at.Before(*c.StartTime)) && (c.EndTime == nil || at.Before(*c.EndTime))
+}
+
+func (c *ContestView) CanReadChallengesAt(at time.Time) bool {
+	return c.AdminRole == ContestAdminRoleAdmin || c.AdminRole == ContestAdminRoleObserver || (c.IsParticipant && c.IsRunningAt(at))
+}
+
 // PublicView 隐去邀请制赛事未向当前用户公开的内容。
 func (c *ContestView) PublicView() *ContestView {
 	if c.Visibility != "invite_only" || c.CanReadRestricted() {

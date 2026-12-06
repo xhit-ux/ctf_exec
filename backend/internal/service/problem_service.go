@@ -29,7 +29,10 @@ func (s *ProblemService) GetProblems(ctx context.Context, query models.ProblemLi
 	return s.problemRepo.ListPublicProblems(ctx, query)
 }
 
-func (s *ProblemService) GetProblemDetail(problemID, userID string) (*models.Problem, error) {
+func (s *ProblemService) GetProblemDetail(problemID, userID, role, contestID string) (*models.Problem, error) {
+	if contestID != "" {
+		return s.problemRepo.GetContestProblemByIDForUser(problemID, contestID, userID, role)
+	}
 	return s.problemRepo.GetProblemByIDForUser(problemID, userID)
 }
 
