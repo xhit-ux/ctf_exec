@@ -187,7 +187,7 @@ func (h *ContestHandler) DeleteContestGin(c *gin.Context) {
 		return
 	}
 
-	if err := h.repo.DeleteContest(contestID); err != nil {
+	if err := h.repo.DeleteContest(c.Request.Context(), contestID); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
@@ -235,7 +235,7 @@ func (h *ContestHandler) RemoveChallengeFromContestGin(c *gin.Context) {
 		return
 	}
 
-	if err := h.repo.RemoveChallengeFromContest(contestID, challengeID); err != nil {
+	if err := h.repo.RemoveChallengeFromContest(c.Request.Context(), contestID, challengeID); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
