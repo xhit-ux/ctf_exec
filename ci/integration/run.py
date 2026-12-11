@@ -1,6 +1,7 @@
 import json
 import os
 import secrets
+import socket
 import subprocess
 import sys
 import time
@@ -27,6 +28,7 @@ arguments = sys.argv[2:] if gitlab or unit else sys.argv[1:]
 suite_name = 'unit' if unit else 'integration'
 started = time.monotonic()
 suite = ET.Element('testsuite', name=suite_name)
+forwarders = []
 
 
 def log(level, message):
@@ -63,7 +65,24 @@ def configure_gitlab_services():
     with (root / 'db' / 'final.sql').open('rb') as schema:
         subprocess.run(mysql, env=env, stdin=schema, check=True)
     del env['MYSQL_PWD']
-    return 'mysql-ci:3306', 'redis-ci:6379', 'rabbitmq-ci:5672'
+    for service, port in (('mysql-ci', 3306), ('redis-ci', 6379), ('rabbitmq-ci', 5672)):
+        forwarder = subprocess.Popen([
+            'socat', f'TCP4-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork', f'TCP:{service}:{port}'
+        ], env=env)
+        forwarders.append(forwarder)
+        deadline = time.monotonic() + 5
+        while True:
+            if forwarder.poll() is not None:
+                raise RuntimeError(f'{service} 的回环转发启动失败。')
+            try:
+                with socket.create_connection(('127.0.0.1', port), timeout=1):
+                    break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'等待 {service} 的回环转发超时。')
+                time.sleep(0.1)
+    log('INFO', '测试通过作业容器的回环端口连接专属网络内的三个服务。')
+    return '127.0.0.1:3306', '127.0.0.1:6379', '127.0.0.1:5672'
 
 
 def case(package, name, elapsed):
@@ -130,6 +149,9 @@ except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as err
     log('ERROR', str(error))
     ET.SubElement(case(suite_name, '测试环境准备', time.monotonic() - started), 'error', message=str(error))
 finally:
+    for forwarder in forwarders:
+        forwarder.terminate()
+        forwarder.wait()
     if not gitlab and not unit:
         try:
             if status:
