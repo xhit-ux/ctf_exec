@@ -2,12 +2,13 @@
 
 合并请求和默认分支按提交运行 lint。后端执行差异检查、变更 Go 文件的 `gofmt` 检查和 `go vet`，前端执行 ESLint。
 
-受保护的默认分支通过 lint 后，可以手动运行 `deploy`。发布流程如下。
+受保护的默认分支通过 lint 后，流水线提供两个独立的手动作业。
 
-1. 构建 Runner 从同一提交分别构建前后端镜像。两个构建任务使用服务器维护的 `ctf-exec/publisher:1` 镜像，其中包含 Kaniko、两份 Dockerfile 和前端 Nginx 配置。
-2. 两个任务将镜像分别推送到 `$CTF_REGISTRY/ctf-exec/backend:$CI_COMMIT_SHA` 和 `$CTF_REGISTRY/ctf-exec/frontend:$CI_COMMIT_SHA`。
-3. 两份镜像均推送成功后，CD Runner 运行受保护的 production 变量 `CTF_DEPLOY_SCRIPT` 指定的本机脚本，唯一参数是完整的 `CI_COMMIT_SHA`。`ctf-exec-deploy` 串行执行发布。
-4. 部署脚本从镜像仓库读取两个镜像摘要，更新 K3s 并等待两个 Deployment 就绪，随后检查前端首页和注册提示 API。更新或检查失败时，脚本尝试恢复两个 Deployment 发布前的镜像摘要。
+1. 点击 `image:build`。构建 Runner 使用服务器维护的 `ctf-exec/publisher:1`，从同一提交构建两份镜像，分别推送到 `$CTF_REGISTRY/ctf-exec/backend:$CI_COMMIT_SHA` 和 `$CTF_REGISTRY/ctf-exec/frontend:$CI_COMMIT_SHA`。构建日志和产物记录镜像摘要，`image:deploy` 继续等待手动触发。
+2. 两份镜像已推送后，点击同一提交流水线上的 `image:deploy`。CD Runner 用完整的 `CI_COMMIT_SHA` 调用受保护的 production 变量 `CTF_DEPLOY_SCRIPT` 指定的脚本。脚本从镜像仓库读取两份摘要，任一查询失败便在修改 Deployment 前终止。
+3. 部署脚本按摘要更新前后端 Deployment，继续使用已有挂载，等待就绪后检查 HTTPS 首页和注册提示 API。更新或检查失败时，脚本尝试恢复两个 Deployment 发布前的镜像摘要。重试部署可以继续使用已经推送的镜像。
+
+两个手动作业共用 `ctf-exec-deploy` 资源组，避免读取镜像摘要时同一提交的镜像正在重新推送。
 
 ## 构建环境
 
