@@ -11,11 +11,14 @@ parser.add_argument('--kubectl', default='kubectl')
 parser.add_argument('--kubeconfig', type=Path)
 parser.add_argument('--namespace', default='ctf-exec')
 parser.add_argument('--directory', required=True, type=Path)
+parser.add_argument('--backend-container-directory', default='/app/backend', type=Path)
 parser.add_argument('--configmap', required=True, type=Path)
 parser.add_argument('--apply', action='store_true')
 args = parser.parse_args()
 if not args.directory.is_absolute() or not args.directory.is_dir():
     parser.error('--directory 必须是应用节点上已有的绝对目录')
+if not args.backend_container_directory.is_absolute():
+    parser.error('--backend-container-directory 必须是绝对目录')
 
 backend = args.directory / 'backend'
 public = args.directory / 'frontend'
@@ -68,8 +71,8 @@ backend_container = next(container for container in deployment['spec']['template
 env_from = [source for source in backend_container.get('envFrom', [])
             if source.get('configMapRef', {}).get('name') != configmap['metadata']['name']]
 
-backend_patch = patch('backend', [('backend-runtime', backend, '/etc/ctf-exec/backend')], {
-    'env': [{'name': 'CTF_ENV_FILE', 'value': '/etc/ctf-exec/backend/.env'}],
+backend_patch = patch('backend', [('backend-runtime', backend, str(args.backend_container_directory))], {
+    'env': [{'name': 'CTF_ENV_FILE', 'value': str(args.backend_container_directory / '.env')}],
     'envFrom': env_from,
 })
 frontend_patch = patch('frontend', [('nginx-runtime', nginx, '/etc/nginx/conf.d'),

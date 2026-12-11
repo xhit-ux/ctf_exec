@@ -17,4 +17,6 @@ location = /runtime-config.js {
 }
 ```
 
-用相应权限运行 `python3 ci/ops/runtime-mounts.py --directory /etc/ctf-exec/runtime --configmap /path/to/ctf-exec-config.json` 预检。可用 `--kubeconfig` 指定有权更新前后端 Deployment 的访问配置。发布支持此配置入口的镜像后，加 `--apply` 更新挂载。脚本保留 Deployment 的现有镜像、节点约束和数据卷。修改文件后滚动重启对应 Deployment。后续发布使用已支持 `CTF_ENV_FILE` 的镜像作为恢复版本。
+用相应权限运行 `python3 ci/ops/runtime-mounts.py --directory /etc/ctf-exec/runtime --configmap /path/to/ctf-exec-config.json` 预检。可用 `--kubeconfig` 指定有权更新前后端 Deployment 的访问配置。加 `--apply` 更新挂载。脚本保留 Deployment 的现有镜像、节点约束和数据卷。修改文件后滚动重启对应 Deployment。
+
+后端目录默认挂载到内网镜像的工作目录 `/app/backend`，使从工作目录读取 `.env` 的旧版镜像也能继续使用。镜像支持 `CTF_ENV_FILE` 时，可用 `--backend-container-directory` 指定另一个专用目录。
