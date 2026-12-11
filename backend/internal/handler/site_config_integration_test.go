@@ -11,10 +11,12 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/ctf_exec/backend/internal/authsession"
 	"github.com/ctf_exec/backend/internal/config"
+	migrationdb "github.com/ctf_exec/backend/internal/db"
 	"github.com/ctf_exec/backend/internal/middleware"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/repository"
@@ -56,14 +58,28 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		}
 	}()
 	dsn.DBName = schema
+	dsn.MultiStatements = true
 	db, err := sql.Open("mysql", dsn.FormatDSN())
 	must(err)
 	defer db.Close()
-	for _, table := range []string{"users", "user_activity_logs", "refresh_tokens"} {
+	for _, table := range []string{"users", "user_activity_logs", "refresh_tokens", "site_settings"} {
 		var name, ddl string
 		must(shared.QueryRowContext(t.Context(), "SHOW CREATE TABLE "+table).Scan(&name, &ddl))
 		_, err := db.ExecContext(t.Context(), ddl)
 		must(err)
+	}
+	_, err = db.ExecContext(t.Context(), `INSERT INTO site_settings (config_key, config_value)
+		VALUES ('site_name', '升级前站点')`)
+	must(err)
+	migration, err := os.ReadFile("../../../db/migrations/20261211_01_contest_site_rules.sql")
+	must(err)
+	files := fstest.MapFS{"20261211_01_contest_site_rules.sql": &fstest.MapFile{Data: migration}}
+	must(migrationdb.ApplyMigrations(t.Context(), db, files))
+	must(migrationdb.ApplyMigrations(t.Context(), db, files))
+	var retainedSiteName string
+	must(db.QueryRowContext(t.Context(), `SELECT config_value FROM site_settings WHERE config_key='site_name'`).Scan(&retainedSiteName))
+	if retainedSiteName != "升级前站点" {
+		t.Fatalf("升级修改了已有站点名称 %q", retainedSiteName)
 	}
 	cache := redis.NewClient(&redis.Options{Addr: redisAddress})
 	defer cache.Close()
@@ -137,17 +153,58 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	if baseline.RegistrationEnabled || !baseline.EmailVerificationRequired {
 		t.Fatalf("未保存注册设置 %+v", baseline)
 	}
+	if baseline.ContestSubmissionGraceSeconds != 30 || baseline.TeamCreationMinPlatformScore != 1000 || baseline.ConfigVersion != 2 {
+		t.Fatalf("初始业务参数或配置版本错误 %+v", baseline)
+	}
 	for _, invalid := range []string{
 		strings.TrimSuffix(closed, "}") + `,"unexpected":true}`,
 		strings.Replace(closed, "private", "unknown", 1),
 		strings.Replace(closed, `"registration_enabled":false,`, "", 1),
 		strings.Replace(closed, `"email_verification_required":true`, `"email_verification_required":null`, 1),
 		closed + "{}",
+		strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":61}`,
+		strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":-1}`,
+		strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":0.5}`,
+		strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":null}`,
+		strings.TrimSuffix(closed, "}") + `,"team_creation_min_platform_score":-1}`,
+		strings.TrimSuffix(closed, "}") + `,"team_creation_min_platform_score":2147483648}`,
+		strings.TrimSuffix(closed, "}") + `,"team_creation_min_platform_score":null}`,
 	} {
 		request(http.MethodPut, path, root, invalid, http.StatusBadRequest)
 		if got := get(); got != baseline {
 			t.Fatalf("无效请求修改了站点配置 %+v", got)
 		}
+	}
+	updated := strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":60,"team_creation_min_platform_score":1200}`
+	request(http.MethodPut, path, root, updated, http.StatusOK)
+	configured := get()
+	if configured.ContestSubmissionGraceSeconds != 60 || configured.TeamCreationMinPlatformScore != 1200 || configured.ConfigVersion != baseline.ConfigVersion+1 {
+		t.Fatalf("新业务参数或配置版本未保存 %+v", configured)
+	}
+	request(http.MethodPut, path, root, closed, http.StatusOK)
+	retained := get()
+	if retained.ContestSubmissionGraceSeconds != 60 || retained.TeamCreationMinPlatformScore != 1200 {
+		t.Fatalf("旧客户端请求覆盖新参数 %+v", retained)
+	}
+	zeroGrace := strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":0}`
+	request(http.MethodPut, path, root, zeroGrace, http.StatusOK)
+	if current := get(); current.ContestSubmissionGraceSeconds != 0 || current.TeamCreationMinPlatformScore != 1200 {
+		t.Fatalf("零秒缓冲或建队门槛未保存 %+v", current)
+	}
+	request(http.MethodPut, path, root, updated, http.StatusOK)
+	retained = get()
+	tx, err := db.BeginTx(t.Context(), nil)
+	must(err)
+	rules, err := settings.GetContestRulesForUpdate(tx)
+	must(err)
+	if rules.SubmissionGraceSeconds != 60 || rules.TeamCreationMinPlatformScore != 1200 || rules.ConfigVersion != retained.ConfigVersion {
+		t.Fatalf("事务读取了不完整配置 %+v", rules)
+	}
+	must(tx.Commit())
+	var audit string
+	must(db.QueryRowContext(t.Context(), `SELECT details FROM user_activity_logs WHERE action_type='site_config_update' ORDER BY created_at DESC, id DESC LIMIT 1`).Scan(&audit))
+	if !strings.Contains(audit, `"team_creation_min_platform_score"`) || !strings.Contains(audit, `"config_version"`) {
+		t.Fatalf("配置审计缺少版本或变更值 %s", audit)
 	}
 	newName := "site_user_" + uuid.NewString()[:8]
 	registration, err := json.Marshal(models.RegisterRequest{Username: newName, Email: newName + "@example.invalid", Password: uuid.NewString() + "A9!"})

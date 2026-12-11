@@ -67,6 +67,8 @@ type SiteConfig = {
   registration_enabled: boolean
   email_verification_required: boolean
   default_contest_visibility: 'public' | 'invite_only' | 'private'
+  contest_submission_grace_seconds: number | ''
+  team_creation_min_platform_score: number | ''
 }
 
 const contestScoringTypes = ['dynamic', 'jeopardy']
@@ -161,6 +163,8 @@ export default function Admin() {
     registration_enabled: true,
     email_verification_required: true,
     default_contest_visibility: 'public',
+    contest_submission_grace_seconds: 30,
+    team_creation_min_platform_score: 1000,
   })
   const [configLoading, setConfigLoading] = useState(false)
   const [configSaving, setConfigSaving] = useState(false)
@@ -424,6 +428,8 @@ export default function Admin() {
             registration_enabled: !!data?.registration_enabled,
             email_verification_required: !!data?.email_verification_required,
             default_contest_visibility: (data?.default_contest_visibility || 'public') as SiteConfig['default_contest_visibility'],
+            contest_submission_grace_seconds: data.contest_submission_grace_seconds,
+            team_creation_min_platform_score: data.team_creation_min_platform_score,
           })
         }
       } catch (err) {
@@ -1025,6 +1031,16 @@ export default function Admin() {
                   <div className="flex flex-wrap gap-4">
                     <label className="inline-flex items-center gap-2 text-sm text-gray-700"><input type="checkbox" checked={siteConfig.registration_enabled} onChange={(e) => setSiteConfig((prev) => ({ ...prev, registration_enabled: e.target.checked }))} />允许新用户注册</label>
                     <label className="inline-flex items-center gap-2 text-sm text-gray-700"><input type="checkbox" checked={siteConfig.email_verification_required} onChange={(e) => setSiteConfig((prev) => ({ ...prev, email_verification_required: e.target.checked }))} />要求邮箱验证</label>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <label className="text-sm text-gray-700">赛事提交缓冲时长（秒）
+                      <input type="number" min="0" max="60" step="1" value={siteConfig.contest_submission_grace_seconds} onChange={(e) => setSiteConfig((prev) => ({ ...prev, contest_submission_grace_seconds: e.target.value === '' ? '' : Number(e.target.value) }))} className={INPUT_CLASS} required />
+                      <span className="block text-xs text-gray-500">只对之后开始的赛事轮次生效，允许 0 至 60 秒。</span>
+                    </label>
+                    <label className="text-sm text-gray-700">普通建队最低平台积分（分）
+                      <input type="number" min="0" max="2147483647" step="1" value={siteConfig.team_creation_min_platform_score} onChange={(e) => setSiteConfig((prev) => ({ ...prev, team_creation_min_platform_score: e.target.value === '' ? '' : Number(e.target.value) }))} className={INPUT_CLASS} required />
+                      <span className="block text-xs text-gray-500">保存后对后续新建战队生效。</span>
+                    </label>
                   </div>
                   <button type="submit" disabled={configSaving} className="btn-primary w-fit">{configSaving ? '保存中...' : '保存站点配置'}</button>
                 </>

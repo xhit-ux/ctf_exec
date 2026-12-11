@@ -59,6 +59,7 @@ DROP TABLE IF EXISTS user_follows;
 DROP TABLE IF EXISTS team_members;
 DROP TABLE IF EXISTS teams;
 DROP TABLE IF EXISTS email_change_notices;
+DROP TABLE IF EXISTS site_settings;
 DROP TABLE IF EXISTS users;
 
 SET FOREIGN_KEY_CHECKS = 1;
@@ -811,6 +812,19 @@ CREATE TABLE user_activity_logs (
 CREATE INDEX idx_ual_action_time ON user_activity_logs(action_type, created_at);
 CREATE INDEX idx_ual_user        ON user_activity_logs(user_id);
 CREATE INDEX idx_ual_user_time   ON user_activity_logs(user_id, created_at DESC);
+
+CREATE TABLE site_settings (
+    config_key   VARCHAR(64) NOT NULL PRIMARY KEY,
+    config_value TEXT        NOT NULL,
+    updated_by   CHAR(36),
+    updated_at   DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+INSERT INTO site_settings (config_key, config_value) VALUES
+    ('site_config_version', '1'),
+    ('contest_submission_grace_seconds', '30'),
+    ('team_creation_min_platform_score', '1000');
 
 -- ==========================================================
 -- 16. Role Change Logs (Structured Audit)

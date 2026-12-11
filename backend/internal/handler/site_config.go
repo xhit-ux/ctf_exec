@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -60,6 +61,14 @@ func (h *SiteConfigHandler) UpdateSiteConfigGin(c *gin.Context) {
 		writeBadRequest(c, "default_contest_visibility 仅支持 public/invite_only/private")
 		return
 	}
+	if req.ContestSubmissionGraceSeconds.Present && (req.ContestSubmissionGraceSeconds.Value < 0 || req.ContestSubmissionGraceSeconds.Value > 60) {
+		writeBadRequest(c, "contest_submission_grace_seconds 必须为 0 至 60 的整数")
+		return
+	}
+	if req.TeamCreationMinPlatformScore.Present && (req.TeamCreationMinPlatformScore.Value < 0 || req.TeamCreationMinPlatformScore.Value > math.MaxInt32) {
+		writeBadRequest(c, "team_creation_min_platform_score 必须为 0 至 2147483647 的整数")
+		return
+	}
 	cfg := models.SiteConfig{
 		SiteName:                  req.SiteName,
 		SiteNotice:                req.SiteNotice,
@@ -67,7 +76,7 @@ func (h *SiteConfigHandler) UpdateSiteConfigGin(c *gin.Context) {
 		EmailVerificationRequired: *req.EmailVerificationRequired,
 		DefaultContestVisibility:  visibility,
 	}
-	if err := h.repo.UpdateSiteConfig(claims.UserID, cfg, realClientIP(c)); err != nil {
+	if err := h.repo.UpdateSiteConfig(claims.UserID, cfg, req, realClientIP(c)); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
