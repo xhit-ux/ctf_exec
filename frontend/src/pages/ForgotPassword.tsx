@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { apiUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
+import { publicConfig } from '../utils/runtimeConfig'
 import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
 import { PASSWORD_POLICY_HINT, validatePasswordStrength } from '../utils/passwordPolicy'
 import TurnstileWidget from '../components/auth/TurnstileWidget'
@@ -57,7 +58,7 @@ export default function ForgotPassword() {
   /** 防止 Turnstile 回调 / StrictMode 触发重复 POST，导致 timeout-or-duplicate */
   const sendCodeInFlightRef = useRef(false)
 
-  const turnstileSiteKey = (import.meta.env.VITE_TURNSTILE_SITE_KEY || '').trim()
+  const turnstileSiteKey = publicConfig('VITE_TURNSTILE_SITE_KEY')
   const botProtectionEnabled = hints?.bot_protection_enabled === true
   const sendNeedsTurnstile = botProtectionEnabled
   const turnstileMisconfigured = sendNeedsTurnstile && !turnstileSiteKey

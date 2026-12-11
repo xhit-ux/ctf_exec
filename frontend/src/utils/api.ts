@@ -1,7 +1,9 @@
-const rawApiBaseUrl = (import.meta.env.VITE_API_BASE_URL || '').trim()
-const rawServerHost = (import.meta.env.VITE_SERVER_HOST || '').trim()
-const rawServerPort = (import.meta.env.VITE_SERVER_PORT || '').trim()
-const rawApiProtocol = (import.meta.env.VITE_API_PROTOCOL || 'http').trim()
+import { publicConfig } from './runtimeConfig'
+
+const rawApiBaseUrl = publicConfig('VITE_API_BASE_URL')
+const rawServerHost = publicConfig('VITE_SERVER_HOST')
+const rawServerPort = publicConfig('VITE_SERVER_PORT')
+const rawApiProtocol = publicConfig('VITE_API_PROTOCOL') || 'http'
 
 function resolveApiBaseUrl(): string {
   if (rawApiBaseUrl) {

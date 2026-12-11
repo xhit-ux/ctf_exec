@@ -5,7 +5,7 @@ workflow:
 
 stages:
   - lint
-  - deploy
+  - release
 
 lint:prepare:
   stage: lint
@@ -25,13 +25,25 @@ lint:
         job: lint:prepare
     strategy: mirror
 
-deploy:
-  stage: deploy
-  rules:
+image:build:
+  stage: release
+  rules: &manual_release
     - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
       when: manual
       allow_failure: true
   resource_group: ctf-exec-deploy
   trigger:
-    include: ci/deploy.yml
+    include: ci/build-images.yml
     strategy: mirror
+
+image:deploy:
+  stage: release
+  rules: *manual_release
+  tags: [ctf-exec-cd]
+  resource_group: ctf-exec-deploy
+  dependencies: []
+  variables:
+    GIT_STRATEGY: empty
+  environment: production
+  script:
+    - '"${CTF_DEPLOY_SCRIPT:?}" "$CI_COMMIT_SHA"'
