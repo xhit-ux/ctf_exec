@@ -62,9 +62,15 @@ def patch(component, mounts, settings):
     return command
 
 
+deployment = json.loads(subprocess.check_output([*kubectl, 'get', 'deployment', 'ctf-exec-backend', '-o', 'json']))
+backend_container = next(container for container in deployment['spec']['template']['spec']['containers']
+                         if container['name'] == 'backend')
+env_from = [source for source in backend_container.get('envFrom', [])
+            if source.get('configMapRef', {}).get('name') != configmap['metadata']['name']]
+
 backend_patch = patch('backend', [('backend-runtime', backend, '/etc/ctf-exec/backend')], {
     'env': [{'name': 'CTF_ENV_FILE', 'value': '/etc/ctf-exec/backend/.env'}],
-    'envFrom': [{'$patch': 'replace'}, {'secretRef': {'name': 'ctf-exec-secrets'}}],
+    'envFrom': env_from,
 })
 frontend_patch = patch('frontend', [('nginx-runtime', nginx, '/etc/nginx/conf.d'),
                                      ('frontend-runtime', public, '/etc/ctf-exec/frontend')], {})
