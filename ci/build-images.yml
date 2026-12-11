@@ -1,4 +1,4 @@
-stages: [build, rollout]
+stages: [build]
 
 default:
   tags: [ctf-exec-ci]
@@ -39,7 +39,12 @@ default:
         "$@" \
         --registry-certificate "$CTF_REGISTRY=$CTF_REGISTRY_CA" \
         --label "org.opencontainers.image.revision=$CI_COMMIT_SHA" \
+        --digest-file "$CI_PROJECT_DIR/$SERVICE.digest" \
         --destination "$repo:$CI_COMMIT_SHA"
+      printf '提交 %s，镜像 %s@%s\n' "$CI_COMMIT_SHA" "$repo" "$(cat "$SERVICE.digest")"
+  artifacts:
+    paths:
+      - $SERVICE.digest
 
 build:backend:
   extends: .publish
@@ -54,13 +59,3 @@ build:frontend:
     SERVICE: frontend
     BUILD_IMAGE: ci-node
     RUNTIME_IMAGE: nginx:stable-alpine
-
-rollout:
-  stage: rollout
-  tags: [ctf-exec-cd]
-  needs: ['build:backend', 'build:frontend']
-  variables:
-    GIT_STRATEGY: empty
-  environment: production
-  script:
-    - '"${CTF_DEPLOY_SCRIPT:?}" "$CI_COMMIT_SHA"'

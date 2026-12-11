@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react'
 import { useTheme } from '../../context/ThemeContext'
+import { publicConfig } from '../../utils/runtimeConfig'
 
 type TurnstileWidgetProps = {
   siteKey: string
@@ -29,7 +30,7 @@ declare global {
 
 const SCRIPT_ID = 'cf-turnstile-script'
 const DEFAULT_SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit'
-const SCRIPT_SRC = (import.meta.env.VITE_TURNSTILE_SCRIPT_URL || DEFAULT_SCRIPT_SRC).trim()
+const SCRIPT_SRC = publicConfig('VITE_TURNSTILE_SCRIPT_URL') || DEFAULT_SCRIPT_SRC
 
 function loadTurnstileScript(): Promise<void> {
   const existing = document.getElementById(SCRIPT_ID) as HTMLScriptElement | null

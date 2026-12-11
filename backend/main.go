@@ -117,7 +117,9 @@ func main() {
 		if initErr := minioClient.EnsureBuckets(context.Background()); initErr != nil {
 			utils.LogFatal("MinIO 桶初始化失败: %v", initErr)
 		}
-		utils.LogSuccess("MinIO 连接成功，桶已就绪")
+		utils.LogSuccess("附件存储使用 MinIO，服务 %s，桶已就绪", cfg.MinIO.Endpoint)
+	} else {
+		utils.LogInfo("附件存储使用文件目录 %s", cfg.Upload.StaticPath)
 	}
 
 	// RabbitMQ 客户端

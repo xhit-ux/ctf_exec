@@ -68,8 +68,9 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		_, err := db.ExecContext(t.Context(), ddl)
 		must(err)
 	}
-	_, err = db.ExecContext(t.Context(), `INSERT INTO site_settings (config_key, config_value)
-		VALUES ('site_name', '升级前站点')`)
+	seed, err := os.ReadFile("../../../ci/ops/data/test-seed.sql")
+	must(err)
+	_, err = db.ExecContext(t.Context(), string(seed))
 	must(err)
 	migration, err := os.ReadFile("../../../db/migrations/20261211_01_contest_site_rules.sql")
 	must(err)
@@ -78,7 +79,7 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	must(migrationdb.ApplyMigrations(t.Context(), db, files))
 	var retainedSiteName string
 	must(db.QueryRowContext(t.Context(), `SELECT config_value FROM site_settings WHERE config_key='site_name'`).Scan(&retainedSiteName))
-	if retainedSiteName != "升级前站点" {
+	if retainedSiteName != "CTF Exec 内网测试" {
 		t.Fatalf("升级修改了已有站点名称 %q", retainedSiteName)
 	}
 	cache := redis.NewClient(&redis.Options{Addr: redisAddress})
@@ -142,6 +143,17 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		must(json.Unmarshal(request(http.MethodGet, path, root, "", http.StatusOK), &result))
 		return result
 	}
+	seeded := get()
+	if seeded.SiteName != "CTF Exec 内网测试" || !seeded.RegistrationEnabled || seeded.EmailVerificationRequired {
+		t.Fatalf("测试环境 seed 生效值有误 %+v", seeded)
+	}
+	var seededHints models.RegistrationHints
+	must(json.Unmarshal(request(http.MethodGet, "/api/auth/registration-hints", "", "", http.StatusOK), &seededHints))
+	if !seededHints.RegistrationEnabled || seededHints.EmailVerificationRequired {
+		t.Fatalf("公开注册配置与 seed 不一致 %+v", seededHints)
+	}
+	t.Log("测试环境 seed 已写入独立 MySQL，并由注册提示 API 读取")
+
 	const closed = `{"site_name":"独立验收站点","site_notice":"","registration_enabled":false,"email_verification_required":true,"default_contest_visibility":"private"}`
 	request(http.MethodGet, path, "", "", http.StatusUnauthorized)
 	for _, token := range []string{siteAdmin, user} {

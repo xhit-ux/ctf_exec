@@ -318,7 +318,7 @@ func (r *TeamRepository) RefreshGlobalTeamLeaderboardSnapshot(snapshotAt time.Ti
 		)
 		SELECT
 			'team' AS board_type,
-			ranked.rank_num,
+			ROW_NUMBER() OVER (ORDER BY ranked.avg_score DESC, ranked.total_score DESC, ranked.id ASC),
 			ranked.id,
 			ranked.name,
 			NULL,
@@ -336,15 +336,12 @@ func (r *TeamRepository) RefreshGlobalTeamLeaderboardSnapshot(snapshotAt time.Ti
 				t.name,
 				IFNULL(SUM(u.score), 0) AS total_score,
 				IFNULL(AVG(u.score), 0) AS avg_score,
-				COUNT(u.id) AS member_count,
-				(@rn := @rn + 1) AS rank_num
+				COUNT(u.id) AS member_count
 			FROM teams t
 			JOIN team_members tm ON t.id = tm.team_id
 			JOIN users u ON tm.user_id = u.id AND u.is_active = 1
-			JOIN (SELECT @rn := 0) r
 			WHERE t.dissolved_at IS NULL
 			GROUP BY t.id, t.name
-			ORDER BY avg_score DESC, total_score DESC, t.id ASC
 		) ranked
 	`
 

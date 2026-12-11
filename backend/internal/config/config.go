@@ -275,9 +275,16 @@ var (
 // LoadConfig 从环境变量加载配置
 func LoadConfig() (*Config, error) {
 	loadConfigOnce.Do(func() {
-		for _, path := range []string{".env", "../.env"} {
-			if err := godotenv.Load(path); err == nil {
-				break
+		if path := strings.TrimSpace(os.Getenv("CTF_ENV_FILE")); path != "" {
+			if err := godotenv.Load(path); err != nil {
+				loadConfigErr = fmt.Errorf("无法读取 CTF_ENV_FILE 指定的配置文件 %q", path)
+				return
+			}
+		} else {
+			for _, path := range []string{".env", "../.env"} {
+				if err := godotenv.Load(path); err == nil {
+					break
+				}
 			}
 		}
 

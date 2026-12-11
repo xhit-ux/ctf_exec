@@ -1,0 +1,45 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+spec:
+  selector: {app: ctf-exec-rabbitmq}
+  ports: [{name: amqp, port: 5672}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+spec:
+  serviceName: rabbitmq
+  selector:
+    matchLabels: {app: ctf-exec-rabbitmq}
+  template:
+    metadata:
+      labels: {app: ctf-exec-rabbitmq}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: [{name: ctf-exec-image-pull}]
+      containers:
+        - name: rabbitmq
+          image: rabbitmq:4.2-alpine
+          ports: [{name: amqp, containerPort: 5672}]
+          env:
+            - name: RABBITMQ_DEFAULT_USER
+              valueFrom: {configMapKeyRef: {name: ctf-exec-config, key: RABBITMQ_USER}}
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom: {secretKeyRef: {name: ctf-exec-secrets, key: RABBITMQ_PASSWORD}}
+            - name: RABBITMQ_DEFAULT_VHOST
+              valueFrom: {configMapKeyRef: {name: ctf-exec-config, key: RABBITMQ_VHOST}}
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: '1', memory: 768Mi}
+          readinessProbe:
+            tcpSocket: {port: amqp}
+          volumeMounts: [{name: data, mountPath: /var/lib/rabbitmq}]
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 10Gi}
