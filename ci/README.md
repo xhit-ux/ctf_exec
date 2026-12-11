@@ -1,8 +1,10 @@
 # GitLab CI/CD
 
+部署环境配置与验收见[生产部署](../docs/生产部署.md)和[内网配置挂载](ops/README.md)。
+
 合并请求和默认分支按提交运行 lint 和测试。后端执行差异检查、变更 Go 文件的 `gofmt` 检查、`go vet` 和增量 `golangci-lint`，前端执行 ESLint、类型检查和生产构建。GitLab 收集代码质量、JUnit、Go JSON 日志和语句覆盖率文件。
 
-受保护的默认分支通过 lint 后，流水线提供两个独立的手动作业。
+受保护的默认分支通过 lint 和测试后，流水线提供两个独立的手动作业。
 
 1. 点击 `image:build`。构建 Runner 使用服务器维护的 `ctf-exec/publisher:1`，从同一提交构建两份镜像，分别推送到 `$CTF_REGISTRY/ctf-exec/backend:$CI_COMMIT_SHA` 和 `$CTF_REGISTRY/ctf-exec/frontend:$CI_COMMIT_SHA`。构建日志和产物记录镜像摘要，`image:deploy` 继续等待手动触发。
 2. 两份镜像已推送后，点击同一提交流水线上的 `image:deploy`。CD Runner 用完整的 `CI_COMMIT_SHA` 调用受保护的 production 变量 `CTF_DEPLOY_SCRIPT` 指定的脚本。脚本从镜像仓库读取两份摘要，任一查询失败便在修改 Deployment 前终止。
