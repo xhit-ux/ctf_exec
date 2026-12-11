@@ -7,6 +7,7 @@
 //   - 支持注册 message handler 接收后端推送的业务事件（如 task_status）。
 
 import { apiUrl } from './api'
+import { publicConfig } from './runtimeConfig'
 
 type ConnectState = 'idle' | 'connecting' | 'open' | 'closed'
 
@@ -158,10 +159,6 @@ class WSHeartbeat {
   }
 }
 
-const debugFlag = (() => {
-  if (typeof import.meta === 'undefined') return false
-  // @ts-ignore
-  return Boolean(import.meta.env?.VITE_WS_DEBUG)
-})()
+const debugFlag = publicConfig('VITE_WS_DEBUG').toLowerCase() === 'true'
 
 export const wsHeartbeat = new WSHeartbeat({ debug: debugFlag })

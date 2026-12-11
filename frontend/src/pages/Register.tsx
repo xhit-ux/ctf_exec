@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import { apiUrl } from '../utils/api'
 import { apiFetch, setAuthTokens } from '../utils/authClient'
+import { publicConfig } from '../utils/runtimeConfig'
 import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
 import { PASSWORD_POLICY_HINT, validatePasswordStrength } from '../utils/passwordPolicy'
 import TurnstileWidget from '../components/auth/TurnstileWidget'
@@ -58,7 +59,7 @@ export default function Register() {
 
   const navigate = useNavigate()
   const { login } = useAuth()
-  const turnstileSiteKey = (import.meta.env.VITE_TURNSTILE_SITE_KEY || '').trim()
+  const turnstileSiteKey = publicConfig('VITE_TURNSTILE_SITE_KEY')
 
   const registrationEnabled = hints?.registration_enabled !== false
   const emailVerificationRequired = hints?.email_verification_required === true
