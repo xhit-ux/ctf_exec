@@ -56,6 +56,7 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		}
 	}()
 	dsn.DBName = schema
+	dsn.MultiStatements = true
 	db, err := sql.Open("mysql", dsn.FormatDSN())
 	must(err)
 	defer db.Close()
@@ -65,6 +66,10 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		_, err := db.ExecContext(t.Context(), ddl)
 		must(err)
 	}
+	seed, err := os.ReadFile("../../../ci/ops/data/test-seed.sql")
+	must(err)
+	_, err = db.ExecContext(t.Context(), string(seed))
+	must(err)
 	cache := redis.NewClient(&redis.Options{Addr: redisAddress})
 	defer cache.Close()
 	users := repository.NewUserRepository(db)
@@ -126,6 +131,17 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		must(json.Unmarshal(request(http.MethodGet, path, root, "", http.StatusOK), &result))
 		return result
 	}
+	seeded := get()
+	if seeded.SiteName != "CTF Exec 内网测试" || !seeded.RegistrationEnabled || seeded.EmailVerificationRequired {
+		t.Fatalf("测试环境 seed 生效值有误 %+v", seeded)
+	}
+	var seededHints models.RegistrationHints
+	must(json.Unmarshal(request(http.MethodGet, "/api/auth/registration-hints", "", "", http.StatusOK), &seededHints))
+	if !seededHints.RegistrationEnabled || seededHints.EmailVerificationRequired {
+		t.Fatalf("公开注册配置与 seed 不一致 %+v", seededHints)
+	}
+	t.Log("测试环境 seed 已写入独立 MySQL，并由注册提示 API 读取")
+
 	const closed = `{"site_name":"独立验收站点","site_notice":"","registration_enabled":false,"email_verification_required":true,"default_contest_visibility":"private"}`
 	request(http.MethodGet, path, "", "", http.StatusUnauthorized)
 	for _, token := range []string{siteAdmin, user} {
