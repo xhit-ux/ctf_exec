@@ -144,6 +144,14 @@ try:
         env['CTF_TEST_REDIS'] = redis
         env['CTF_TEST_RABBITMQ'] = rabbitmq
     status = run_tests()
+    if status == 0:
+        coverage = subprocess.check_output(
+            ['go', 'tool', 'cover', '-func', str(report_dir / (suite_name + '.cover'))],
+            cwd=root / 'backend', env=env, encoding='utf-8'
+        )
+        (report_dir / f'{suite_name}-coverage.txt').write_text(coverage, encoding='utf-8')
+        total = coverage.strip().splitlines()[-1].split()[-1]
+        log('INFO', f'语句覆盖率 ({suite_name}): {total}')
 except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
     status = 1
     log('ERROR', str(error))

@@ -5,17 +5,37 @@ linters:
   default: none
   enable:
     - bodyclose
+    - dupl
     - errcheck
+    - forbidigo
+    - funlen
+    - gocyclo
     - gosec
     - ineffassign
     - sqlclosecheck
     - staticcheck
     - unused
+  settings:
+    dupl:
+      threshold: 150
+    funlen:
+      lines: 80
+      statements: 60
+    gocyclo:
+      min-complexity: 15
+    forbidigo:
+      forbid:
+        - pattern: '^errors\.New$'
+          msg: '业务错误使用 apperr 定义的类型。'
+        - pattern: '^c\.AbortWithError$'
+          msg: '通过 apierror.Write 返回错误，再终止请求。'
   exclusions:
     generated: strict
     rules:
       - path: _test\.go$
-        linters: [gosec]
+        linters: [dupl, forbidigo, funlen, gocyclo, gosec]
+      - path-except: '(^|/)internal/(handler|service)/'
+        linters: [forbidigo]
 output:
   formats:
     text:

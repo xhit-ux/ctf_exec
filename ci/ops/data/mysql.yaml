@@ -1,0 +1,57 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: mysql
+spec:
+  selector: {app: ctf-exec-mysql}
+  ports: [{name: mysql, port: 3306}]
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mysql
+spec:
+  serviceName: mysql
+  selector:
+    matchLabels: {app: ctf-exec-mysql}
+  template:
+    metadata:
+      labels: {app: ctf-exec-mysql}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: [{name: ctf-exec-image-pull}]
+      containers:
+        - name: mysql
+          image: mysql:8.0
+          ports: [{name: mysql, containerPort: 3306}]
+          env:
+            - name: MYSQL_DATABASE
+              valueFrom: {configMapKeyRef: {name: ctf-exec-config, key: DB_NAME}}
+            - name: MYSQL_USER
+              valueFrom: {configMapKeyRef: {name: ctf-exec-config, key: DB_USER}}
+            - name: MYSQL_PASSWORD
+              valueFrom: {secretKeyRef: {name: ctf-exec-secrets, key: DB_PASSWORD}}
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom: {secretKeyRef: {name: ctf-exec-mysql-root, key: MYSQL_ROOT_PASSWORD}}
+          resources:
+            requests: {cpu: 150m, memory: 512Mi}
+            limits: {cpu: '2', memory: 2Gi}
+          startupProbe:
+            exec:
+              command: [sh, -ec, 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -h 127.0.0.1 -u "$MYSQL_USER" "$MYSQL_DATABASE" -e "SELECT 1 FROM users LIMIT 1"']
+            periodSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            tcpSocket: {port: mysql}
+          volumeMounts:
+            - {name: data, mountPath: /var/lib/mysql}
+            - {name: schema, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
+      volumes:
+        - name: schema
+          configMap: {name: ctf-exec-mysql-schema}
+  volumeClaimTemplates:
+    - metadata: {name: data}
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests: {storage: 20Gi}

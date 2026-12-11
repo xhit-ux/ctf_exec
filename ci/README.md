@@ -1,6 +1,6 @@
 # GitLab CI/CD
 
-部署环境配置与验收见[生产部署](../docs/生产部署.md)和[内网配置挂载](ops/README.md)。
+部署工具和配置选项见[生产部署](../docs/生产部署.md)和[Kubernetes 部署工具](ops/README.md)。
 
 合并请求和默认分支按提交运行 lint 和测试。后端执行差异检查、变更 Go 文件的 `gofmt` 检查、`go vet` 和增量 `golangci-lint`，前端执行 ESLint、类型检查和生产构建。GitLab 收集代码质量、JUnit、Go JSON 日志和语句覆盖率文件。
 
