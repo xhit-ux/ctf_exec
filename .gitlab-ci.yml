@@ -41,6 +41,7 @@ image:deploy:
   rules: *manual_release
   tags: [ctf-exec-cd]
   resource_group: ctf-exec-deploy
+  dependencies: []
   variables:
     GIT_STRATEGY: empty
   environment: production
