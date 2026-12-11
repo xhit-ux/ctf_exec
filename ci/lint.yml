@@ -1,4 +1,4 @@
-stages: [lint]
+stages: [lint, test]
 
 default:
   tags: [ctf-exec-ci]
@@ -12,6 +12,11 @@ lint:backend:
     GIT_DEPTH: "0"
   script:
     - sh ci/lint-go.sh
+  artifacts:
+    when: always
+    expire_in: 7 days
+    reports:
+      codequality: ci-reports/code-quality.json
 
 lint:frontend:
   stage: lint
@@ -21,6 +26,60 @@ lint:frontend:
     - |
       set -eu
       started_at=$(date +%s)
-      printf '提交 %s，使用 ci/eslint.config.cjs 检查 frontend/src。\n' "$CI_COMMIT_SHA"
+      trap 'status=$?; if [ "$status" -ne 0 ]; then printf "[ERROR] 前端检查失败，退出码 %s，耗时 %s 秒。\n" "$status" "$(($(date +%s) - started_at))" >&2; fi' EXIT
+      printf '[INFO] 提交 %s，使用 ci/eslint.config.cjs 检查 frontend/src。\n' "$CI_COMMIT_SHA"
       /opt/ci-lint/node_modules/.bin/eslint --config ci/eslint.config.cjs frontend/src
-      printf '前端检查通过，耗时 %s 秒。\n' "$(($(date +%s) - started_at))"
+      cd frontend
+      npm ci --offline --no-audit
+      ./node_modules/.bin/tsc --noEmit
+      npm run build
+      printf '[OK] 前端检查通过，耗时 %s 秒。\n' "$(($(date +%s) - started_at))"
+
+test:unit:
+  stage: test
+  image: $CTF_GO_IMAGE
+  rules: *lint_rules
+  timeout: 25m
+  script:
+    - python3 ci/integration/run.py --unit
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [ci-reports/]
+    reports:
+      junit: ci-reports/unit.xml
+
+test:integration:
+  stage: test
+  image: $CTF_GO_IMAGE
+  rules: *lint_rules
+  timeout: 30m
+  variables:
+    FF_NETWORK_PER_BUILD: "true"
+    CTF_TEST_DB_PASSWORD: ctf-ci-mysql
+    CTF_TEST_MQ_PASSWORD: ctf-ci-rabbitmq
+  services:
+    - name: $CTF_TEST_MYSQL_IMAGE
+      alias: mysql-ci
+      variables:
+        MYSQL_ROOT_PASSWORD: ctf-ci-mysql
+        MYSQL_ROOT_HOST: "%"
+        HEALTHCHECK_TCP_PORT: "3306"
+    - name: $CTF_TEST_REDIS_IMAGE
+      alias: redis-ci
+      variables:
+        HEALTHCHECK_TCP_PORT: "6379"
+    - name: $CTF_TEST_RABBITMQ_IMAGE
+      alias: rabbitmq-ci
+      variables:
+        RABBITMQ_DEFAULT_USER: ctf_test
+        RABBITMQ_DEFAULT_PASS: ctf-ci-rabbitmq
+        HEALTHCHECK_TCP_PORT: "5672"
+  script:
+    - python3 ci/integration/run.py --gitlab
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths: [ci-reports/]
+    reports:
+      junit: ci-reports/integration.xml

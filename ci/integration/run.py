@@ -1,7 +1,10 @@
+import json
 import os
 import secrets
 import subprocess
 import sys
+import time
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -12,10 +15,22 @@ compose = ['docker', 'compose', '--project-name', stack,
 env = os.environ.copy()
 env['CTF_TEST_DB_PASSWORD'] = secrets.token_hex(24)
 env['CTF_TEST_MQ_PASSWORD'] = secrets.token_hex(24)
-workspace_tmp = root / '.cache' / 'integration' / stack
-workspace_tmp.mkdir(parents=True)
+report_dir = root / ('ci-reports' if os.environ.get('CI') == 'true' else f'.cache/integration/{stack}')
+report_dir.mkdir(parents=True, exist_ok=True)
+workspace_tmp = report_dir / 'work'
+workspace_tmp.mkdir()
 for key in ('GOTMPDIR', 'TMPDIR', 'TMP', 'TEMP'):
     env[key] = str(workspace_tmp)
+gitlab = sys.argv[1:2] == ['--gitlab']
+unit = sys.argv[1:2] == ['--unit']
+arguments = sys.argv[2:] if gitlab or unit else sys.argv[1:]
+suite_name = 'unit' if unit else 'integration'
+started = time.monotonic()
+suite = ET.Element('testsuite', name=suite_name)
+
+
+def log(level, message):
+    print(f'[{level}] [{suite_name}] {message}', file=sys.stderr if level == 'ERROR' else sys.stdout, flush=True)
 
 
 def address(service, port):
@@ -26,16 +41,123 @@ def address(service, port):
     return output
 
 
+def configure_gitlab_services():
+    env['CTF_TEST_DB_PASSWORD'] = os.environ['CTF_TEST_DB_PASSWORD']
+    env['CTF_TEST_MQ_PASSWORD'] = os.environ['CTF_TEST_MQ_PASSWORD']
+    env['MYSQL_PWD'] = env['CTF_TEST_DB_PASSWORD']
+    mysql = ['mariadb', '--skip-ssl', '--protocol=tcp', '--host=mysql-ci', '--user=root', '--connect-timeout=3']
+    log('INFO', '等待 mysql-ci:3306 接受连接。')
+    until = time.monotonic() + 120
+    while True:
+        probe = subprocess.run([*mysql, '-e', 'SELECT 1'], env=env, capture_output=True, text=True)
+        if probe.returncode == 0:
+            break
+        if time.monotonic() >= until:
+            (report_dir / 'mysql-ready.log').write_text(probe.stderr, encoding='utf-8')
+            raise RuntimeError('MySQL 等待超时，检查 mysql-ready.log。')
+        time.sleep(2)
+    log('INFO', '导入 db/final.sql。Redis 与 RabbitMQ 通过作业网络访问。')
+    with (root / 'db' / 'final.sql').open('rb') as schema:
+        subprocess.run(mysql, env=env, stdin=schema, check=True)
+    del env['MYSQL_PWD']
+    return 'mysql-ci:3306', 'redis-ci:6379', 'rabbitmq-ci:5672'
+
+
+def case(package, name, elapsed):
+    return ET.SubElement(suite, 'testcase', classname=package, name=name, time=str(elapsed))
+
+
+def run_tests():
+    flags = [] if unit else ['-tags=integration']
+    selection = arguments or ['./...']
+    command = ['go', 'test', '-json', '-count=1', f'-coverprofile={report_dir / (suite_name + ".cover")}',
+               *flags, *selection]
+    log('INFO', '开始执行 Go 测试，逐包输出状态。')
+    cases = {}
+    with (report_dir / f'{suite_name}.jsonl').open('w', encoding='utf-8') as trace:
+        with subprocess.Popen(command, env=env, cwd=root / 'backend', stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace') as process:
+            for line in process.stdout:
+                for key in ('CTF_TEST_DB_PASSWORD', 'CTF_TEST_MQ_PASSWORD'):
+                    line = line.replace(env[key], '[REDACTED]')
+                trace.write(line)
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    print(line, end='', flush=True)
+                    continue
+                package = event.get('Package') or event.get('ImportPath', 'go test')
+                name = event.get('Test')
+                action = event.get('Action')
+                elapsed = event.get('Elapsed', 0)
+                if action in ('start', 'run'):
+                    log('INFO', f'{package} {name or "开始检查"}')
+                if action in ('output', 'build-output'):
+                    print(event['Output'], end='', flush=True)
+                if name and action in ('pass', 'fail', 'skip'):
+                    row = case(package, name, elapsed)
+                    cases.setdefault(package, []).append(row)
+                    if action == 'skip':
+                        ET.SubElement(row, 'skipped')
+                    if action == 'fail':
+                        ET.SubElement(row, 'failure', message='用例失败，见 Go 测试日志。')
+                if not name and action in ('pass', 'fail', 'skip', 'build-fail'):
+                    log('ERROR' if action in ('fail', 'build-fail') else 'INFO', f'{package} {action} {elapsed:.2f} 秒')
+                    if action in ('fail', 'build-fail') and not any(row.find('failure') is not None for row in cases.get(package, [])):
+                        ET.SubElement(case(package, '包执行', elapsed), 'failure', message='包执行失败，见 Go 测试日志。')
+            return process.wait()
+
+
+status = 0
 try:
-    subprocess.run([*compose, 'up', '--detach', '--wait', '--wait-timeout', '150'], env=env, cwd=root, check=True)
-    mysql = address('mysql', 3306)
-    env['CTF_TEST_MYSQL'] = f"root:{env['CTF_TEST_DB_PASSWORD']}@tcp({mysql})/ctf_exec?parseTime=true"
-    env['CTF_TEAM_TEST_MYSQL'] = env['CTF_TEST_MYSQL']
-    env['CTF_TEST_REDIS'] = address('redis', 6379)
-    env['CTF_TEST_RABBITMQ'] = address('rabbitmq', 5672)
-    arguments = sys.argv[1:] or ['./...']
-    subprocess.run(['go', 'test', '-tags=integration', '-count=1', *arguments],
-                   env=env, cwd=root / 'backend', check=True)
+    if not unit:
+        if gitlab:
+            mysql, redis, rabbitmq = configure_gitlab_services()
+        else:
+            log('INFO', '启动独立的 MySQL、Redis 和 RabbitMQ。')
+            subprocess.run([*compose, 'up', '--detach', '--wait', '--wait-timeout', '150'], env=env, cwd=root, check=True)
+            mysql, redis, rabbitmq = address('mysql', 3306), address('redis', 6379), address('rabbitmq', 5672)
+        env['CTF_TEST_MYSQL'] = f"root:{env['CTF_TEST_DB_PASSWORD']}@tcp({mysql})/ctf_exec?parseTime=true"
+        env['CTF_TEAM_TEST_MYSQL'] = env['CTF_TEST_MYSQL']
+        env['CTF_TEST_REDIS'] = redis
+        env['CTF_TEST_RABBITMQ'] = rabbitmq
+    status = run_tests()
+except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+    status = 1
+    log('ERROR', str(error))
+    ET.SubElement(case(suite_name, '测试环境准备', time.monotonic() - started), 'error', message=str(error))
 finally:
-    subprocess.run([*compose, 'down', '--volumes'], env=env, cwd=root, check=True)
+    if not gitlab and not unit:
+        try:
+            if status:
+                log('WARN', '采集服务状态和日志。')
+                with (report_dir / 'compose.log').open('w', encoding='utf-8') as diagnostics:
+                    for args in (['ps', '--all'], ['logs', '--no-color', '--tail', '100']):
+                        result = subprocess.run([*compose, *args], env=env, cwd=root, capture_output=True, text=True, encoding='utf-8', errors='replace')
+                        output = result.stdout + result.stderr
+                        for key in ('CTF_TEST_DB_PASSWORD', 'CTF_TEST_MQ_PASSWORD'):
+                            output = output.replace(env[key], '[REDACTED]')
+                        diagnostics.write(output)
+        except OSError as error:
+            log('WARN', f'无法采集服务诊断：{error}')
+        finally:
+            try:
+                cleanup = subprocess.run([*compose, 'down', '--volumes'], env=env, cwd=root, check=False)
+                if cleanup.returncode:
+                    log('ERROR', f'清理测试环境失败，退出码 {cleanup.returncode}。')
+                    ET.SubElement(case(suite_name, '测试环境清理', 0), 'error', message='清理命令失败。')
+                    status = status or cleanup.returncode
+            except OSError as error:
+                log('ERROR', str(error))
+                ET.SubElement(case(suite_name, '测试环境清理', 0), 'error', message=str(error))
+                status = status or 1
+    elapsed = time.monotonic() - started
+    suite.set('tests', str(len(suite)))
+    suite.set('failures', str(len(suite.findall('./testcase/failure'))))
+    suite.set('errors', str(len(suite.findall('./testcase/error'))))
+    suite.set('skipped', str(len(suite.findall('./testcase/skipped'))))
+    suite.set('time', f'{elapsed:.2f}')
+    ET.ElementTree(suite).write(report_dir / f'{suite_name}.xml', encoding='utf-8', xml_declaration=True)
     workspace_tmp.rmdir()
+    log('ERROR' if status else 'OK', f'退出码 {status}，耗时 {elapsed:.2f} 秒，JUnit 报告 {suite_name}.xml。')
+sys.exit(status)

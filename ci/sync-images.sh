@@ -16,7 +16,16 @@ docker_image="$CTF_CI_REGISTRY/ctf-exec/docker-cli:28"
 nginx_image="$CTF_CI_REGISTRY/ctf-exec/nginx:stable-alpine"
 kaniko=ghcr.io/osscontainertools/kaniko:v1.29.2-debug
 
-docker build --platform linux/amd64 -f ci/go-tools.Dockerfile -t "$go_image" .
+lint_release=.cache/ci-tools
+lint_archive=golangci-lint-2.11.4-linux-amd64.tar.gz
+mkdir -p "$lint_release"
+if [ ! -f "$lint_release/$lint_archive" ]; then
+    curl --fail --silent --show-error --location --retry 2 \
+        "https://github.com/golangci/golangci-lint/releases/download/v2.11.4/$lint_archive" \
+        --output "$lint_release/$lint_archive.download"
+    mv -- "$lint_release/$lint_archive.download" "$lint_release/$lint_archive"
+fi
+docker build --platform linux/amd64 --build-context "lint_release=$lint_release" -f ci/go-tools.Dockerfile -t "$go_image" .
 docker build --platform linux/amd64 -f ci/node-tools.Dockerfile -t "$node_image" .
 for source in docker:28-cli nginx:stable-alpine "$kaniko" alpine:3.22; do
     docker pull --platform linux/amd64 "$source"

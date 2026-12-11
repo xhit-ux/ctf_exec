@@ -69,6 +69,7 @@ out/
 
 # Test coverage
 coverage/
+ci-reports/
 *.cover
 
 note/*
