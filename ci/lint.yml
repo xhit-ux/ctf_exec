@@ -18,4 +18,9 @@ lint:frontend:
   image: $CTF_NODE_IMAGE
   rules: *lint_rules
   script:
-    - /opt/ci-lint/node_modules/.bin/eslint --config ci/eslint.config.cjs frontend/src
+    - |
+      set -eu
+      started_at=$(date +%s)
+      printf '提交 %s，使用 ci/eslint.config.cjs 检查 frontend/src。\n' "$CI_COMMIT_SHA"
+      /opt/ci-lint/node_modules/.bin/eslint --config ci/eslint.config.cjs frontend/src
+      printf '前端检查通过，耗时 %s 秒。\n' "$(($(date +%s) - started_at))"
