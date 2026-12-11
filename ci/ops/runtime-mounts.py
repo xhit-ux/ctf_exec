@@ -12,6 +12,8 @@ parser.add_argument('--kubeconfig', type=Path)
 parser.add_argument('--namespace', default='ctf-exec')
 parser.add_argument('--directory', required=True, type=Path)
 parser.add_argument('--backend-container-directory', default='/app/backend', type=Path)
+parser.add_argument('--storage', choices=('minio', 'filesystem'))
+parser.add_argument('--minio-endpoint')
 parser.add_argument('--configmap', required=True, type=Path)
 parser.add_argument('--apply', action='store_true')
 args = parser.parse_args()
@@ -41,8 +43,13 @@ configuration.update({
     'REDIS_PORT': '6379',
     'RABBITMQ_HOST': f'rabbitmq.{args.namespace}.svc.cluster.local',
     'RABBITMQ_PORT': '5672',
-    'MINIO_ENDPOINT': f'minio.{args.namespace}.svc.cluster.local:9000',
 })
+if args.storage:
+    configuration['MINIO_ENABLED'] = 'true' if args.storage == 'minio' else 'false'
+if args.minio_endpoint:
+    configuration['MINIO_ENDPOINT'] = args.minio_endpoint
+if not configuration.get('MINIO_ENDPOINT'):
+    configuration['MINIO_ENDPOINT'] = f'minio.{args.namespace}.svc.cluster.local:9000'
 for key, value in configuration.items():
     if not re.fullmatch(r'[A-Z0-9_]+', key) or any(char in value for char in "'\r\n"):
         parser.error(f'环境变量需要人工填写：{key}')

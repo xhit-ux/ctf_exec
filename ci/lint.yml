@@ -33,8 +33,16 @@ lint:frontend:
       cd frontend
       npm ci --offline --no-audit
       ./node_modules/.bin/tsc --noEmit
+      mkdir -p ../ci-reports
+      printf '[INFO] 运行前端单元测试。\n'
+      node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination=../ci-reports/frontend.xml
       npm run build
       printf '[OK] 前端检查通过，耗时 %s 秒。\n' "$(($(date +%s) - started_at))"
+  artifacts:
+    when: always
+    expire_in: 7 days
+    reports:
+      junit: ci-reports/frontend.xml
 
 test:unit:
   stage: test
@@ -45,6 +53,7 @@ test:unit:
   timeout: 25m
   script:
     - python3 ci/integration/run.py --unit
+  coverage: '/语句覆盖率 \(unit\): ([0-9]+\.[0-9]+)%/'
   artifacts:
     when: always
     expire_in: 7 days
@@ -81,6 +90,7 @@ test:integration:
         HEALTHCHECK_TCP_PORT: "5672"
   script:
     - python3 ci/integration/run.py --gitlab
+  coverage: '/语句覆盖率 \(integration\): ([0-9]+\.[0-9]+)%/'
   artifacts:
     when: always
     expire_in: 7 days
