@@ -9,6 +9,7 @@ lint:backend:
   rules: &lint_rules
     - if: '$CI_PIPELINE_SOURCE == "parent_pipeline"'
   variables:
+    GOCACHE: /cache/ctf-exec-go
     GIT_DEPTH: "0"
   script:
     - sh ci/lint-go.sh
@@ -39,6 +40,8 @@ test:unit:
   stage: test
   image: $CTF_GO_IMAGE
   rules: *lint_rules
+  variables:
+    GOCACHE: /cache/ctf-exec-go
   timeout: 25m
   script:
     - python3 ci/integration/run.py --unit
@@ -55,6 +58,7 @@ test:integration:
   rules: *lint_rules
   timeout: 30m
   variables:
+    GOCACHE: /cache/ctf-exec-go
     FF_NETWORK_PER_BUILD: "true"
     CTF_TEST_DB_PASSWORD: ctf-ci-mysql
     CTF_TEST_MQ_PASSWORD: ctf-ci-rabbitmq

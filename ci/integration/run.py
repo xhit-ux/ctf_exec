@@ -45,7 +45,8 @@ def configure_gitlab_services():
     env['CTF_TEST_DB_PASSWORD'] = os.environ['CTF_TEST_DB_PASSWORD']
     env['CTF_TEST_MQ_PASSWORD'] = os.environ['CTF_TEST_MQ_PASSWORD']
     env['MYSQL_PWD'] = env['CTF_TEST_DB_PASSWORD']
-    mysql = ['mariadb', '--skip-ssl', '--protocol=tcp', '--host=mysql-ci', '--user=root', '--connect-timeout=3']
+    mysql = ['mariadb', '--ssl', '--disable-ssl-verify-server-cert', '--protocol=tcp',
+             '--host=mysql-ci', '--user=root', '--connect-timeout=3']
     log('INFO', '等待 mysql-ci:3306 接受连接。')
     until = time.monotonic() + 120
     while True:
@@ -53,7 +54,9 @@ def configure_gitlab_services():
         if probe.returncode == 0:
             break
         if time.monotonic() >= until:
-            (report_dir / 'mysql-ready.log').write_text(probe.stderr, encoding='utf-8')
+            diagnostic = probe.stderr.replace(env['CTF_TEST_DB_PASSWORD'], '[REDACTED]')
+            (report_dir / 'mysql-ready.log').write_text(diagnostic, encoding='utf-8')
+            log('ERROR', diagnostic.strip())
             raise RuntimeError('MySQL 等待超时，检查 mysql-ready.log。')
         time.sleep(2)
     log('INFO', '导入 db/final.sql。Redis 与 RabbitMQ 通过作业网络访问。')
@@ -72,7 +75,7 @@ def run_tests():
     selection = arguments or ['./...']
     command = ['go', 'test', '-json', '-count=1', f'-coverprofile={report_dir / (suite_name + ".cover")}',
                *flags, *selection]
-    log('INFO', '开始执行 Go 测试，逐包输出状态。')
+    log('INFO', '开始编译 Go 测试依赖，编译完成后逐包输出状态。')
     cases = {}
     with (report_dir / f'{suite_name}.jsonl').open('w', encoding='utf-8') as trace:
         with subprocess.Popen(command, env=env, cwd=root / 'backend', stdout=subprocess.PIPE,
