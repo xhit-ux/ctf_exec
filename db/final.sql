@@ -27,6 +27,9 @@ SET FOREIGN_KEY_CHECKS = 0;
 -- ----------------------------------------------------------
 -- Drop tables (dependency order: children first)
 -- ----------------------------------------------------------
+DROP TABLE IF EXISTS schema_migrations;
+DROP TABLE IF EXISTS task_event_logs;
+DROP TABLE IF EXISTS task_instances;
 DROP TABLE IF EXISTS role_change_logs;
 DROP TABLE IF EXISTS refresh_tokens;
 DROP TABLE IF EXISTS contest_admins;
