@@ -62,7 +62,7 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	db, err := sql.Open("mysql", dsn.FormatDSN())
 	must(err)
 	defer db.Close()
-	for _, table := range []string{"users", "user_activity_logs", "refresh_tokens", "site_settings", "team_creation_eligibility"} {
+	for _, table := range []string{"users", "user_activity_logs", "refresh_tokens", "site_settings", "team_creation_eligibility", "contests", "contest_admins"} {
 		var name, ddl string
 		must(shared.QueryRowContext(t.Context(), "SHOW CREATE TABLE "+table).Scan(&name, &ddl))
 		_, err := db.ExecContext(t.Context(), ddl)
@@ -113,7 +113,7 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 
 	passwordHash, err := utils.HashPassword(uuid.NewString())
 	must(err)
-	account := func(role string) string {
+	account := func(role string) (string, string) {
 		t.Helper()
 		name := "site_config_" + uuid.NewString()[:8]
 		user, err := users.CreateUser(&models.RegisterRequest{Username: name, Email: name + "@example.invalid"}, passwordHash, "127.0.0.1")
@@ -123,9 +123,17 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		token, claims, err := utils.GenerateAccessToken(user.ID, user.Username, role)
 		must(err)
 		must(sessions.CreateSession(t.Context(), claims))
-		return token
+		return token, user.ID
 	}
-	root, siteAdmin, user := account(models.RoleRoot), account(models.RoleSiteAdmin), account(models.RoleUser)
+	root, rootID := account(models.RoleRoot)
+	siteAdmin, _ := account(models.RoleSiteAdmin)
+	user, _ := account(models.RoleUser)
+	contestAdmin, adminID := account(models.RoleUser)
+	contestID := uuid.NewString()
+	_, err = db.ExecContext(t.Context(), "INSERT INTO contests (id, title) VALUES (?, '站点设置验收')", contestID)
+	must(err)
+	_, err = db.ExecContext(t.Context(), "INSERT INTO contest_admins (id, contest_id, user_id) VALUES (?, ?, ?)", uuid.NewString(), contestID, adminID)
+	must(err)
 	request := func(method, path, token, body string, expected int) []byte {
 		t.Helper()
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -159,7 +167,7 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 
 	const closed = `{"site_name":"独立验收站点","site_notice":"","registration_enabled":false,"email_verification_required":true,"default_contest_visibility":"private"}`
 	request(http.MethodGet, path, "", "", http.StatusUnauthorized)
-	for _, token := range []string{siteAdmin, user} {
+	for _, token := range []string{siteAdmin, contestAdmin, user} {
 		request(http.MethodGet, path, token, "", http.StatusForbidden)
 		request(http.MethodPut, path, token, closed, http.StatusForbidden)
 	}
@@ -182,6 +190,7 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":0.5}`,
 		strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":null}`,
 		strings.TrimSuffix(closed, "}") + `,"team_creation_min_platform_score":-1}`,
+		strings.TrimSuffix(closed, "}") + `,"team_creation_min_platform_score":1199.5}`,
 		strings.TrimSuffix(closed, "}") + `,"team_creation_min_platform_score":2147483648}`,
 		strings.TrimSuffix(closed, "}") + `,"team_creation_min_platform_score":null}`,
 	} {
@@ -208,6 +217,14 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	}
 	request(http.MethodPut, path, root, updated, http.StatusOK)
 	retained = get()
+	reopened, err := sql.Open("mysql", dsn.FormatDSN())
+	must(err)
+	defer reopened.Close()
+	persisted, err := repository.NewSiteConfigRepository(reopened).GetSiteConfig()
+	must(err)
+	if *persisted != retained {
+		t.Fatalf("重新连接后站点参数不一致，读取 %+v，预期 %+v", *persisted, retained)
+	}
 	tx, err := db.BeginTx(t.Context(), nil)
 	must(err)
 	rules, err := settings.GetContestRulesForUpdate(tx)
@@ -233,10 +250,16 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		}
 	}
 	must(tx.Commit())
-	var audit string
-	must(db.QueryRowContext(t.Context(), `SELECT details FROM user_activity_logs WHERE action_type='site_config_update' ORDER BY created_at DESC, id DESC LIMIT 1`).Scan(&audit))
-	if !strings.Contains(audit, `"team_creation_min_platform_score"`) || !strings.Contains(audit, `"config_version"`) {
-		t.Fatalf("配置审计缺少版本或变更值 %s", audit)
+	var audits int
+	must(db.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM user_activity_logs WHERE action_type='site_config_update'
+		AND user_id=? AND JSON_EXTRACT(details, '$.config_version')=?
+		AND JSON_EXTRACT(details, '$.before.contest_submission_grace_seconds')=30
+		AND JSON_EXTRACT(details, '$.before.team_creation_min_platform_score')=1000
+		AND JSON_UNQUOTE(JSON_EXTRACT(details, '$.after.contest_submission_grace_seconds'))='60'
+		AND JSON_UNQUOTE(JSON_EXTRACT(details, '$.after.team_creation_min_platform_score'))='1200'`,
+		rootID, configured.ConfigVersion).Scan(&audits))
+	if audits != 1 {
+		t.Fatalf("与操作者、版本及变更前后值相符的审计记录有 %d 条，预期 1 条", audits)
 	}
 	newName := "site_user_" + uuid.NewString()[:8]
 	registration, err := json.Marshal(models.RegisterRequest{Username: newName, Email: newName + "@example.invalid", Password: uuid.NewString() + "A9!"})
