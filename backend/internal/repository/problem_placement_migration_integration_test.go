@@ -63,7 +63,9 @@ func TestProblemPlacementMigrationPreservesLegacyAssociations(t *testing.T) {
 	if err := db.ApplyMigrations(t.Context(), database, os.DirFS("../../../db/migrations")); err != nil {
 		t.Fatal(err)
 	}
-	if got := count(`SELECT COUNT(*) FROM problem_placements WHERE scope='platform'`); got != 2 {
+	// 其他集成用例可能已经执行迁移，仍需为此用例新插入的历史数据回填。
+	exec(string(migration))
+	if got := count(`SELECT COUNT(*) FROM problem_placements WHERE scope='platform' AND problem_id IN (?, ?)`, firstProblem, secondProblem); got != 2 {
 		t.Fatalf("原题投放条数为 %d，预期 2", got)
 	}
 	if got := count(`SELECT COUNT(*) FROM problem_placements WHERE problem_id=?`, draft); got != 0 {
@@ -95,7 +97,22 @@ func TestProblemPlacementMigrationPreservesLegacyAssociations(t *testing.T) {
 	exec(`UPDATE problem_placements SET scope='contest', contest_id=?, platform_version_before_contest=?,
 		platform_status_before_contest='ready', platform_score_before_contest=100, revision=2
 		WHERE problem_id=?`, firstContest, firstVersion, firstProblem)
+	exec(`UPDATE problem_placements SET scope='contest', contest_id=?, revision=2
+		WHERE problem_id=?`, firstContest, secondProblem)
+	if _, err := database.ExecContext(t.Context(), `UPDATE problem_placements
+		SET platform_score_before_contest=100 WHERE problem_id=?`, secondProblem); err == nil {
+		t.Fatal("原创赛题不能出现不完整的原平台投放")
+	}
+	if _, err := database.ExecContext(t.Context(), `UPDATE problem_placements
+		SET platform_status_before_contest=NULL WHERE problem_id=?`, firstProblem); err == nil {
+		t.Fatal("复用题不能丢失原平台投放状态")
+	}
 	exec(string(migration))
+	scopeMigration, err := os.ReadFile("../../../db/migrations/20261211_03b_problem_placement_scope.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec(string(scopeMigration))
 	var currentVersion, scope, currentContest string
 	var revision int
 	if err := database.QueryRowContext(t.Context(), `SELECT problem_version_id, scope, contest_id, revision
@@ -122,6 +139,7 @@ func TestProblemPlacementMigrationPreservesLegacyAssociations(t *testing.T) {
 	if recorded != firstVersion {
 		t.Fatal("题目回收后版本标识改变")
 	}
+	exec(`DELETE FROM problems WHERE id=?`, secondProblem)
 	for _, contestID := range []string{firstContest, secondContest} {
 		if err := NewContestRepository(database).DeleteContest(t.Context(), contestID); err != nil {
 			t.Fatalf("没有参赛记录的赛事应允许删除：%v", err)
