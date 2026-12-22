@@ -185,6 +185,9 @@ func TestTeamCreationEligibility(t *testing.T) {
 		migration, err := os.ReadFile("../../../db/migrations/20261211_04_team_creation_eligibility.sql")
 		must(err)
 		files := fstest.MapFS{"20261211_04_team_creation_eligibility.sql": &fstest.MapFile{Data: migration}}
+		history, err := os.ReadFile("../../../db/migrations/20261211_06_contest_rule_history.sql")
+		must(err)
+		files["20261211_06_contest_rule_history.sql"] = &fstest.MapFile{Data: history}
 		for range 2 {
 			must(migrationdb.ApplyMigrations(t.Context(), oldDB, files))
 		}
