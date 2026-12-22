@@ -503,7 +503,7 @@ func (r *TeamRepository) RefreshGlobalTeamLeaderboardSnapshot(snapshotAt time.Ti
 
 // UpdateTeam 更新队伍信息
 func (r *TeamRepository) UpdateTeam(teamID, actorID, name string) error {
-	tx, err := r.db.Begin()
+	tx, err := beginProfileUpdate(r.db, teamProfileContests, teamID)
 	if err != nil {
 		return err
 	}
@@ -522,6 +522,9 @@ func (r *TeamRepository) UpdateTeam(teamID, actorID, name string) error {
 }
 
 func changeTeamName(tx *sql.Tx, teamID, name string) error {
+	if err := checkProfileUpdate(tx, teamProfileContests, teamID); err != nil {
+		return err
+	}
 	_, err := tx.Exec("UPDATE teams SET name = ?, updated_at = ? WHERE id = ?", name, time.Now(), teamID)
 	var duplicate *mysql.MySQLError
 	if errors.As(err, &duplicate) && duplicate.Number == 1062 {

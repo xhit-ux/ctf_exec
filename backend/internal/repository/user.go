@@ -669,8 +669,13 @@ func (r *UserRepository) UserExistsByEmail(email string) (bool, error) {
 
 // UpdateAvatarURL 更新用户头像 URL
 func (r *UserRepository) UpdateAvatarURL(userID, avatarURL string) error {
+	tx, err := r.beginUserProfileUpdate(userID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	query := `UPDATE users SET avatar_url = ?, updated_at = NOW() WHERE id = ?`
-	result, err := r.db.Exec(query, avatarURL, userID)
+	result, err := tx.Exec(query, avatarURL, userID)
 	if err != nil {
 		return fmt.Errorf("更新头像失败: %w", err)
 	}
@@ -684,7 +689,7 @@ func (r *UserRepository) UpdateAvatarURL(userID, avatarURL string) error {
 		return apperr.New(apperr.ErrNotFound, "用户不存在")
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 func validProfileLink(value string) bool {
@@ -780,7 +785,12 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 		userID,
 	}
 
-	result, err := r.db.Exec(query, params...)
+	tx, err := r.beginUserProfileUpdate(userID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(query, params...)
 	if err != nil {
 		return fmt.Errorf("更新用户信息失败: %w", err)
 	}
@@ -794,7 +804,7 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 		return apperr.New(apperr.ErrNotFound, "用户不存在或无权更新")
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 // FollowUser 创建关注关系。

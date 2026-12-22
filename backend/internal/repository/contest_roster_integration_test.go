@@ -118,7 +118,15 @@ func TestContestRosterFreeze(t *testing.T) {
 	must(err)
 	checkRoster(newcomer, &team.ID)
 
+	rename := &models.UpdateProfileRequest{DisplayName: "赛前名称"}
+	must(users.UpdateProfile(member, rename))
 	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 1 MINUTE WHERE id = ?", contest)
+	rename.DisplayName = "新名称"
+	expect(users.UpdateProfile(member, rename), apperr.ErrConflict)
+	expect(users.UpdateProfile(individual, rename), apperr.ErrConflict)
+	expect(users.UpdateAvatarURL(newcomer, "/static/avatars/blocked.png"), apperr.ErrConflict)
+	expect(teams.UpdateTeam(team.ID, captain, "赛中改名"), apperr.ErrConflict)
+	must(users.UpdateProfile(departing, rename))
 	_, err = teams.JoinTeam(departing, currentInvite())
 	expect(err, apperr.ErrConflict)
 	expect(teams.LeaveTeam(member), apperr.ErrConflict)
@@ -149,6 +157,7 @@ func TestContestRosterFreeze(t *testing.T) {
 	}
 
 	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP WHERE id = ?", contest)
+	expect(teams.UpdateTeam(team.ID, captain, "赛后改名"), apperr.ErrConflict)
 	must(teams.DissolveTeam(captain))
 	_, err = teams.GetTeamByUserID(member)
 	expect(err, apperr.ErrNotFound)
@@ -160,6 +169,19 @@ func TestContestRosterFreeze(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("解散后保留 %d 条参赛记录，期望 1 条", count)
 	}
+	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 2 HOUR, end_time = CURRENT_TIMESTAMP - INTERVAL 29 MINUTE WHERE id = ?", contest)
+	expect(users.UpdateProfile(member, rename), apperr.ErrConflict)
+	other := uuid.NewString()
+	exec("INSERT INTO contests (id, title, start_time, end_time) VALUES (?, '重叠赛事', CURRENT_TIMESTAMP + INTERVAL 1 HOUR, CURRENT_TIMESTAMP + INTERVAL 2 HOUR)", other)
+	cleanup("DELETE FROM contests WHERE id = ?", other)
+	must(contests.JoinContest(other, member, nil))
+	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 10 MINUTE WHERE id = ?", other)
+	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP - INTERVAL 30 MINUTE WHERE id = ?", contest)
+	expect(users.UpdateProfile(member, rename), apperr.ErrConflict)
+	must(users.UpdateProfile(individual, rename))
+	must(users.UpdateAvatarURL(newcomer, "/static/avatars/updated.png"))
+	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 2 HOUR, end_time = CURRENT_TIMESTAMP - INTERVAL 30 MINUTE WHERE id = ?", other)
+	must(users.UpdateProfile(member, rename))
 	exec("UPDATE users SET score = 1000 WHERE id = ?", captain)
 	replacement, err := teams.CreateTeam(captain, team.Name)
 	must(err)
