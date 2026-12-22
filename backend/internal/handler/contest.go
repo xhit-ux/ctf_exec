@@ -99,6 +99,12 @@ func (h *ContestHandler) GetContestDetailGin(c *gin.Context) {
 		writeForbidden(c, "无权访问该私有赛事")
 		return
 	}
+	serverTime, err := h.repo.GetServerTime()
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	contest.ServerTime = serverTime
 	c.JSON(http.StatusOK, contest.PublicView())
 }
 

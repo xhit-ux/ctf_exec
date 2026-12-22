@@ -288,6 +288,45 @@ func TestContestRoundRecords(t *testing.T) {
 		&decision, &savedReason); err != nil || decision != "rejected" || savedReason != reason {
 		t.Fatalf("拒绝请求核查记录错误: %s, %s, %v", decision, savedReason, err)
 	}
+	clockTx, err := database.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clockTx.Rollback()
+	clockCheck, err := repository.LockContestRoundTx(t.Context(), clockTx, contestID, round.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clockKey := uuid.NewString()
+	clockEvent, err := repository.AppendContestEventTx(t.Context(), clockTx, ContestEvent{
+		ContestID: contestID, EventKey: "clock-" + clockKey, RoundID: &round.ID,
+		EventType: "submission_accepted", Visibility: "internal", EventAt: clockCheck.CheckedAt,
+		Data: []byte(`{"pending":true}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	clockRequest := request
+	clockRequest.RequestKey = clockKey
+	clockRequest.ReceivedAt = clockCheck.CheckedAt.Add(2 * time.Second)
+	clockRequest.CheckedAt = clockCheck.CheckedAt
+	clockRequest.AcceptedEventSequence = &clockEvent
+	clockRequest.SubmissionID, clockRequest.PendingTaskID = new(string), new(string)
+	*clockRequest.SubmissionID, *clockRequest.PendingTaskID = uuid.NewString(), uuid.NewString()
+	if _, err := repository.RecordContestSubmissionRequestTx(t.Context(), clockTx, *clockCheck, clockRequest); err != nil {
+		t.Fatalf("应用节点时钟快于数据库时仍应按数据库检查时刻受理: %v", err)
+	}
+	if err := clockTx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var receivedAt, checkedAt string
+	if err := database.QueryRowContext(t.Context(), `SELECT
+		DATE_FORMAT(received_at, '%Y-%m-%d %H:%i:%s.%f'),
+		DATE_FORMAT(checked_at, '%Y-%m-%d %H:%i:%s.%f')
+		FROM contest_submission_requests WHERE contest_id = ? AND user_id = ? AND request_key = ?`,
+		contestID, userID, clockKey).Scan(&receivedAt, &checkedAt); err != nil || receivedAt <= checkedAt {
+		t.Fatalf("原始接收与数据库检查时刻未保存: %s, %s, %v", receivedAt, checkedAt, err)
+	}
 }
 
 func TestContestRoundDatabaseTimeIgnoresLocalDaylightSaving(t *testing.T) {

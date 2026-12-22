@@ -101,6 +101,14 @@ func (r *ContestRepository) GetContestByID(contestID string) (*models.Contest, e
 	return contest, nil
 }
 
+func (r *ContestRepository) GetServerTime() (string, error) {
+	var current string
+	if err := r.db.QueryRow(`SELECT DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ')`).Scan(&current); err != nil {
+		return "", fmt.Errorf("读取服务器时间失败: %w", err)
+	}
+	return current, nil
+}
+
 func (r *ContestRepository) UpdateContest(ctx context.Context, contestID string, req *models.UpdateContestRequest, operatorID, ip string) error {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {

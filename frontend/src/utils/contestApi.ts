@@ -13,6 +13,7 @@ export type Contest = {
   scoring_type?: string
   created_at?: string
   updated_at?: string
+  server_time?: string
   is_participant: boolean
   admin_role?: 'admin' | 'observer'
   summary_only?: boolean

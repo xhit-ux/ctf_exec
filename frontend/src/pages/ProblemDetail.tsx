@@ -20,6 +20,30 @@ import {
 } from '../utils/problemInstanceApi'
 import { unlockProblemHint } from '../utils/problemHintsApi'
 import { wsHeartbeat } from '../utils/wsHeartbeat'
+import { fetchContestDetail } from '../utils/contestApi'
+
+type ContestDeadline = {
+  contestID: string
+  endsAt: number | null
+  serverAt: number
+  sampledAt: number
+}
+
+async function readContestDeadline(contestID: string): Promise<ContestDeadline> {
+  const contest = await fetchContestDetail(contestID)
+  const sampledAt = performance.now()
+  const endsAt = contest.end_time ? Date.parse(contest.end_time) : null
+  const serverAt = Date.parse(contest.server_time ?? '')
+  if (contest.summary_only || (endsAt !== null && !Number.isFinite(endsAt)) || !Number.isFinite(serverAt)) {
+    throw new Error('无法确认赛事结束时间')
+  }
+  return { contestID, endsAt, serverAt, sampledAt }
+}
+
+function remainingContestSeconds(deadline: ContestDeadline): number | null {
+  if (deadline.endsAt === null) return null
+  return Math.max(0, Math.ceil((deadline.endsAt - deadline.serverAt - performance.now() + deadline.sampledAt) / 1000))
+}
 
 type InstanceState = {
   status: 'idle' | 'running' | 'stopping' | 'failed' | 'task_pending'
@@ -194,6 +218,16 @@ export default function ProblemDetail() {
   const problemID = String(problemId ?? id ?? '').trim()
   const [searchParams] = useSearchParams()
   const contestID = searchParams.get('contest_id') || undefined
+  const submissionContext = useRef({ problemID, contestID, userID: user?.id })
+  if (submissionContext.current.problemID !== problemID || submissionContext.current.contestID !== contestID || submissionContext.current.userID !== user?.id) {
+    submissionContext.current = { problemID, contestID, userID: user?.id }
+  }
+  const mounted = useRef(false)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   const [problem, setProblem] = useState<ProblemView | null>(null)
   const [problemError, setProblemError] = useState('')
@@ -203,6 +237,16 @@ export default function ProblemDetail() {
   const [msg, setMsg] = useState<string | null>(null)
   const [submissions, setSubmissions] = useState<Submission[]>([])
   const [submissionsLoading, setSubmissionsLoading] = useState(false)
+  const [contestDeadline, setContestDeadline] = useState<ContestDeadline | null>(null)
+  const [deadlineError, setDeadlineError] = useState('')
+  const [, setDeadlineTick] = useState(0)
+  const [submitting, setSubmitting] = useState(false)
+  const [awaitingSubmission, setAwaitingSubmission] = useState(false)
+
+  useEffect(() => {
+    setSubmitting(false)
+    setAwaitingSubmission(false)
+  }, [problemID, contestID, user?.id])
   const [instanceState, setInstanceState] = useState<InstanceState>({
     status: 'idle',
     endpoint: '',
@@ -214,6 +258,49 @@ export default function ProblemDetail() {
   const currentUserID = user?.id
   const activeTaskID = instanceState.status === 'task_pending' ? instanceState.taskID : undefined
   const canEditProblem = user?.role === 'root' || user?.role === 'site_admin'
+
+  useEffect(() => {
+    setContestDeadline(null)
+    setDeadlineError('')
+    if (!contestID) return
+    let active = true
+    let latestRefresh = 0
+    const refresh = async () => {
+      const refreshID = ++latestRefresh
+      try {
+        const deadline = await readContestDeadline(contestID)
+        if (active && refreshID === latestRefresh) {
+          setContestDeadline(deadline)
+          setDeadlineError('')
+        }
+      } catch (error) {
+        if (active && refreshID === latestRefresh) {
+          setContestDeadline(null)
+          setDeadlineError(fromUnknownError(error, '赛事时间读取失败'))
+        }
+      }
+    }
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        setContestDeadline(null)
+        void refresh()
+      }
+    }
+    void refresh()
+    const poll = window.setInterval(() => { void refresh() }, 15000)
+    document.addEventListener('visibilitychange', onVisible)
+    return () => {
+      active = false
+      window.clearInterval(poll)
+      document.removeEventListener('visibilitychange', onVisible)
+    }
+  }, [contestID, currentUserID])
+
+  useEffect(() => {
+    if (!contestID) return
+    const timer = window.setInterval(() => setDeadlineTick((tick) => tick + 1), 500)
+    return () => window.clearInterval(timer)
+  }, [contestID])
 	const [countdown, setCountdown] = useState<number | null>(null)
 	useEffect(() => { if (countdown !== null && countdown > 0) { const t = setInterval(() => setCountdown(p => (p && p > 0 ? p - 1 : 0)), 1000); return () => clearInterval(t) } }, [countdown !== null])
 	useEffect(() => {
@@ -396,13 +483,25 @@ export default function ProblemDetail() {
   const isContainerProblem = problem.type !== 'static'
   const isSharedDeployment = isContainerProblem && problem.deploy_mode === 'shared'
   const isLocked = Boolean(problem.is_locked)
+  const activeDeadline = contestDeadline?.contestID === contestID ? contestDeadline : null
+  const contestSeconds = activeDeadline ? remainingContestSeconds(activeDeadline) : null
+  const contestEnded = contestSeconds === 0
 
   const submit = async () => {
+    const context = submissionContext.current
+    const sameContext = () => mounted.current && submissionContext.current === context
+    if (submitting) return
     if (isLocked) {
       setMsg('前置题目尚未全部解出，无法提交。')
       return
     }
+    if (contestID && (!activeDeadline || remainingContestSeconds(activeDeadline) === 0)) {
+      setMsg(activeDeadline ? '比赛已结束，不能发送新的提交。' : '正在确认赛事结束时间，请稍后提交。')
+      return
+    }
+    setSubmitting(true)
     try {
+      setAwaitingSubmission(true)
       const response = await apiFetch(apiUrl('/api/submissions'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -411,10 +510,12 @@ export default function ProblemDetail() {
           flag,
           ...(contestID ? { contest_id: contestID } : {}),
         }),
-      })
+      }, contestID ? { disableRetry401: true, disableNetworkRetry: true } : undefined)
+      if (!sameContext()) return
 
       if (response.ok) {
         const result = await response.json()
+        if (!sameContext()) return
         const isCorrect = result.is_correct
         const record: Submission = {
           problemId: problem.id,
@@ -432,11 +533,17 @@ export default function ProblemDetail() {
         return
       } else {
         const userFriendlyMsg = await readSafeErrorMessage(response, '提交失败，请稍后重试')
+        if (!sameContext()) return
         setMsg(`提交失败: ${userFriendlyMsg}`)
       }
     } catch (err) {
       console.error('网络错误', err)
-      setMsg('网络错误，请重试')
+      if (sameContext()) setMsg(contestID ? '提交结果未确认，请查看我的提交记录。' : '网络错误，请重试')
+    } finally {
+      if (sameContext()) {
+        setSubmitting(false)
+        setAwaitingSubmission(false)
+      }
     }
   }
 
@@ -619,16 +726,25 @@ export default function ProblemDetail() {
                   onChange={(e) => setFlag(e.target.value)}
                   className="flex-1 min-w-0 border rounded px-3 py-2 disabled:bg-gray-100"
                   placeholder="FLAG{...}"
-                  disabled={isLocked}
+                  disabled={isLocked || submitting || Boolean(contestID && (contestEnded || !activeDeadline))}
                 />
                 <button
                   onClick={submit}
-                  disabled={isLocked}
+                  disabled={isLocked || submitting || Boolean(contestID && (contestEnded || !activeDeadline))}
                   className="bg-blue-600 text-white px-4 py-2 rounded whitespace-nowrap flex-shrink-0 hover:bg-blue-700 disabled:opacity-60"
                 >
                   提交
                 </button>
               </div>
+              {contestID && (
+                <div className="mt-2 space-y-1 text-sm text-gray-700">
+                  <p>比赛倒计时：{!activeDeadline ? '正在确认' : contestSeconds === null ? '暂无结束时间' : contestSeconds > 0 ? formatRemaining(contestSeconds) : '已结束'}</p>
+                  <p><strong>卡点提交不保证成功。</strong></p>
+                  <p>请在比赛倒计时结束前提交。倒计时结束后，页面不再接受新作答；已发送的请求可继续等待结果。遇到网络异常或回执丢失，以服务端受理记录为准。</p>
+                  {contestEnded && awaitingSubmission && <p>比赛已结束，正在处理已发送的提交</p>}
+                  {deadlineError && <p role="alert">{deadlineError}</p>}
+                </div>
+              )}
               {msg && <div className="mt-2 text-sm text-gray-700">{msg}</div>}
             </div>
           </div>

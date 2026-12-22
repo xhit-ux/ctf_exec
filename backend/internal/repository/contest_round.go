@@ -278,9 +278,6 @@ func (r *ContestRepository) RecordContestSubmissionRequestTx(ctx context.Context
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("查询提交请求失败: %w", err)
 	}
-	if request.ReceivedAt.After(request.CheckedAt) {
-		return nil, errors.New("请求接收时间晚于受理检查时间")
-	}
 	if request.Decision == "accepted" {
 		limit := check.Round.EndsAt.Add(time.Duration(check.Round.SubmissionGraceSeconds) * time.Second)
 		if request.CheckedAt.Before(check.Round.StartsAt) || !request.CheckedAt.Before(limit) ||

@@ -250,6 +250,18 @@ func TestContestVisibility(t *testing.T) {
 	if view := detail(playerToken, privateID); !view.IsParticipant {
 		t.Fatal("赛前已报名选手缺少参赛身份")
 	}
+	clock := detail(playerToken, privateID).ServerTime
+	serverTime, err := time.Parse(time.RFC3339Nano, clock)
+	if err != nil || time.Since(serverTime) > 10*time.Second || time.Until(serverTime) > 10*time.Second {
+		t.Fatalf("赛事详情返回的服务器时间无效: %q, %v", clock, err)
+	}
+	openContest, err := contests.CreateContest(&models.CreateContestRequest{
+		Title: "Open ended " + uuid.NewString(), Visibility: "public",
+	}, adminID)
+	must(err)
+	if view := detail(playerToken, openContest.ID); view.EndTime != nil || view.ServerTime == "" {
+		t.Fatalf("未设置结束时间的赛事详情无效: %+v", view)
+	}
 	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+inviteID+"/challenges", observerToken, http.StatusOK)
 	publicationPath := "/admin/contests/" + inviteID + "/challenges/publication-plans"

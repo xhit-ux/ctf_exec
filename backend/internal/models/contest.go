@@ -26,6 +26,7 @@ type ContestView struct {
 	IsParticipant bool   `json:"is_participant"`
 	AdminRole     string `json:"admin_role,omitempty"`
 	SummaryOnly   bool   `json:"summary_only,omitempty"`
+	ServerTime    string `json:"server_time,omitempty"`
 }
 
 func (c *ContestView) CanReadRestricted() bool {
