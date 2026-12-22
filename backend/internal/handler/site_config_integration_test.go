@@ -62,7 +62,10 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	db, err := sql.Open("mysql", dsn.FormatDSN())
 	must(err)
 	defer db.Close()
-	for _, table := range []string{"users", "user_activity_logs", "refresh_tokens", "site_settings", "team_creation_eligibility", "contests", "contest_admins"} {
+	for _, table := range []string{
+		"users", "user_activity_logs", "refresh_tokens", "site_settings", "team_creation_eligibility",
+		"contests", "contest_admins", "contest_rounds", "contest_events",
+	} {
 		var name, ddl string
 		must(shared.QueryRowContext(t.Context(), "SHOW CREATE TABLE "+table).Scan(&name, &ddl))
 		_, err := db.ExecContext(t.Context(), ddl)
@@ -164,6 +167,28 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 		t.Fatalf("公开注册配置与 seed 不一致 %+v", seededHints)
 	}
 	t.Log("测试环境 seed 已写入独立 MySQL，并由注册提示 API 读取")
+	contests := repository.NewContestRepository(db)
+	startRound := func(config models.SiteConfig) *repository.ContestRound {
+		t.Helper()
+		var now time.Time
+		must(db.QueryRowContext(t.Context(), "SELECT UTC_TIMESTAMP(6)").Scan(&now))
+		// 旧赛程只保存整秒，等待数据库跨过配置生效的那一秒。
+		start := now.Truncate(time.Second).Add(time.Second)
+		end := start.Add(time.Hour)
+		contest, err := contests.CreateContest(&models.CreateContestRequest{
+			Title: "站点参数开赛验收", StartTime: &start, EndTime: &end,
+		}, rootID)
+		must(err)
+		time.Sleep(start.Sub(now))
+		round, err := contests.EnsureContestRound(t.Context(), contest.ID)
+		must(err)
+		if round == nil || round.SiteConfigVersion != uint64(config.ConfigVersion) ||
+			int(round.SubmissionGraceSeconds) != config.ContestSubmissionGraceSeconds {
+			t.Fatalf("开赛轮次 %+v 未使用对应的站点配置 %+v", round, config)
+		}
+		return round
+	}
+	initialRound := startRound(seeded)
 
 	const closed = `{"site_name":"独立验收站点","site_notice":"","registration_enabled":false,"email_verification_required":true,"default_contest_visibility":"private"}`
 	request(http.MethodGet, path, "", "", http.StatusUnauthorized)
@@ -205,6 +230,7 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	if configured.ContestSubmissionGraceSeconds != 60 || configured.TeamCreationMinPlatformScore != 1200 || configured.ConfigVersion != baseline.ConfigVersion+1 {
 		t.Fatalf("新业务参数或配置版本未保存 %+v", configured)
 	}
+	extendedRound := startRound(configured)
 	request(http.MethodPut, path, root, closed, http.StatusOK)
 	retained := get()
 	if retained.ContestSubmissionGraceSeconds != 60 || retained.TeamCreationMinPlatformScore != 1200 {
@@ -212,9 +238,11 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	}
 	zeroGrace := strings.TrimSuffix(closed, "}") + `,"contest_submission_grace_seconds":0}`
 	request(http.MethodPut, path, root, zeroGrace, http.StatusOK)
-	if current := get(); current.ContestSubmissionGraceSeconds != 0 || current.TeamCreationMinPlatformScore != 1200 {
+	current := get()
+	if current.ContestSubmissionGraceSeconds != 0 || current.TeamCreationMinPlatformScore != 1200 {
 		t.Fatalf("零秒缓冲或建队门槛未保存 %+v", current)
 	}
+	noGraceRound := startRound(current)
 	request(http.MethodPut, path, root, updated, http.StatusOK)
 	retained = get()
 	reopened, err := sql.Open("mysql", dsn.FormatDSN())
@@ -224,6 +252,13 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	must(err)
 	if *persisted != retained {
 		t.Fatalf("重新连接后站点参数不一致，读取 %+v，预期 %+v", *persisted, retained)
+	}
+	for _, opened := range []*repository.ContestRound{initialRound, extendedRound, noGraceRound} {
+		restored, err := repository.NewContestRepository(reopened).EnsureContestRound(t.Context(), opened.ContestID)
+		must(err)
+		if restored == nil || *restored != *opened {
+			t.Fatalf("重连后轮次变为 %+v，原轮次为 %+v", restored, opened)
+		}
 	}
 	tx, err := db.BeginTx(t.Context(), nil)
 	must(err)
