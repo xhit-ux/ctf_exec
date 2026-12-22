@@ -15,7 +15,7 @@ export default function ContestProblems() {
   const [refresh, setRefresh] = useState(0)
   const now = Date.now()
   const canSelect = canEditAdminModules
-    && (!contest.start_time || Date.parse(contest.start_time) > now)
+    && Boolean(contest.start_time && Date.parse(contest.start_time) > now)
     && (!contest.end_time || Date.parse(contest.end_time) > now)
 
   useEffect(() => {

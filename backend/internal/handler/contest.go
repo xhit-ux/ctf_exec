@@ -41,7 +41,7 @@ func (h *ContestHandler) ListContestsGin(c *gin.Context) {
 	}
 	status := strings.TrimSpace(c.Query("status"))
 	switch status {
-	case "", "upcoming", "running", "ended":
+	case "", "upcoming", "running", "ended", "cancelled":
 	default:
 		writeBadRequest(c, "赛事状态无效")
 		return
@@ -197,6 +197,25 @@ func (h *ContestHandler) DeleteContestGin(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "赛事删除成功"})
+}
+
+func (h *ContestHandler) CancelContestGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Reason string `json:"reason" binding:"required,max=500"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Reason) == "" {
+		writeBadRequest(c, "请填写 1 至 500 字的取消原因")
+		return
+	}
+	if err := h.repo.CancelContest(c.Request.Context(), c.Param("id"), claims.UserID, realClientIP(c), strings.TrimSpace(req.Reason)); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "赛事已取消"})
 }
 
 func (h *ContestHandler) AddChallengeToContestGin(c *gin.Context) {

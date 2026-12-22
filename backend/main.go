@@ -366,6 +366,7 @@ func main() {
 				adminContests.POST(":id/admins", middleware.RequireSiteAdminOrRoot(), contestHandler.AddContestAdminGin)
 				adminContests.DELETE(":id/admins/:username", middleware.RequireSiteAdminOrRoot(), contestHandler.RemoveContestAdminGin)
 				adminContests.PUT(":id", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.UpdateContestGin)
+				adminContests.POST(":id/cancel", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.CancelContestGin)
 				adminContests.POST(":id/challenges", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.AddChallengeToContestGin)
 				adminContests.PATCH(":id/challenges/:challengeID", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.UpdateContestChallengeGin)
 				adminContests.GET(":id/challenges/publication-plans", middleware.RequireContestAdminView(userRepo, contestAdminRepo), contestHandler.ListContestPublicationPlansGin)

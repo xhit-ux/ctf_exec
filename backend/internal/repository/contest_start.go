@@ -13,21 +13,23 @@ import (
 )
 
 type contestSchedule struct {
-	startsAt *time.Time
-	endsAt   *time.Time
-	now      time.Time
+	startsAt  *time.Time
+	endsAt    *time.Time
+	now       time.Time
+	cancelled bool
 }
 
 func lockContestScheduleTx(ctx context.Context, tx *sql.Tx, contestID string) (*contestSchedule, error) {
 	var startRaw, endRaw sql.NullTime
-	err := tx.QueryRowContext(ctx, `SELECT start_time, end_time FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&startRaw, &endRaw)
+	schedule := &contestSchedule{}
+	err := tx.QueryRowContext(ctx, `SELECT start_time, end_time, cancelled_at IS NOT NULL FROM contests WHERE id=? FOR UPDATE`,
+		contestID).Scan(&startRaw, &endRaw, &schedule.cancelled)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, apperr.New(apperr.ErrNotFound, "赛事不存在")
 	}
 	if err != nil {
 		return nil, fmt.Errorf("读取赛事赛程失败: %w", err)
 	}
-	schedule := &contestSchedule{}
 	for _, item := range []struct {
 		raw    sql.NullTime
 		target **time.Time
@@ -106,7 +108,7 @@ func (r *ContestRepository) EnsureContestRoundTx(ctx context.Context, tx *sql.Tx
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	if schedule.startsAt == nil || schedule.endsAt == nil || schedule.now.Before(*schedule.startsAt) {
+	if schedule.cancelled || schedule.startsAt == nil || schedule.endsAt == nil || schedule.now.Before(*schedule.startsAt) {
 		return nil, nil
 	}
 	rules, err := NewSiteConfigRepository(r.db).GetContestRulesAtTx(ctx, tx, *schedule.startsAt)

@@ -6,10 +6,11 @@ import { staticUrl } from '../utils/api'
 import { Contest, ContestStatus, fetchContests } from '../utils/contestApi'
 import { fromUnknownError } from '../utils/error'
 
-function getContestStatus(startTime?: string | null, endTime?: string | null): ContestStatus {
+function getContestStatus(contest: Contest): ContestStatus {
+  if (contest.cancelled_at) return 'cancelled'
   const now = Date.now()
-  const start = startTime ? new Date(startTime).getTime() : 0
-  const end = endTime ? new Date(endTime).getTime() : Number.MAX_SAFE_INTEGER
+  const start = contest.start_time ? new Date(contest.start_time).getTime() : 0
+  const end = contest.end_time ? new Date(contest.end_time).getTime() : Number.MAX_SAFE_INTEGER
 
   if (now >= end) return 'ended'
   if (now < start) return 'upcoming'
@@ -17,6 +18,7 @@ function getContestStatus(startTime?: string | null, endTime?: string | null): C
 }
 
 function statusLabel(status: ContestStatus): string {
+  if (status === 'cancelled') return '已取消'
   if (status === 'upcoming') return '未开始'
   if (status === 'running') return '进行中'
   return '已结束'
@@ -105,6 +107,7 @@ export default function Contests() {
             <option value="upcoming">未开始</option>
             <option value="running">进行中</option>
             <option value="ended">已结束</option>
+            <option value="cancelled">已取消</option>
           </select>
           </div>
         )}
@@ -126,7 +129,7 @@ export default function Contests() {
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
           {contests.map((contest) => {
-            const status = getContestStatus(contest.start_time, contest.end_time)
+            const status = getContestStatus(contest)
             return (
               <Link
                 key={contest.id}

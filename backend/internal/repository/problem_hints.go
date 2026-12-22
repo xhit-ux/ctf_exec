@@ -122,7 +122,9 @@ func getContestHintParticipant(queryRow func(string, ...any) *sql.Row, contestID
 			SELECT 1 FROM contests c
 			JOIN contest_challenges ch ON ch.contest_id = c.id AND ch.challenge_id = ?
 			JOIN problems p ON p.id = ch.challenge_id AND p.status = 'ready'
-			WHERE c.id = roster.contest_id AND (c.start_time IS NULL OR c.start_time <= CURRENT_TIMESTAMP)
+			WHERE c.id = roster.contest_id AND c.cancelled_at IS NULL AND (c.start_time IS NULL OR c.start_time <= CURRENT_TIMESTAMP)
+			AND NOT EXISTS(SELECT 1 FROM problem_placements placement WHERE placement.problem_id=p.id
+				AND placement.scope='contest' AND placement.contest_id<>c.id)
 			AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP)
 		)
 	`

@@ -40,6 +40,9 @@ func (s *ContestServiceImpl) GetContestStatus(contest *models.Contest) string {
 }
 
 func contestStatusAt(contest *models.Contest, at time.Time) string {
+	if contest.CancelledAt != nil {
+		return "cancelled"
+	}
 	if contest.StartTime != nil && at.Before(*contest.StartTime) {
 		return "upcoming"
 	}

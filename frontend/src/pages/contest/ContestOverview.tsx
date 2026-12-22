@@ -10,7 +10,7 @@ export default function ContestOverview() {
   const now = Date.now()
   const start = contest.start_time ? new Date(contest.start_time).getTime() : 0
   const end = contest.end_time ? new Date(contest.end_time).getTime() : Number.MAX_SAFE_INTEGER
-  const phase = now >= end ? '已结束' : now < start ? '未开始' : '进行中'
+  const phase = contest.cancelled_at ? '已取消' : now >= end ? '已结束' : now < start ? '未开始' : '进行中'
   const closed = now >= end || (Boolean(contest.start_time) && now >= start)
 
   useEffect(() => {
@@ -42,7 +42,7 @@ export default function ContestOverview() {
           </div>
         </>
       )}
-      <ContestEnrollmentForm key={contest.id} contestID={contest.id} inviteRequired={contest.visibility !== 'public'} closed={closed} onChanged={refreshContest} />
+      {!contest.cancelled_at && <ContestEnrollmentForm key={contest.id} contestID={contest.id} inviteRequired={contest.visibility !== 'public'} closed={closed} onChanged={refreshContest} />}
     </section>
   )
 }

@@ -77,34 +77,18 @@ func (r *ContestRepository) SetContestPublicationPlans(ctx context.Context, cont
 	}
 	defer tx.Rollback()
 	var endAt sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT end_time FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&endAt); err != nil {
+	var cancelled bool
+	if err := tx.QueryRowContext(ctx, `SELECT end_time, cancelled_at IS NOT NULL FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&endAt, &cancelled); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return apperr.New(apperr.ErrNotFound, "赛事不存在")
 		}
 		return err
 	}
-	var role string
-	var active bool
-	err = tx.QueryRowContext(ctx, `SELECT role, is_active FROM users WHERE id=? FOR UPDATE`, operatorID).Scan(&role, &active)
-	if errors.Is(err, sql.ErrNoRows) {
-		return apperr.New(apperr.ErrForbidden, "无权设置题目公开时间")
-	}
-	if err != nil {
+	if err := lockContestAdministrator(ctx, tx, contestID, operatorID); err != nil {
 		return err
 	}
-	if !active {
-		return apperr.New(apperr.ErrForbidden, "无权设置题目公开时间")
-	}
-	role = models.NormalizeRole(role)
-	if role != models.RoleRoot && role != models.RoleSiteAdmin {
-		var adminRole string
-		err := tx.QueryRowContext(ctx, `SELECT role FROM contest_admins WHERE contest_id=? AND user_id=? FOR UPDATE`, contestID, operatorID).Scan(&adminRole)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if adminRole != models.ContestAdminRoleAdmin {
-			return apperr.New(apperr.ErrForbidden, "无权设置题目公开时间")
-		}
+	if cancelled {
+		return apperr.New(apperr.ErrConflict, "赛事已取消，无法设置题目公开时间")
 	}
 	now, err := contestPublicationClock(ctx, tx)
 	if err != nil {
@@ -149,6 +133,34 @@ func (r *ContestRepository) SetContestPublicationPlans(ctx context.Context, cont
 		}
 	}
 	return tx.Commit()
+}
+
+func lockContestAdministrator(ctx context.Context, tx *sql.Tx, contestID, operatorID string) error {
+	var role string
+	var active bool
+	err := tx.QueryRowContext(ctx, `SELECT role, is_active FROM users WHERE id=? FOR UPDATE`, operatorID).Scan(&role, &active)
+	if errors.Is(err, sql.ErrNoRows) {
+		return apperr.New(apperr.ErrForbidden, "无权操作该赛事")
+	}
+	if err != nil {
+		return err
+	}
+	if !active {
+		return apperr.New(apperr.ErrForbidden, "无权操作该赛事")
+	}
+	role = models.NormalizeRole(role)
+	if role == models.RoleRoot || role == models.RoleSiteAdmin {
+		return nil
+	}
+	var adminRole string
+	err = tx.QueryRowContext(ctx, `SELECT role FROM contest_admins WHERE contest_id=? AND user_id=? FOR UPDATE`, contestID, operatorID).Scan(&adminRole)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if adminRole != models.ContestAdminRoleAdmin {
+		return apperr.New(apperr.ErrForbidden, "无权操作该赛事")
+	}
+	return nil
 }
 
 func rescheduleContestPublication(ctx context.Context, tx *sql.Tx, contestID, operatorID, ip string, previousEnd, endAt time.Time) error {

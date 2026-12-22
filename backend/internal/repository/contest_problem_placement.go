@@ -12,17 +12,26 @@ import (
 )
 
 func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, problemID string, req *models.ContestChallengeBindRequest) error {
+	scoring, err := contestChallengeBindingScore(req)
+	if err != nil {
+		return err
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var startAt, endAt sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT start_time, end_time FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&startAt, &endAt); err != nil {
+	var cancelled bool
+	if err := tx.QueryRowContext(ctx, `SELECT start_time, end_time, cancelled_at IS NOT NULL FROM contests WHERE id=? FOR UPDATE`, contestID).
+		Scan(&startAt, &endAt, &cancelled); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return apperr.New(apperr.ErrNotFound, "赛事不存在")
 		}
 		return err
+	}
+	if cancelled {
+		return apperr.New(apperr.ErrConflict, "赛事已取消，无法选择平台题目")
 	}
 
 	var title, status, problemType string
@@ -45,7 +54,18 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 			return err
 		}
 		if placedContest.String == contestID && bound {
-			return nil
+			current, err := readContestChallengeScoringConfig(contestID, problemID,
+				tx.QueryRowContext(ctx, contestChallengeScoringQuery+" FOR UPDATE", contestID, problemID))
+			if err != nil {
+				return err
+			}
+			if current.ContestScore == scoring.ContestScore && current.IsDynamicScore == scoring.IsDynamicScore &&
+				current.SortOrder == scoring.SortOrder && (!scoring.IsDynamicScore ||
+				(*current.InitialScore == *scoring.InitialScore && *current.MinScore == *scoring.MinScore &&
+					*current.DecayConstant == *scoring.DecayConstant)) {
+				return nil
+			}
+			return apperr.New(apperr.ErrConflict, "题目已加入本场赛事，请通过计分配置修改分值或排序")
 		}
 		return apperr.New(apperr.ErrConflict, "题目已被赛事占用")
 	}
@@ -56,8 +76,8 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 	if err != nil {
 		return err
 	}
-	if (startAt.Valid && !now.Before(startAt.Time)) || (endAt.Valid && !now.Before(endAt.Time)) {
-		return apperr.New(apperr.ErrConflict, "赛事已开始，无法选择平台题目")
+	if !startAt.Valid || !now.Before(startAt.Time) || (endAt.Valid && !now.Before(endAt.Time)) {
+		return apperr.New(apperr.ErrConflict, "只能在已设置开赛时间且尚未开始的赛事中选择平台题目")
 	}
 	if err := requireNoLiveLegacyProblemBinding(ctx, tx, problemID, now); err != nil {
 		return err
@@ -84,7 +104,7 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 		}
 		versionID = sql.NullString{String: id, Valid: true}
 	}
-	if err := saveContestChallenge(tx.Exec, contestID, problemID, req); err != nil {
+	if err := saveContestChallenge(tx.Exec, contestID, problemID, scoring); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO contest_challenge_archive
@@ -107,7 +127,7 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 
 func requireNoLiveLegacyProblemBinding(ctx context.Context, tx *sql.Tx, problemID string, now time.Time) error {
 	rows, err := tx.QueryContext(ctx, `SELECT c.end_time FROM contest_challenges cc JOIN contests c ON c.id=cc.contest_id
-		WHERE cc.challenge_id=? AND NOT EXISTS(SELECT 1 FROM contest_challenge_archive archive
+		WHERE cc.challenge_id=? AND c.cancelled_at IS NULL AND NOT EXISTS(SELECT 1 FROM contest_challenge_archive archive
 			WHERE archive.contest_id=c.id AND archive.problem_id=cc.challenge_id AND archive.source_type<>'legacy')`, problemID)
 	if err != nil {
 		return err

@@ -11,6 +11,7 @@ import {
   ContestSubmissionItem,
   addContestAdmin,
   addContestChallenge,
+  cancelContest,
   createAdminProblem,
   fetchContestAdmins,
   fetchContestChallenges,
@@ -54,6 +55,8 @@ export default function ContestAdmin() {
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [busy, setBusy] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
+  const [cancellationReason, setCancellationReason] = useState('')
 
   const [form, setForm] = useState({
     title: contest.title,
@@ -163,6 +166,24 @@ export default function ContestAdmin() {
       setSuccess('赛事信息已更新')
     } catch (err) {
       setError(fromUnknownError(err, '更新赛事失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCancelContest = async () => {
+    const reason = cancellationReason.trim()
+    if (!reason) return
+    resetMsg()
+    setBusy(true)
+    try {
+      await cancelContest(contest.id, reason)
+      await refreshContest()
+      setCancelling(false)
+      setCancellationReason('')
+      setSuccess('赛事已取消')
+    } catch (err) {
+      setError(fromUnknownError(err, '取消赛事失败'))
     } finally {
       setBusy(false)
     }
@@ -395,9 +416,22 @@ export default function ContestAdmin() {
           <input type="datetime-local" value={form.start_time} onChange={(event) => setForm((prev) => ({ ...prev, start_time: event.target.value }))} className="glass-input" />
           <input type="datetime-local" value={form.end_time} onChange={(event) => setForm((prev) => ({ ...prev, end_time: event.target.value }))} className="glass-input" />
           <textarea value={form.description} onChange={(event) => setForm((prev) => ({ ...prev, description: event.target.value }))} className="md:col-span-2 glass-input min-h-[120px]" placeholder="赛事描述" />
-          <div className="md:col-span-2">
+          <div className="flex flex-wrap gap-2 md:col-span-2">
             <button type="button" disabled={!canEditAdminModules || busy} onClick={saveContestInfo} className="btn-primary disabled:opacity-50">保存赛事信息</button>
+            {canEditAdminModules && !cancelling && (
+              <button type="button" className="btn-secondary text-red-700" disabled={busy} onClick={() => setCancelling(true)}>取消赛事</button>
+            )}
           </div>
+          {canEditAdminModules && cancelling && (
+            <div className="space-y-2 rounded-lg border border-red-100 bg-red-50 p-3 md:col-span-2">
+              <label htmlFor="contest-cancellation-reason" className="block text-sm font-semibold text-red-900">取消原因</label>
+              <textarea id="contest-cancellation-reason" className="glass-input" value={cancellationReason} maxLength={500} onChange={(event) => setCancellationReason(event.target.value)} />
+              <div className="flex gap-2">
+                <button type="button" className="btn-primary" disabled={busy || !cancellationReason.trim()} onClick={handleCancelContest}>确认取消赛事</button>
+                <button type="button" className="btn-secondary" disabled={busy} onClick={() => setCancelling(false)}>返回</button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

@@ -10,6 +10,8 @@ export type Contest = {
   visibility: 'public' | 'invite_only' | 'private'
   start_time?: string | null
   end_time?: string | null
+  cancelled_at?: string | null
+  cancellation_reason?: string
   scoring_type?: string
   created_at?: string
   updated_at?: string
@@ -19,7 +21,7 @@ export type Contest = {
   summary_only?: boolean
 }
 
-export type ContestStatus = 'upcoming' | 'running' | 'ended'
+export type ContestStatus = 'upcoming' | 'running' | 'ended' | 'cancelled'
 
 export type ContestEnrollment = {
   status: '' | 'pending' | 'approved' | 'rejected'
@@ -209,6 +211,15 @@ export async function fetchContestDetail(contestID: string): Promise<Contest> {
   const response = await apiFetch(apiUrl(`/api/contests/${contestID}`))
   await mustOK(response, '获取赛事详情失败')
   return await response.json() as Contest
+}
+
+export async function cancelContest(contestID: string, reason: string): Promise<void> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/cancel`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  })
+  await mustOK(response, '取消赛事失败')
 }
 
 export async function fetchContestChallenges(contestID: string): Promise<ContestChallenge[]> {

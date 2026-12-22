@@ -266,6 +266,8 @@ CREATE TABLE contests (
 
     start_time    DATETIME      NULL,
     end_time      DATETIME      NULL,
+    cancelled_at  DATETIME(6)   NULL,
+    cancellation_reason VARCHAR(500) NULL,
 
     scoring_type  VARCHAR(32)   NOT NULL DEFAULT 'jeopardy',
 

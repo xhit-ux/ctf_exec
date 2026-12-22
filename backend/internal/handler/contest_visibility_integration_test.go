@@ -149,6 +149,8 @@ func TestContestVisibility(t *testing.T) {
 	authenticated.POST("/:id/leave", handler.LeaveContestGin)
 	management := router.Group("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdmin(users, admins))
 	management.POST("/challenges", handler.AddChallengeToContestGin)
+	management.POST("/cancel", handler.CancelContestGin)
+	management.PUT("", handler.UpdateContestGin)
 	management.DELETE("/challenges/:challengeID", handler.RemoveChallengeFromContestGin)
 	management.PUT("/challenges/publication-plans", handler.SetContestPublicationPlansGin)
 	router.GET("/api/admin/contests/:id/challenges/publication-plans", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdminView(users, admins), handler.ListContestPublicationPlansGin)
@@ -250,6 +252,10 @@ func TestContestVisibility(t *testing.T) {
 			t.Fatalf("并行选题状态为 %d / %d，回执 %s / %s", winner.response.Code, loser.response.Code, winner.response.Body, loser.response.Body)
 		}
 		request(http.MethodPost, bindPath(winner.contest), adminToken, http.StatusOK, bindBody)
+		request(http.MethodPost, bindPath(winner.contest), adminToken, http.StatusConflict,
+			fmt.Sprintf(`{"challenge_id":%q,"contest_score":300}`, reused))
+		request(http.MethodPost, bindPath(winner.contest), adminToken, http.StatusBadRequest,
+			fmt.Sprintf(`{"challenge_id":%q}`, reused))
 		var version, snapshotTitle string
 		var savedScore, archivedScore, contestScore int
 		must(db.QueryRow(`SELECT placement.platform_version_before_contest, placement.platform_score_before_contest,
@@ -286,6 +292,45 @@ func TestContestVisibility(t *testing.T) {
 			WHERE p.id=? AND placement.scope='platform'`, winner.contest, reused).Scan(&restoredVersion, &restoredScore, &archiveStatus))
 		if restoredVersion != version || restoredScore != 110 || archiveStatus != "removed" {
 			t.Fatalf("撤下题目后版本、平台分或历史异常：%s，%d，%s", restoredVersion, restoredScore, archiveStatus)
+		}
+		cancelContestID := loser.contest
+		request(http.MethodPost, bindPath(cancelContestID), adminToken, http.StatusOK, bindBody)
+		request(http.MethodPost, "/"+cancelContestID+"/join", outsiderToken, http.StatusOK)
+		originalID, originalVersion := uuid.NewString(), uuid.NewString()
+		exec(`INSERT INTO problems (id, title, category, difficulty, status, platform_score) VALUES (?, '原创赛题', 'misc', 'easy', 'ready', 120)`, originalID)
+		exec(`INSERT INTO problem_versions (id, problem_id, revision, title_at_publication, platform_score_at_publication, problem_status_at_publication)
+			VALUES (?, ?, 1, '原创赛题', 120, 'ready')`, originalVersion, originalID)
+		exec(`INSERT INTO problem_placements (problem_id, problem_version_id, scope, contest_id) VALUES (?, ?, 'contest', ?)`,
+			originalID, originalVersion, cancelContestID)
+		exec(`INSERT INTO contest_challenge_archive (id, contest_id, problem_id, problem_version_id, title_at_binding, sort_order, source_type, association_status)
+			VALUES (?, ?, ?, ?, '原创赛题', 0, 'original', 'active')`, uuid.NewString(), cancelContestID, originalID, originalVersion)
+		must(contests.AddChallengeToContest(cancelContestID, originalID, &models.ContestChallengeBindRequest{ContestScore: &points}))
+		cancelPath := "/admin/contests/" + cancelContestID + "/cancel"
+		request(http.MethodPost, cancelPath, observerToken, http.StatusForbidden, `{"reason":"活动取消"}`)
+		request(http.MethodPost, cancelPath, adminToken, http.StatusBadRequest, `{"reason":" "}`)
+		request(http.MethodGet, platformPath, "", http.StatusNotFound)
+		request(http.MethodPost, cancelPath, adminToken, http.StatusOK, `{"reason":"活动取消"}`)
+		request(http.MethodPost, cancelPath, adminToken, http.StatusOK, `{"reason":"重复提交"}`)
+		cancelled := detail(outsiderToken, cancelContestID)
+		if cancelled.CancelledAt == nil || cancelled.CancellationReason != "活动取消" || !cancelled.IsParticipant {
+			t.Fatalf("取消公告或报名历史错误：%+v", cancelled)
+		}
+		request(http.MethodGet, platformPath, "", http.StatusOK)
+		request(http.MethodGet, "/problems/"+originalID, "", http.StatusNotFound)
+		request(http.MethodGet, "/"+cancelContestID+"/challenges", outsiderToken, http.StatusForbidden)
+		request(http.MethodPost, "/"+cancelContestID+"/join", playerToken, http.StatusConflict)
+		request(http.MethodPost, bindPath(cancelContestID), adminToken, http.StatusForbidden, bindBody)
+		request(http.MethodPut, bindPath(cancelContestID)+"/publication-plans", adminToken, http.StatusConflict,
+			fmt.Sprintf(`{"items":[{"problem_id":%q,"public_at":%q}]}`, reused, end.Format(time.RFC3339)))
+		request(http.MethodPut, "/admin/contests/"+cancelContestID, adminToken, http.StatusConflict, `{"title":"重新发布"}`)
+		request(http.MethodDelete, "/admin/contests/"+cancelContestID, adminToken, http.StatusConflict)
+		var audits, histories int
+		must(db.QueryRow(`SELECT COUNT(*) FROM user_activity_logs WHERE target_id=? AND action_type='contest_cancelled'
+			AND details->>'$.reason'='活动取消'`, cancelContestID).Scan(&audits))
+		must(db.QueryRow(`SELECT COUNT(*) FROM contest_challenge_archive WHERE contest_id=? AND association_status='removed'`,
+			cancelContestID).Scan(&histories))
+		if audits != 1 || histories != 2 {
+			t.Fatalf("取消赛事审计或赛题历史错误：%d，%d", audits, histories)
 		}
 	}
 

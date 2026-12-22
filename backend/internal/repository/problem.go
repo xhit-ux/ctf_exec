@@ -185,7 +185,7 @@ func (r *ProblemRepository) RequireContestProblemAccess(problemID, contestID, us
 	if err != nil {
 		return nil, err
 	}
-	if !view.CanReadChallengesAt(time.Now()) {
+	if view.CancelledAt != nil || !view.CanReadChallengesAt(time.Now()) {
 		return nil, apperr.New(apperr.ErrForbidden, "当前无权查看赛事题目")
 	}
 	bound, err := contests.IsProblemInContest(contestID, problemID)

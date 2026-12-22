@@ -75,8 +75,10 @@ func (r *ContestRepository) CreateContest(req *models.CreateContestRequest, crea
 
 func (r *ContestRepository) GetContestByID(contestID string) (*models.Contest, error) {
 	contest := &models.Contest{}
+	var cancelledAt sql.NullString
 	query := `
-		SELECT id, title, COALESCE(description, ''), COALESCE(cover_image, ''), visibility, created_by, start_time, end_time, scoring_type, created_at, updated_at
+		SELECT id, title, COALESCE(description, ''), COALESCE(cover_image, ''), visibility, created_by, start_time, end_time,
+		       scoring_type, created_at, updated_at, CAST(cancelled_at AS CHAR), COALESCE(cancellation_reason, '')
 		FROM contests
 		WHERE id = ?
 	`
@@ -93,6 +95,8 @@ func (r *ContestRepository) GetContestByID(contestID string) (*models.Contest, e
 		&contest.ScoringType,
 		&contest.CreatedAt,
 		&contest.UpdatedAt,
+		&cancelledAt,
+		&contest.CancellationReason,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -101,7 +105,7 @@ func (r *ContestRepository) GetContestByID(contestID string) (*models.Contest, e
 		return nil, fmt.Errorf("查询赛事失败: %w", err)
 	}
 
-	return contest, nil
+	return contest, readContestCancellation(contest, cancelledAt)
 }
 
 func (r *ContestRepository) GetServerTime() (string, error) {
@@ -133,6 +137,9 @@ func (r *ContestRepository) UpdateContest(ctx context.Context, contestID string,
 	schedule, err := lockContestScheduleTx(ctx, tx, contestID)
 	if err != nil {
 		return err
+	}
+	if schedule.cancelled {
+		return apperr.New(apperr.ErrConflict, "赛事已取消，无法修改赛事信息")
 	}
 	previousEnd := schedule.endsAt
 	if previousEnd != nil && !schedule.now.Before(*previousEnd) {
@@ -213,8 +220,9 @@ func (r *ContestRepository) DeleteContest(ctx context.Context, contestID string)
 		EXISTS(SELECT 1 FROM contest_participants WHERE contest_id = ?) OR
 		EXISTS(SELECT 1 FROM submissions WHERE contest_id = ?) OR
 		EXISTS(SELECT 1 FROM contest_scores WHERE contest_id = ?) OR
-		EXISTS(SELECT 1 FROM contest_challenge_archive WHERE contest_id = ? AND source_type <> 'legacy')`,
-		contestID, contestID, contestID, contestID).Scan(&hasHistory); err != nil {
+		EXISTS(SELECT 1 FROM contest_challenge_archive WHERE contest_id = ? AND source_type <> 'legacy') OR
+		EXISTS(SELECT 1 FROM contests WHERE id = ? AND cancelled_at IS NOT NULL)`,
+		contestID, contestID, contestID, contestID, contestID).Scan(&hasHistory); err != nil {
 		return fmt.Errorf("检查赛事历史失败: %w", err)
 	}
 	if hasHistory {
@@ -228,35 +236,37 @@ func (r *ContestRepository) DeleteContest(ctx context.Context, contestID string)
 
 // AddChallengeToContest 编排题目入赛事，写入 contest_challenges 全部 5 个计分字段。
 func (r *ContestRepository) AddChallengeToContest(contestID, challengeID string, req *models.ContestChallengeBindRequest) error {
-	return saveContestChallenge(r.db.Exec, contestID, challengeID, req)
+	scoring, err := contestChallengeBindingScore(req)
+	if err != nil {
+		return err
+	}
+	return saveContestChallenge(r.db.Exec, contestID, challengeID, scoring)
 }
 
-func saveContestChallenge(exec func(string, ...any) (sql.Result, error), contestID, challengeID string, req *models.ContestChallengeBindRequest) error {
+func contestChallengeBindingScore(req *models.ContestChallengeBindRequest) (models.ContestChallenge, error) {
 	if req == nil {
-		return apperr.New(apperr.ErrBadRequest, "绑定参数为空")
+		return models.ContestChallenge{}, apperr.New(apperr.ErrBadRequest, "绑定参数为空")
 	}
-	contestScore := 500
+	scoring := models.ContestChallenge{ContestScore: 500, IsDynamicScore: req.IsDynamicScore}
 	if req.ContestScore != nil {
-		contestScore = *req.ContestScore
+		scoring.ContestScore = *req.ContestScore
 	}
-	if contestScore <= 0 || (!req.IsDynamicScore && req.ContestScore == nil) {
-		return apperr.New(apperr.ErrBadRequest, "contest_score 必须大于 0，固定计分时必填")
+	if scoring.ContestScore <= 0 || (!req.IsDynamicScore && req.ContestScore == nil) {
+		return models.ContestChallenge{}, apperr.New(apperr.ErrBadRequest, "contest_score 必须大于 0，固定计分时必填")
 	}
-	sortOrder := 0
 	if req.SortOrder != nil {
-		sortOrder = *req.SortOrder
+		scoring.SortOrder = *req.SortOrder
 	}
-
-	var initial, minScore, decay interface{}
 	if req.IsDynamicScore {
 		if err := validateDynamicContestScores(req.InitialScore, req.MinScore, req.DecayConstant); err != nil {
-			return err
+			return models.ContestChallenge{}, err
 		}
-		initial = *req.InitialScore
-		minScore = *req.MinScore
-		decay = *req.DecayConstant
+		scoring.InitialScore, scoring.MinScore, scoring.DecayConstant = req.InitialScore, req.MinScore, req.DecayConstant
 	}
+	return scoring, nil
+}
 
+func saveContestChallenge(exec func(string, ...any) (sql.Result, error), contestID, challengeID string, scoring models.ContestChallenge) error {
 	query := `
 		INSERT INTO contest_challenges (
 			contest_id, challenge_id,
@@ -272,7 +282,8 @@ func saveContestChallenge(exec func(string, ...any) (sql.Result, error), contest
 			sort_order       = VALUES(sort_order)
 	`
 
-	if _, err := exec(query, contestID, challengeID, contestScore, req.IsDynamicScore, initial, minScore, decay, sortOrder); err != nil {
+	if _, err := exec(query, contestID, challengeID, scoring.ContestScore, scoring.IsDynamicScore,
+		scoring.InitialScore, scoring.MinScore, scoring.DecayConstant, scoring.SortOrder); err != nil {
 		var mysqlErr *mysql.MySQLError
 		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1452 {
 			return apperr.New(apperr.ErrNotFound, "赛事或题目不存在")
@@ -294,6 +305,28 @@ func (r *ContestRepository) UpdateContestChallenge(contestID, challengeID string
 	}
 	defer tx.Rollback()
 
+	var cancelled, activePlacement bool
+	var startAt sql.NullTime
+	if err := tx.QueryRow(`SELECT c.cancelled_at IS NOT NULL, c.start_time, EXISTS(
+		SELECT 1 FROM contest_challenge_archive archive WHERE archive.contest_id=c.id AND archive.active_problem_id=?
+	) FROM contests c WHERE c.id=? FOR UPDATE`, challengeID, contestID).Scan(&cancelled, &startAt, &activePlacement); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperr.New(apperr.ErrNotFound, "赛事不存在")
+		}
+		return err
+	}
+	if cancelled {
+		return apperr.New(apperr.ErrConflict, "赛事已取消，无法修改题目计分")
+	}
+	if activePlacement && startAt.Valid {
+		now, err := contestPublicationClock(context.Background(), tx)
+		if err != nil {
+			return err
+		}
+		if !now.Before(startAt.Time) {
+			return apperr.New(apperr.ErrConflict, "赛事已开始，无法修改题目计分")
+		}
+	}
 	current, err := readContestChallengeScoringConfig(contestID, challengeID, tx.QueryRow(contestChallengeScoringQuery+" FOR UPDATE", contestID, challengeID))
 	if err != nil {
 		return err
@@ -353,11 +386,15 @@ func (r *ContestRepository) RemoveChallengeFromContest(ctx context.Context, cont
 	defer tx.Rollback()
 
 	var startAt sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT start_time FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&startAt); err != nil {
+	var cancelled bool
+	if err := tx.QueryRowContext(ctx, `SELECT start_time, cancelled_at IS NOT NULL FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&startAt, &cancelled); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return apperr.New(apperr.ErrNotFound, "赛事不存在")
 		}
 		return err
+	}
+	if cancelled {
+		return apperr.New(apperr.ErrConflict, "赛事已取消，无法移除赛题")
 	}
 	var lockedID string
 	if err := tx.QueryRowContext(ctx, `SELECT challenge_id FROM contest_challenges
@@ -692,7 +729,8 @@ func (r *ContestRepository) ListAdminContests(offset, limit int, keyword, visibi
 
 	query := `
 		SELECT c.id, c.title, COALESCE(c.description, ''), COALESCE(c.cover_image, ''), c.visibility,
-		       c.created_by, c.start_time, c.end_time, c.scoring_type, c.created_at, c.updated_at
+		       c.created_by, c.start_time, c.end_time, c.scoring_type, c.created_at, c.updated_at,
+		       CAST(c.cancelled_at AS CHAR), COALESCE(c.cancellation_reason, '')
 		FROM contests c
 	` + whereSQL + `
 		ORDER BY c.created_at DESC
@@ -712,6 +750,7 @@ func (r *ContestRepository) ListAdminContests(offset, limit int, keyword, visibi
 	items := make([]*models.Contest, 0, limit)
 	for rows.Next() {
 		item := &models.Contest{}
+		var cancelledAt sql.NullString
 		if err := rows.Scan(
 			&item.ID,
 			&item.Title,
@@ -724,8 +763,13 @@ func (r *ContestRepository) ListAdminContests(offset, limit int, keyword, visibi
 			&item.ScoringType,
 			&item.CreatedAt,
 			&item.UpdatedAt,
+			&cancelledAt,
+			&item.CancellationReason,
 		); err != nil {
 			return nil, 0, fmt.Errorf("扫描赛事数据失败: %w", err)
+		}
+		if err := readContestCancellation(item, cancelledAt); err != nil {
+			return nil, 0, err
 		}
 		items = append(items, item)
 	}

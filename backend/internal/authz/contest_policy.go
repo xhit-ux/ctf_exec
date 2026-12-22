@@ -27,7 +27,7 @@ func CanManageContest(user *models.User, contestID string, repo repository.Conte
 
 // CanEditProblemInContest 判断是否可以在赛事中管理题目。
 func CanEditProblemInContest(user *models.User, contest *models.Contest, contestID string, repo repository.ContestAdminRepository) (bool, error) {
-	if contest == nil {
+	if contest == nil || contest.CancelledAt != nil {
 		return false, nil
 	}
 
