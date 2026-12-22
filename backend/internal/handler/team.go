@@ -241,7 +241,33 @@ func (h *TeamHandler) GetTeamPublicGin(c *gin.Context) {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
+	if viewerID := viewerUserID(c); viewerID != "" && team.DissolvedAt != nil {
+		team.CanReactivate, err = h.teamRepo.CanReactivateTeam(teamID, viewerID)
+		if err != nil {
+			writeError(c, err, http.StatusInternalServerError)
+			return
+		}
+	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, team)
+}
+
+func (h *TeamHandler) ReactivateTeamGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req models.ReactivateTeamRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBadRequest(c, "请求格式错误")
+		return
+	}
+	teamID := c.Param("id")
+	if err := h.teamService.ReactivateTeam(teamID, claims.UserID, req.Name); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": teamID})
 }
 
 func (h *TeamHandler) TransferTeamCaptainGin(c *gin.Context) {

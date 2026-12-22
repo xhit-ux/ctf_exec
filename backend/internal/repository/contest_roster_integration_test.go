@@ -161,8 +161,11 @@ func TestContestRosterFreeze(t *testing.T) {
 	must(teams.DissolveTeam(captain))
 	_, err = teams.GetTeamByUserID(member)
 	expect(err, apperr.ErrNotFound)
-	_, err = teams.GetTeamByID(team.ID)
-	expect(err, apperr.ErrNotFound)
+	archived, err := teams.GetTeamByID(team.ID)
+	must(err)
+	if archived.DissolvedAt == nil || archived.ID != team.ID || archived.InviteCode != "" {
+		t.Fatal("解散后的原队伍详情缺失，或仍显示邀请码")
+	}
 	checkRoster(member, &team.ID)
 	count, err := users.GetContestsParticipatedCount(member)
 	must(err)

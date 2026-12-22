@@ -12,6 +12,8 @@ type Team struct {
 	SolvedCount        int                `json:"solved_count"`
 	CreatedAt          time.Time          `json:"created_at"`
 	UpdatedAt          time.Time          `json:"updated_at"`
+	DissolvedAt        *time.Time         `json:"dissolved_at,omitempty"`
+	CanReactivate      bool               `json:"can_reactivate,omitempty"`
 	Members            []*TeamMemberUser  `json:"members,omitempty"`
 	MembershipHistory  []TeamMemberPeriod `json:"membership_history,omitempty"`
 }
@@ -52,6 +54,10 @@ type JoinTeamRequest struct {
 
 type TransferTeamCaptainRequest struct {
 	UserID string `json:"user_id" binding:"required,uuid"`
+}
+
+type ReactivateTeamRequest struct {
+	Name string `json:"name"`
 }
 
 type TeamCreationEligibility struct {

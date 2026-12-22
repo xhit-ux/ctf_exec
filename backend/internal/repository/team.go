@@ -135,7 +135,7 @@ func (r *TeamRepository) CreateTeam(userID string, name string) (*models.Team, e
 	}, nil
 }
 
-// GetTeamByID 获取队伍详情 (包含动态计算的积分和解题数)
+// GetTeamByID 获取公开队伍详情，解散后继续使用原队伍 ID。
 func (r *TeamRepository) GetTeamByID(teamID string) (*models.Team, error) {
 	return getTeamByID(r.db, teamID, "")
 }
@@ -143,19 +143,19 @@ func (r *TeamRepository) GetTeamByID(teamID string) (*models.Team, error) {
 func getTeamByID(db teamQueryer, teamID string, viewerID string) (*models.Team, error) {
 	team := &models.Team{}
 	err := db.QueryRow(`
-		SELECT t.id, t.name, IF(t.leader_id = ?, COALESCE(t.invite_code, ''), ''),
-		       IF(t.leader_id = ?, t.invite_member_joined, FALSE), t.leader_id,
+		SELECT t.id, t.name, IF(t.leader_id = ? AND t.dissolved_at IS NULL, COALESCE(t.invite_code, ''), ''),
+		       IF(t.leader_id = ? AND t.dissolved_at IS NULL, t.invite_member_joined, FALSE), COALESCE(t.leader_id, ''),
 		       COALESCE(SUM(u.score), 0) as total_score, 
 		       COALESCE(SUM(u.solved_count), 0) as total_solved, 
-		       t.created_at, t.updated_at
+		       t.created_at, t.updated_at, t.dissolved_at
 		FROM teams t
 		LEFT JOIN team_members tm ON t.id = tm.team_id
 		LEFT JOIN users u ON tm.user_id = u.id
-		WHERE t.id = ? AND t.dissolved_at IS NULL
+		WHERE t.id = ?
 		GROUP BY t.id
 	`, viewerID, viewerID, teamID).Scan(
 		&team.ID, &team.Name, &team.InviteCode, &team.InviteMemberJoined, &team.LeaderID,
-		&team.Score, &team.SolvedCount, &team.CreatedAt, &team.UpdatedAt,
+		&team.Score, &team.SolvedCount, &team.CreatedAt, &team.UpdatedAt, &team.DissolvedAt,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -526,6 +526,10 @@ func changeTeamName(tx *sql.Tx, teamID, name string) error {
 		return err
 	}
 	_, err := tx.Exec("UPDATE teams SET name = ?, updated_at = ? WHERE id = ?", name, time.Now(), teamID)
+	return teamNameWriteError(err)
+}
+
+func teamNameWriteError(err error) error {
 	var duplicate *mysql.MySQLError
 	if errors.As(err, &duplicate) && duplicate.Number == 1062 {
 		return apperr.New(apperr.ErrConflict, "队伍名称已存在")
@@ -696,8 +700,8 @@ func (r *TeamRepository) DissolveTeam(userID string) error {
 		WHERE team_id = ? AND ended_at IS NULL`, teamID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE teams SET dissolved_at = CURRENT_TIMESTAMP, invite_code = NULL,
-		invite_member_joined = FALSE WHERE id = ?`, teamID); err != nil {
+	if _, err := tx.Exec(`UPDATE teams SET dissolved_at = CURRENT_TIMESTAMP, last_dissolved_leader_id = leader_id,
+		invite_code = NULL, invite_member_joined = FALSE WHERE id = ?`, teamID); err != nil {
 		return err
 	}
 

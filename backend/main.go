@@ -390,6 +390,7 @@ func main() {
 			teams.GET("/my", teamHandler.GetMyTeamGin)
 			teams.POST("/invite", teamHandler.ResetTeamInviteCodeGin)
 			teams.PUT("/:id/leader", teamHandler.TransferTeamCaptainGin)
+			teams.POST("/:id/reactivate", teamHandler.ReactivateTeamGin)
 			teams.DELETE("/leave", teamHandler.LeaveTeamGin)
 			teams.DELETE("/dissolve", teamHandler.DissolveTeamGin)
 			teams.PUT("/update", teamHandler.UpdateTeamGin)

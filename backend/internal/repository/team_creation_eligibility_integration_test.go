@@ -166,10 +166,11 @@ func TestTeamCreationEligibility(t *testing.T) {
 			must(db.QueryRow("SHOW CREATE TABLE "+table).Scan(&name, &ddl))
 			exec(ddl)
 		}
-		exec("ALTER TABLE teams DROP COLUMN creator_id, DROP COLUMN invite_member_joined, MODIFY invite_code VARCHAR(32) NOT NULL")
+		exec(`ALTER TABLE teams DROP COLUMN creator_id, DROP COLUMN last_dissolved_leader_id,
+			DROP COLUMN invite_member_joined, MODIFY invite_code VARCHAR(32) NOT NULL`)
 		exec("INSERT INTO site_settings SELECT * FROM ctf_exec.site_settings")
-		legacy, teamRosterUser, individual := uuid.NewString(), uuid.NewString(), uuid.NewString()
-		for _, user := range []string{legacy, teamRosterUser, individual} {
+		legacy, teamRosterUser, individual, historicalCaptain := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
+		for _, user := range []string{legacy, teamRosterUser, individual, historicalCaptain} {
 			exec(`INSERT INTO users (id, username, password_hash, score) VALUES (?, ?, 'legacy', 1000)`, user, "legacy_"+user[:8])
 		}
 		teamID, teamContest, soloContest := uuid.NewString(), uuid.NewString(), uuid.NewString()
@@ -192,7 +193,8 @@ func TestTeamCreationEligibility(t *testing.T) {
 			must(migrationdb.ApplyMigrations(t.Context(), oldDB, files))
 		}
 		dissolvedID := uuid.NewString()
-		exec(`INSERT INTO teams (id, name, invite_code, dissolved_at) VALUES (?, 'Dissolved legacy team', ?, NOW())`, dissolvedID, dissolvedID[:12])
+		exec(`INSERT INTO teams (id, name, invite_code, dissolved_at, leader_id)
+			VALUES (?, 'Dissolved legacy team', ?, NOW(), ?)`, dissolvedID, dissolvedID[:12], historicalCaptain)
 		inviteMigration, err := os.ReadFile("../../../db/migrations/20261213_31_01_team_single_use_invites.sql")
 		must(err)
 		files["20261213_31_01_team_single_use_invites.sql"] = &fstest.MapFile{Data: inviteMigration}
@@ -212,6 +214,12 @@ func TestTeamCreationEligibility(t *testing.T) {
 		for range 2 {
 			must(migrationdb.ApplyMigrations(t.Context(), oldDB, files))
 		}
+		reactivationMigration, err := os.ReadFile("../../../db/migrations/20261213_31_03_team_reactivation.sql")
+		must(err)
+		files["20261213_31_03_team_reactivation.sql"] = &fstest.MapFile{Data: reactivationMigration}
+		for range 2 {
+			must(migrationdb.ApplyMigrations(t.Context(), oldDB, files))
+		}
 		oldTeams := NewTeamRepository(oldDB)
 		var periods int
 		must(oldDB.QueryRow(`SELECT COUNT(*) FROM team_membership_history h
@@ -221,12 +229,28 @@ func TestTeamCreationEligibility(t *testing.T) {
 		if periods != 1 {
 			t.Fatalf("旧成员回填了 %d 个已知区间，预期 1 个", periods)
 		}
-		for userID, expected := range map[string]string{legacy: "used", teamRosterUser: "used", individual: "review_required"} {
+		for userID, expected := range map[string]string{
+			legacy: "used", teamRosterUser: "used", individual: "review_required", historicalCaptain: "used",
+		} {
 			got, err := oldTeams.GetTeamCreationEligibility(userID)
 			if err != nil || got.FirstMembership != expected || got.CreationHistoryVerified || got.CanCreate ||
 				got.RemainingCreations != nil {
 				t.Fatalf("旧账号 %s 的迁移结果 %+v，错误 %v", userID, got, err)
 			}
+		}
+		var creator, lastCaptain sql.NullString
+		must(oldDB.QueryRow("SELECT creator_id, last_dissolved_leader_id FROM teams WHERE id = ?", dissolvedID).
+			Scan(&creator, &lastCaptain))
+		if creator.Valid || lastCaptain.String != historicalCaptain {
+			t.Fatal("旧队伍迁移未保留最后队长，或推断了未知的创立者")
+		}
+		canReactivate, err := oldTeams.CanReactivateTeam(dissolvedID, historicalCaptain)
+		must(err)
+		if !canReactivate {
+			t.Fatal("旧队伍最后队长缺少激活资格")
+		}
+		if err := oldTeams.ReactivateTeam(dissolvedID, individual, ""); !errors.Is(err, apperr.ErrForbidden) {
+			t.Fatalf("无创立证据的旧账号重新激活返回 %v", err)
 		}
 		oldUsers := NewUserRepository(oldDB)
 		rootCreated, err := oldUsers.EnsureRootUser(uuid.NewString())

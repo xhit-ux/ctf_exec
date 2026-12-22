@@ -76,6 +76,7 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 	memberID, memberToken := account(models.RoleUser)
 	newcomerID, newcomerToken := account(models.RoleUser)
 	_, adminToken := account(models.RoleSiteAdmin)
+	_, replacementToken := account(models.RoleUser)
 
 	handler := NewTeamHandler(teams, service.NewTeamService(teams))
 	router := gin.New()
@@ -86,6 +87,8 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 	api.POST("/invite", handler.ResetTeamInviteCodeGin)
 	api.PUT("/:id/leader", handler.TransferTeamCaptainGin)
 	api.DELETE("/leave", handler.LeaveTeamGin)
+	api.DELETE("/dissolve", handler.DissolveTeamGin)
+	api.POST("/:id/reactivate", handler.ReactivateTeamGin)
 	router.GET("/api/teams/public", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions), handler.GetTeamPublicGin)
 	userHandler := NewUserHandler(users, nil, cache, sessions)
 	router.GET("/api/users/profile/:username", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions), userHandler.GetProfileGin)
@@ -100,7 +103,7 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
 		router.ServeHTTP(response, req)
-		if response.Code != expectedCode {
+		if expectedCode != 0 && response.Code != expectedCode {
 			t.Fatalf("%s %s 返回 %d，预期 %d", method, path, response.Code, expectedCode)
 		}
 		return response
@@ -212,4 +215,72 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 		profile.TeamMemberships[0].RoleInTeam != "member" || profile.TeamMemberships[0].EndedAt == nil {
 		t.Fatal("个人履历未显示离队后的成员区间")
 	}
+
+	request(http.MethodPut, leaderPath, captainToken, leaderBody(newcomerID), http.StatusOK)
+	beforeDissolving := readTeam(request(http.MethodGet, "/my", newcomerToken, "", http.StatusOK))
+	request(http.MethodDelete, "/dissolve", newcomerToken, "", http.StatusOK)
+	request(http.MethodGet, "/my", newcomerToken, "", http.StatusNotFound)
+	for _, token := range []string{captainToken, newcomerToken} {
+		archived := readTeam(request(http.MethodGet, "/public?id="+created.ID, token, "", http.StatusOK))
+		if archived.ID != created.ID || archived.DissolvedAt == nil || !archived.CanReactivate ||
+			archived.InviteCode != "" || len(archived.MembershipHistory) != 9 {
+			t.Fatal("首任或解散时的队长未读到解散档案和激活入口")
+		}
+	}
+	archived := readTeam(request(http.MethodGet, "/public?id="+created.ID, memberToken, "", http.StatusOK))
+	if archived.CanReactivate {
+		t.Fatal("旧成员获得重新激活资格")
+	}
+	reactivatePath := "/" + created.ID + "/reactivate"
+	request(http.MethodPost, reactivatePath, memberToken, `{}`, http.StatusForbidden)
+	replacement := readTeam(request(http.MethodPost, "", replacementToken, `{"name":"`+created.Name+`"}`, http.StatusOK))
+	t.Cleanup(func() {
+		if _, err := db.Exec("DELETE FROM teams WHERE id = ?", replacement.ID); err != nil {
+			t.Error(err)
+		}
+	})
+	request(http.MethodPost, reactivatePath, captainToken, `{}`, http.StatusConflict)
+	request(http.MethodPost, "/join", newcomerToken, joinBody(replacement.InviteCode), http.StatusOK)
+	request(http.MethodPost, reactivatePath, newcomerToken, `{"name":"Recovered team"}`, http.StatusConflict)
+	request(http.MethodDelete, "/leave", newcomerToken, "", http.StatusOK)
+
+	name := "Recovered " + uuid.NewString()[:8]
+	body := `{"name":"` + name + `"}`
+	results := make(chan int, 2)
+	for _, token := range []string{captainToken, newcomerToken} {
+		go func() {
+			results <- request(http.MethodPost, reactivatePath, token, body, 0).Code
+		}()
+	}
+	first, second := <-results, <-results
+	if !((first == http.StatusOK && second == http.StatusConflict) || (first == http.StatusConflict && second == http.StatusOK)) {
+		t.Fatalf("并发激活应有一次成功和一次冲突，收到 %d 和 %d", first, second)
+	}
+	reopened := readTeam(request(http.MethodGet, "/public?id="+created.ID, "", "", http.StatusOK))
+	if reopened.ID != created.ID || reopened.Name != name || reopened.DissolvedAt != nil ||
+		len(reopened.Members) != 1 || len(reopened.MembershipHistory) != 10 {
+		t.Fatal("重新激活未保留原队伍 ID、历史或唯一现任队长")
+	}
+	winnerToken, remaining := captainToken, 2
+	if reopened.LeaderID == newcomerID {
+		winnerToken, remaining = newcomerToken, 3
+	} else if reopened.LeaderID != captainID {
+		t.Fatal("重新激活人不具备资格")
+	}
+	activated := readTeam(request(http.MethodGet, "/my", winnerToken, "", http.StatusOK))
+	if activated.InviteCode == "" || activated.InviteCode == beforeDissolving.InviteCode {
+		t.Fatal("激活后未生成新邀请码")
+	}
+	request(http.MethodPost, reactivatePath, winnerToken, body, http.StatusOK)
+	retry := readTeam(request(http.MethodGet, "/my", winnerToken, "", http.StatusOK))
+	if retry.InviteCode != activated.InviteCode {
+		t.Fatal("重复激活使新邀请码失效")
+	}
+	eligibility, err := teams.GetTeamCreationEligibility(reopened.LeaderID)
+	must(err)
+	if eligibility.PlatformScore != 0 || eligibility.RemainingCreations == nil || *eligibility.RemainingCreations != remaining {
+		t.Fatal("激活应允许 0 分账号，且不消耗建队额度")
+	}
+	request(http.MethodPost, "/join", memberToken, joinBody(beforeDissolving.InviteCode), http.StatusBadRequest)
+	request(http.MethodPost, "/join", memberToken, joinBody(activated.InviteCode), http.StatusOK)
 }

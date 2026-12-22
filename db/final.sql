@@ -193,6 +193,7 @@ CREATE TABLE teams (
     invite_member_joined BOOLEAN NOT NULL DEFAULT FALSE,
     leader_id    CHAR(36)     NULL,
     creator_id   CHAR(36)     NULL,
+    last_dissolved_leader_id CHAR(36) NULL,
 
     score        INT          NOT NULL DEFAULT 0,
     solved_count INT          NOT NULL DEFAULT 0,

@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { Link } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import ContestHistory from '../components/profile/ContestHistory'
 import TeamCaptainTransferButton from '../components/TeamCaptainTransferButton'
@@ -39,6 +40,7 @@ interface TeamCreationEligibility {
 export default function MyTeam() {
     const { user } = useAuth()
     const [team, setTeam] = useState<Team | null>(null)
+    const [dissolvedTeamID, setDissolvedTeamID] = useState('')
     const [loading, setLoading] = useState(true)
     const [createName, setCreateName] = useState('')
     const [inviteCode, setInviteCode] = useState('')
@@ -285,6 +287,7 @@ export default function MyTeam() {
 
             if (response.ok) {
                 teamRequest.current++
+                setDissolvedTeamID(team?.id || '')
                 setTeam(null)
                 fetchEligibility()
                 setMessage({ type: 'success', text: '队伍已解散' })
@@ -314,6 +317,10 @@ export default function MyTeam() {
                     }`}>
                     <span>{message.text}</span>
                 </div>
+            )}
+
+            {!team && dissolvedTeamID && (
+                <Link to={`/team/${dissolvedTeamID}`} className="font-semibold text-blue-700">查看已解散队伍</Link>
             )}
 
             {!team ? (

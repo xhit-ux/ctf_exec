@@ -14,6 +14,7 @@ type TeamService interface {
 	GetMyTeam(userID string) (*models.Team, error)
 	LeaveTeam(userID string) error
 	DissolveTeam(userID string) error
+	ReactivateTeam(teamID string, userID string, name string) error
 	GetTeamLeaderboard(limit int) ([]*models.TeamLeaderboardEntry, error)
 	GetTeamPublic(teamID string) (*models.Team, error)
 	UpdateTeam(userID string, name string) error
@@ -32,12 +33,8 @@ func NewTeamService(teamRepo *repository.TeamRepository) *TeamServiceImpl {
 
 // CreateTeam 创建队伍
 func (s *TeamServiceImpl) CreateTeam(userID string, name string) (*models.Team, error) {
-	// 验证队伍名称
-	if name == "" {
-		return nil, apperr.New(apperr.ErrBadRequest, "队伍名称不能为空")
-	}
-	if len(name) < 2 || len(name) > 32 {
-		return nil, apperr.New(apperr.ErrBadRequest, "队伍名称长度应在 2-32 个字符之间")
+	if err := validateTeamName(name); err != nil {
+		return nil, err
 	}
 
 	team, err := s.teamRepo.CreateTeam(userID, name)
@@ -89,6 +86,18 @@ func (s *TeamServiceImpl) DissolveTeam(userID string) error {
 		return wrapServiceError("解散队伍失败", err)
 	}
 
+	return nil
+}
+
+func (s *TeamServiceImpl) ReactivateTeam(teamID, userID, name string) error {
+	if name != "" {
+		if err := validateTeamName(name); err != nil {
+			return err
+		}
+	}
+	if err := s.teamRepo.ReactivateTeam(teamID, userID, name); err != nil {
+		return wrapServiceError("重新激活队伍失败", err)
+	}
 	return nil
 }
 
@@ -147,12 +156,8 @@ func (s *TeamServiceImpl) UpdateTeam(userID string, name string) error {
 		return apperr.New(apperr.ErrForbidden, "只有队长可以修改队伍信息")
 	}
 
-	// 验证队伍名称
-	if name == "" {
-		return apperr.New(apperr.ErrBadRequest, "队伍名称不能为空")
-	}
-	if len(name) < 2 || len(name) > 32 {
-		return apperr.New(apperr.ErrBadRequest, "队伍名称长度应在 2-32 个字符之间")
+	if err := validateTeamName(name); err != nil {
+		return err
 	}
 
 	err = s.teamRepo.UpdateTeam(team.ID, userID, name)
@@ -160,6 +165,16 @@ func (s *TeamServiceImpl) UpdateTeam(userID string, name string) error {
 		return wrapServiceError("更新队伍信息失败", err)
 	}
 
+	return nil
+}
+
+func validateTeamName(name string) error {
+	if name == "" {
+		return apperr.New(apperr.ErrBadRequest, "队伍名称不能为空")
+	}
+	if len(name) < 2 || len(name) > 32 {
+		return apperr.New(apperr.ErrBadRequest, "队伍名称长度应在 2-32 个字符之间")
+	}
 	return nil
 }
 
