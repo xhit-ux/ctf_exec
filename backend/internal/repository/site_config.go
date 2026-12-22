@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -125,6 +126,20 @@ func (r *SiteConfigRepository) GetContestRulesForUpdate(tx *sql.Tx) (models.Cont
 	return rules, nil
 }
 
+// GetContestRulesAtTx 在配置版本锁内按开赛时刻读规则，延迟建轮也沿用原版本。
+func (r *SiteConfigRepository) GetContestRulesAtTx(ctx context.Context, tx *sql.Tx, startsAt time.Time) (models.ContestRules, error) {
+	var rules models.ContestRules
+	err := tx.QueryRowContext(ctx, `SELECT config_version, submission_grace_seconds, team_creation_min_platform_score
+		FROM contest_rule_history WHERE effective_at IS NULL OR effective_at <= ?
+		ORDER BY effective_at DESC, config_version DESC LIMIT 1 FOR SHARE`,
+		startsAt.UTC().Format("2006-01-02 15:04:05.000000")).Scan(
+		&rules.ConfigVersion, &rules.SubmissionGraceSeconds, &rules.TeamCreationMinPlatformScore)
+	if err != nil {
+		return rules, fmt.Errorf("读取开赛时站点参数失败: %w", err)
+	}
+	return rules, nil
+}
+
 // UpdateSiteConfig 更新站点配置并写入审计日志。
 func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, cfg models.SiteConfig, req models.UpdateSiteConfigRequest, ipAddress string) error {
 	tx, err := r.db.Begin()
@@ -200,6 +215,12 @@ func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, cfg models.Si
 	`
 	if _, execErr := tx.Exec(insertLog, uuid.New().String(), operatorID, string(details), ipAddress, time.Now()); execErr != nil {
 		err = fmt.Errorf("写入站点配置审计日志失败: %w", execErr)
+		return err
+	}
+	if _, execErr := tx.Exec(`INSERT INTO contest_rule_history
+		(config_version, effective_at, submission_grace_seconds, team_creation_min_platform_score)
+		VALUES (?, UTC_TIMESTAMP(6), ?, ?)`, rules.ConfigVersion+1, rules.SubmissionGraceSeconds, rules.TeamCreationMinPlatformScore); execErr != nil {
+		err = fmt.Errorf("保存站点规则版本失败: %w", execErr)
 		return err
 	}
 

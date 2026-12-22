@@ -37,6 +37,9 @@ DROP TABLE IF EXISTS contest_roster_members;
 DROP TABLE IF EXISTS contest_participants;
 DROP TABLE IF EXISTS contest_invitations;
 DROP TABLE IF EXISTS contest_enrollment_policy;
+DROP TABLE IF EXISTS contest_challenge_archive;
+DROP TABLE IF EXISTS problem_placements;
+DROP TABLE IF EXISTS problem_versions;
 DROP TABLE IF EXISTS contest_challenges;
 DROP TABLE IF EXISTS leaderboard_global;
 DROP TABLE IF EXISTS contests;
@@ -59,6 +62,7 @@ DROP TABLE IF EXISTS user_follows;
 DROP TABLE IF EXISTS team_members;
 DROP TABLE IF EXISTS teams;
 DROP TABLE IF EXISTS email_change_notices;
+DROP TABLE IF EXISTS contest_rule_history;
 DROP TABLE IF EXISTS site_settings;
 DROP TABLE IF EXISTS users;
 
@@ -906,6 +910,20 @@ INSERT INTO site_settings (config_key, config_value) VALUES
     ('site_config_version', '1'),
     ('contest_submission_grace_seconds', '30'),
     ('team_creation_min_platform_score', '1000');
+
+CREATE TABLE contest_rule_history (
+    config_version BIGINT NOT NULL PRIMARY KEY,
+    effective_at DATETIME(6) NULL COMMENT 'UTC，首次启用历史记录时的基准配置无起始时间',
+    submission_grace_seconds TINYINT UNSIGNED NOT NULL,
+    team_creation_min_platform_score INT NOT NULL,
+    KEY idx_contest_rules_effective (effective_at, config_version),
+    CHECK (config_version > 0),
+    CHECK (submission_grace_seconds <= 60),
+    CHECK (team_creation_min_platform_score >= 0)
+) ENGINE=InnoDB;
+
+INSERT INTO contest_rule_history (config_version, submission_grace_seconds, team_creation_min_platform_score)
+VALUES (1, 30, 1000);
 
 -- ==========================================================
 -- 16. Role Change Logs (Structured Audit)

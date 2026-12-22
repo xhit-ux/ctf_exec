@@ -75,6 +75,9 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	migration, err := os.ReadFile("../../../db/migrations/20261211_01_contest_site_rules.sql")
 	must(err)
 	files := fstest.MapFS{"20261211_01_contest_site_rules.sql": &fstest.MapFile{Data: migration}}
+	history, err := os.ReadFile("../../../db/migrations/20261211_06_contest_rule_history.sql")
+	must(err)
+	files["20261211_06_contest_rule_history.sql"] = &fstest.MapFile{Data: history}
 	must(migrationdb.ApplyMigrations(t.Context(), db, files))
 	must(migrationdb.ApplyMigrations(t.Context(), db, files))
 	var retainedSiteName string
@@ -211,6 +214,23 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	must(err)
 	if rules.SubmissionGraceSeconds != 60 || rules.TeamCreationMinPlatformScore != 1200 || rules.ConfigVersion != retained.ConfigVersion {
 		t.Fatalf("事务读取了不完整配置 %+v", rules)
+	}
+	for _, expected := range []models.ContestRules{
+		{ConfigVersion: 1, SubmissionGraceSeconds: 30, TeamCreationMinPlatformScore: 1000},
+		{ConfigVersion: 2, SubmissionGraceSeconds: 30, TeamCreationMinPlatformScore: 1000},
+		{ConfigVersion: 3, SubmissionGraceSeconds: 60, TeamCreationMinPlatformScore: 1200},
+		{ConfigVersion: 5, SubmissionGraceSeconds: 0, TeamCreationMinPlatformScore: 1200},
+	} {
+		start := time.Unix(0, 0)
+		if expected.ConfigVersion > 1 {
+			must(tx.QueryRowContext(t.Context(), `SELECT effective_at FROM contest_rule_history WHERE config_version=?`,
+				expected.ConfigVersion).Scan(&start))
+		}
+		got, err := settings.GetContestRulesAtTx(t.Context(), tx, start.In(time.FixedZone("UTC+8", 8*3600)))
+		must(err)
+		if got != expected {
+			t.Fatalf("补建轮次取得的开赛配置为 %+v，预期 %+v", got, expected)
+		}
 	}
 	must(tx.Commit())
 	var audit string
