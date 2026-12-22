@@ -10,7 +10,7 @@ import (
 // TeamService 团队服务接口
 type TeamService interface {
 	CreateTeam(userID string, name string) (*models.Team, error)
-	JoinTeam(userID string, inviteCode string) error
+	JoinTeam(userID string, inviteCode string) (string, error)
 	GetMyTeam(userID string) (*models.Team, error)
 	LeaveTeam(userID string) error
 	DissolveTeam(userID string) error
@@ -49,17 +49,17 @@ func (s *TeamServiceImpl) CreateTeam(userID string, name string) (*models.Team, 
 }
 
 // JoinTeam 加入队伍
-func (s *TeamServiceImpl) JoinTeam(userID string, inviteCode string) error {
+func (s *TeamServiceImpl) JoinTeam(userID string, inviteCode string) (string, error) {
 	if inviteCode == "" {
-		return apperr.New(apperr.ErrBadRequest, "邀请码不能为空")
+		return "", apperr.New(apperr.ErrBadRequest, "邀请码不能为空")
 	}
 
-	err := s.teamRepo.JoinTeam(userID, inviteCode)
+	teamID, err := s.teamRepo.JoinTeam(userID, inviteCode)
 	if err != nil {
-		return wrapServiceError("加入队伍失败", err)
+		return "", wrapServiceError("加入队伍失败", err)
 	}
 
-	return nil
+	return teamID, nil
 }
 
 // GetMyTeam 获取用户所属队伍
@@ -127,6 +127,10 @@ func (s *TeamServiceImpl) GetTeamPublic(teamID string) (*models.Team, error) {
 	}
 
 	team.Members = members
+	team.MembershipHistory, err = s.teamRepo.GetTeamMembershipHistory(teamID)
+	if err != nil {
+		return nil, wrapServiceError("获取成员履历失败", err)
+	}
 	return team, nil
 }
 
@@ -151,7 +155,7 @@ func (s *TeamServiceImpl) UpdateTeam(userID string, name string) error {
 		return apperr.New(apperr.ErrBadRequest, "队伍名称长度应在 2-32 个字符之间")
 	}
 
-	err = s.teamRepo.UpdateTeam(team.ID, name)
+	err = s.teamRepo.UpdateTeam(team.ID, userID, name)
 	if err != nil {
 		return wrapServiceError("更新队伍信息失败", err)
 	}
@@ -180,7 +184,7 @@ func (s *TeamServiceImpl) KickMember(userID string, targetUserID string) error {
 		return apperr.New(apperr.ErrForbidden, "只有队长可以踢出成员")
 	}
 
-	err = s.teamRepo.KickMember(team.ID, targetUserID)
+	err = s.teamRepo.KickMember(team.ID, userID, targetUserID)
 	if err != nil {
 		return wrapServiceError("踢出成员失败", err)
 	}

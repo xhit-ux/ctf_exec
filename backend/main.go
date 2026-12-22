@@ -389,6 +389,7 @@ func main() {
 			teams.GET("/creation-eligibility", teamHandler.GetTeamCreationEligibilityGin)
 			teams.GET("/my", teamHandler.GetMyTeamGin)
 			teams.POST("/invite", teamHandler.ResetTeamInviteCodeGin)
+			teams.PUT("/:id/leader", teamHandler.TransferTeamCaptainGin)
 			teams.DELETE("/leave", teamHandler.LeaveTeamGin)
 			teams.DELETE("/dissolve", teamHandler.DissolveTeamGin)
 			teams.PUT("/update", teamHandler.UpdateTeamGin)

@@ -53,24 +53,29 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 	sessions := authsession.NewStore(cache, db)
 	utils.InitJWTConfig(config.JWTConfig{Secret: uuid.NewString() + uuid.NewString(), AccessExpiration: time.Minute})
 	users, teams := repository.NewUserRepository(db), repository.NewTeamRepository(db)
-	account := func() (id, token string) {
+	account := func(role string) (id, token string) {
 		t.Helper()
 		name := "invite_" + uuid.NewString()[:8]
 		user, err := users.CreateUser(&models.RegisterRequest{Username: name, Email: name + "@example.invalid"}, uuid.NewString(), "127.0.0.1")
 		must(err)
+		if role != models.RoleUser {
+			_, err := db.Exec("UPDATE users SET role = ? WHERE id = ?", role, user.ID)
+			must(err)
+		}
 		t.Cleanup(func() {
 			if _, err := db.Exec("DELETE FROM users WHERE id = ?", user.ID); err != nil {
 				t.Error(err)
 			}
 		})
-		token, claims, err := utils.GenerateAccessToken(user.ID, name, models.RoleUser)
+		token, claims, err := utils.GenerateAccessToken(user.ID, name, role)
 		must(err)
 		must(sessions.CreateSession(t.Context(), claims))
 		return user.ID, token
 	}
-	_, captainToken := account()
-	memberID, memberToken := account()
-	_, newcomerToken := account()
+	captainID, captainToken := account(models.RoleUser)
+	memberID, memberToken := account(models.RoleUser)
+	newcomerID, newcomerToken := account(models.RoleUser)
+	_, adminToken := account(models.RoleSiteAdmin)
 
 	handler := NewTeamHandler(teams, service.NewTeamService(teams))
 	router := gin.New()
@@ -79,11 +84,18 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 	api.GET("/my", handler.GetMyTeamGin)
 	api.POST("/join", handler.JoinTeamGin)
 	api.POST("/invite", handler.ResetTeamInviteCodeGin)
+	api.PUT("/:id/leader", handler.TransferTeamCaptainGin)
+	api.DELETE("/leave", handler.LeaveTeamGin)
 	router.GET("/api/teams/public", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions), handler.GetTeamPublicGin)
+	userHandler := NewUserHandler(users, nil, cache, sessions)
+	router.GET("/api/users/profile/:username", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions), userHandler.GetProfileGin)
 
 	request := func(method, path, token, body string, expectedCode int) *httptest.ResponseRecorder {
 		t.Helper()
-		req := httptest.NewRequest(method, "/api/teams"+path, strings.NewReader(body))
+		if !strings.HasPrefix(path, "/api/") {
+			path = "/api/teams" + path
+		}
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		response := httptest.NewRecorder()
@@ -150,4 +162,54 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 	}
 	request(http.MethodPost, "/join", newcomerToken, joinBody(refreshed.InviteCode), http.StatusBadRequest)
 	request(http.MethodPost, "/join", newcomerToken, joinBody(reset.InviteCode), http.StatusOK)
+
+	request(http.MethodDelete, "/leave", memberToken, "", http.StatusOK)
+	replayed := readTeam(request(http.MethodPost, "/join", memberToken, joinBody(created.InviteCode), http.StatusOK))
+	if replayed.ID != created.ID || replayed.InviteCode != "" {
+		t.Fatal("离队后重试未返回原队伍，或返回了邀请码")
+	}
+	request(http.MethodGet, "/my", memberToken, "", http.StatusNotFound)
+
+	leaderPath := "/" + created.ID + "/leader"
+	leaderBody := func(userID string) string { return `{"user_id":"` + userID + `"}` }
+	beforeTransfer := readTeam(request(http.MethodGet, "/my", captainToken, "", http.StatusOK))
+	request(http.MethodPut, leaderPath, newcomerToken, leaderBody(newcomerID), http.StatusForbidden)
+	request(http.MethodPut, leaderPath, captainToken, leaderBody(captainID), http.StatusOK)
+	if got := readTeam(request(http.MethodGet, "/my", captainToken, "", http.StatusOK)); got.InviteCode != beforeTransfer.InviteCode {
+		t.Fatal("未改变角色的请求更新了邀请码")
+	}
+	request(http.MethodPut, leaderPath, captainToken, leaderBody(newcomerID), http.StatusOK)
+	newCaptain := readTeam(request(http.MethodGet, "/my", newcomerToken, "", http.StatusOK))
+	if newCaptain.LeaderID != newcomerID || newCaptain.InviteCode == "" || newCaptain.InviteCode == beforeTransfer.InviteCode {
+		t.Fatal("交接未转移队长权限或未生成新邀请码")
+	}
+	if former := readTeam(request(http.MethodGet, "/my", captainToken, "", http.StatusOK)); former.InviteCode != "" {
+		t.Fatal("原队长仍可读取邀请码")
+	}
+	request(http.MethodPost, "/join", memberToken, joinBody(beforeTransfer.InviteCode), http.StatusBadRequest)
+	request(http.MethodPut, leaderPath, adminToken, leaderBody(captainID), http.StatusOK)
+	newCaptainAgain := readTeam(request(http.MethodGet, "/my", captainToken, "", http.StatusOK))
+	if newCaptainAgain.LeaderID != captainID || newCaptainAgain.InviteCode == "" || newCaptainAgain.InviteCode == newCaptain.InviteCode {
+		t.Fatal("站点管理员更换队长后未生成新邀请码")
+	}
+	request(http.MethodPost, "/join", memberToken, joinBody(newCaptain.InviteCode), http.StatusBadRequest)
+	teamHistory := readTeam(request(http.MethodGet, "/public?id="+created.ID, adminToken, "", http.StatusOK))
+	activePeriods := 0
+	for _, period := range teamHistory.MembershipHistory {
+		if period.EndedAt == nil {
+			activePeriods++
+		}
+	}
+	if len(teamHistory.MembershipHistory) != 7 || activePeriods != 2 {
+		t.Fatalf("两次交接及离队后返回 %d 个历史区间，其中 %d 个当前区间", len(teamHistory.MembershipHistory), activePeriods)
+	}
+	formerMember, err := users.GetUserByID(memberID)
+	must(err)
+	var profile models.UserProfileResponse
+	response := request(http.MethodGet, "/api/users/profile/"+formerMember.Username, newcomerToken, "", http.StatusOK)
+	must(json.Unmarshal(response.Body.Bytes(), &profile))
+	if len(profile.TeamMemberships) != 1 || profile.TeamMemberships[0].TeamID != created.ID ||
+		profile.TeamMemberships[0].RoleInTeam != "member" || profile.TeamMemberships[0].EndedAt == nil {
+		t.Fatal("个人履历未显示离队后的成员区间")
+	}
 }

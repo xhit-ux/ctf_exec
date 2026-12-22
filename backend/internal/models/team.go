@@ -3,16 +3,26 @@ package models
 import "time"
 
 type Team struct {
-	ID                 string            `json:"id"`
-	Name               string            `json:"name"`
-	InviteCode         string            `json:"invite_code,omitempty"`
-	InviteMemberJoined bool              `json:"invite_member_joined,omitempty"`
-	LeaderID           string            `json:"leader_id"`
-	Score              int               `json:"score"`
-	SolvedCount        int               `json:"solved_count"`
-	CreatedAt          time.Time         `json:"created_at"`
-	UpdatedAt          time.Time         `json:"updated_at"`
-	Members            []*TeamMemberUser `json:"members,omitempty"`
+	ID                 string             `json:"id"`
+	Name               string             `json:"name"`
+	InviteCode         string             `json:"invite_code,omitempty"`
+	InviteMemberJoined bool               `json:"invite_member_joined,omitempty"`
+	LeaderID           string             `json:"leader_id"`
+	Score              int                `json:"score"`
+	SolvedCount        int                `json:"solved_count"`
+	CreatedAt          time.Time          `json:"created_at"`
+	UpdatedAt          time.Time          `json:"updated_at"`
+	Members            []*TeamMemberUser  `json:"members,omitempty"`
+	MembershipHistory  []TeamMemberPeriod `json:"membership_history,omitempty"`
+}
+
+type TeamMemberPeriod struct {
+	ID          string     `json:"id"`
+	Username    string     `json:"username,omitempty"`
+	DisplayName string     `json:"display_name"`
+	RoleInTeam  string     `json:"role_in_team"`
+	StartedAt   time.Time  `json:"started_at"`
+	EndedAt     *time.Time `json:"ended_at"`
 }
 
 type TeamMemberUser struct {
@@ -38,6 +48,10 @@ type CreateTeamRequest struct {
 
 type JoinTeamRequest struct {
 	InviteCode string `json:"invite_code"`
+}
+
+type TransferTeamCaptainRequest struct {
+	UserID string `json:"user_id" binding:"required,uuid"`
 }
 
 type TeamCreationEligibility struct {

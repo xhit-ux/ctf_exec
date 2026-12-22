@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import ContestHistory from '../components/profile/ContestHistory'
+import TeamCaptainTransferButton from '../components/TeamCaptainTransferButton'
 import { apiUrl, staticUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
 import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
@@ -24,6 +25,16 @@ interface Team {
     solved_count: number
     created_at: string
     members: TeamMember[]
+    membership_history?: TeamMemberPeriod[]
+}
+
+interface TeamMemberPeriod {
+    id: string
+    username?: string
+    display_name: string
+    role_in_team: string
+    started_at: string
+    ended_at: string | null
 }
 
 export default function TeamProfile() {
@@ -133,6 +144,7 @@ export default function TeamProfile() {
     }
 
     const isLeader = user?.id === team.leader_id
+    const canChangeLeader = isLeader || user?.role === 'site_admin' || user?.role === 'root'
 
     return (
         <div className="max-w-6xl mx-auto space-y-8 p-4 lg:p-8">
@@ -245,6 +257,18 @@ export default function TeamProfile() {
                                                 <p className="text-[10px] font-bold text-gray-400 uppercase">贡献积分</p>
                                             </div>
 
+                                            {canChangeLeader && member.id !== team.leader_id && (
+                                                <TeamCaptainTransferButton
+                                                    teamID={team.id}
+                                                    memberID={member.id}
+                                                    memberName={member.display_name || member.username}
+                                                    isCaptain={isLeader}
+                                                    isProcessing={isProcessing}
+                                                    setIsProcessing={setIsProcessing}
+                                                    setMessage={setMessage}
+                                                    onChanged={fetchTeam}
+                                                />
+                                            )}
                                             {isLeader && member.id !== user?.id && (
                                                 <button
                                                     onClick={() => handleKickMember(member.id, member.display_name || member.username)}
@@ -303,7 +327,24 @@ export default function TeamProfile() {
                 </div>
             </div>
 
-            {/* 赛事与战绩 (Mock Data) */}
+            {team.membership_history && team.membership_history.length > 0 && (
+                <section className="glass-card p-6">
+                    <h2 className="mb-4 font-bold text-gray-900">成员履历</h2>
+                    <ul className="divide-y divide-gray-100">
+                        {team.membership_history.map(period => (
+                            <li key={period.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
+                                {period.username
+                                    ? <Link to={`/profile/${period.username}`} className="font-semibold text-blue-700">{period.display_name}</Link>
+                                    : <span className="font-semibold">{period.display_name}</span>}
+                                <span>{period.role_in_team === 'leader' ? '队长' : '成员'}</span>
+                                <span className="text-gray-600">
+                                    {new Date(period.started_at).toLocaleString('zh-CN')} 至 {period.ended_at ? new Date(period.ended_at).toLocaleString('zh-CN') : '现在'}
+                                </span>
+                            </li>
+                        ))}
+                    </ul>
+                </section>
+            )}
             <ContestHistory key={team.id} subject={{ teamID: team.id }} />
 
             <div className="flex justify-between items-center text-gray-400 text-sm italic px-4">

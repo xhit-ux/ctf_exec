@@ -103,7 +103,7 @@ func TestTeamCreationEligibility(t *testing.T) {
 	t.Run("首次加入失去提前资格", func(t *testing.T) {
 		captain, user := account(t), account(t)
 		team := create(t, captain)
-		if err := teams.JoinTeam(user, team.InviteCode); err != nil {
+		if _, err := teams.JoinTeam(user, team.InviteCode); err != nil {
 			t.Fatal(err)
 		}
 		if err := teams.LeaveTeam(user); err != nil {
@@ -126,7 +126,7 @@ func TestTeamCreationEligibility(t *testing.T) {
 	t.Run("失败申请保留资格", func(t *testing.T) {
 		existing := create(t, account(t))
 		user := account(t)
-		if err := teams.JoinTeam(user, "expired"); err == nil {
+		if _, err := teams.JoinTeam(user, "expired"); err == nil {
 			t.Fatal("无效邀请码加入成功")
 		}
 		if _, err := teams.CreateTeam(user, existing.Name); !errors.Is(err, apperr.ErrConflict) {
@@ -167,7 +167,6 @@ func TestTeamCreationEligibility(t *testing.T) {
 			exec(ddl)
 		}
 		exec("ALTER TABLE teams DROP COLUMN creator_id, DROP COLUMN invite_member_joined, MODIFY invite_code VARCHAR(32) NOT NULL")
-		exec("ALTER TABLE team_members DROP COLUMN joined_invite_digest")
 		exec("INSERT INTO site_settings SELECT * FROM ctf_exec.site_settings")
 		legacy, teamRosterUser, individual := uuid.NewString(), uuid.NewString(), uuid.NewString()
 		for _, user := range []string{legacy, teamRosterUser, individual} {
@@ -206,7 +205,22 @@ func TestTeamCreationEligibility(t *testing.T) {
 		if inactiveInvite.Valid || activeInvite.String != teamID[:12] {
 			t.Fatal("邀请码迁移未保留有效战队的邀请或未停用已解散战队的邀请")
 		}
+		membershipMigration, err := os.ReadFile("../../../db/migrations/20261213_31_02_team_membership_history.sql")
+		must(err)
+		files["20261213_31_02_team_membership_history.sql"] = &fstest.MapFile{Data: membershipMigration}
+		exec(`UPDATE team_members SET joined_invite_digest = UNHEX(SHA2('OLDINVITE', 256)) WHERE user_id = ?`, legacy)
+		for range 2 {
+			must(migrationdb.ApplyMigrations(t.Context(), oldDB, files))
+		}
 		oldTeams := NewTeamRepository(oldDB)
+		var periods int
+		must(oldDB.QueryRow(`SELECT COUNT(*) FROM team_membership_history h
+			JOIN team_members tm ON tm.team_id = h.team_id AND tm.user_id = h.user_id
+			WHERE h.team_id = ? AND h.started_at = tm.joined_at AND h.role_in_team = tm.role_in_team
+			AND joined_invite_digest = UNHEX(SHA2('OLDINVITE', 256)) AND h.ended_at IS NULL`, teamID).Scan(&periods))
+		if periods != 1 {
+			t.Fatalf("旧成员回填了 %d 个已知区间，预期 1 个", periods)
+		}
 		for userID, expected := range map[string]string{legacy: "used", teamRosterUser: "used", individual: "review_required"} {
 			got, err := oldTeams.GetTeamCreationEligibility(userID)
 			if err != nil || got.FirstMembership != expected || got.CreationHistoryVerified || got.CanCreate ||

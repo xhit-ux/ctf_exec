@@ -73,6 +73,10 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 		}
 		return team
 	}
+	join := func(userID, code string) error {
+		_, err := teams.JoinTeam(userID, code)
+		return err
+	}
 	assertOneWinner := func(t *testing.T, expectedError error, actions ...func() error) {
 		t.Helper()
 		start := make(chan struct{})
@@ -108,15 +112,15 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 		captain := createUser(t)
 		team := createTeam(t, captain)
 		for range 3 {
-			if err := teams.JoinTeam(createUser(t), getTeam(t, captain).InviteCode); err != nil {
+			if err := join(createUser(t), getTeam(t, captain).InviteCode); err != nil {
 				t.Fatal(err)
 			}
 		}
 		first, second := createUser(t), createUser(t)
 		code := getTeam(t, captain).InviteCode
 		assertOneWinner(t, apperr.ErrBadRequest,
-			func() error { return teams.JoinTeam(first, code) },
-			func() error { return teams.JoinTeam(second, code) },
+			func() error { return join(first, code) },
+			func() error { return join(second, code) },
 		)
 		members, err := teams.GetTeamMembers(team.ID)
 		if err != nil {
@@ -126,7 +130,7 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 			t.Fatalf("队伍有 %d 人，预期 5 人", len(members))
 		}
 		fullCode := getTeam(t, captain).InviteCode
-		if err := teams.JoinTeam(createUser(t), fullCode); !errors.Is(err, apperr.ErrConflict) {
+		if err := join(createUser(t), fullCode); !errors.Is(err, apperr.ErrConflict) {
 			t.Fatalf("队伍满员后加入返回 %v", err)
 		}
 		if got := getTeam(t, captain); got.InviteCode != fullCode {
@@ -138,8 +142,8 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 		first, second := createTeam(t, createUser(t)), createTeam(t, createUser(t))
 		user := createUser(t)
 		assertOneWinner(t, apperr.ErrConflict,
-			func() error { return teams.JoinTeam(user, first.InviteCode) },
-			func() error { return teams.JoinTeam(user, second.InviteCode) },
+			func() error { return join(user, first.InviteCode) },
+			func() error { return join(user, second.InviteCode) },
 		)
 		var count int
 		if err := db.QueryRow("SELECT COUNT(*) FROM team_members WHERE user_id = ?", user).Scan(&count); err != nil || count != 1 {
@@ -161,7 +165,7 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 				_, err := teams.CreateTeam(user, name)
 				return err
 			},
-			func() error { return teams.JoinTeam(user, existing.InviteCode) },
+			func() error { return join(user, existing.InviteCode) },
 		)
 		var count int
 		if err := db.QueryRow("SELECT COUNT(*) FROM team_members WHERE user_id = ?", user).Scan(&count); err != nil || count != 1 {
@@ -186,7 +190,7 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 			if firstKind != "join" {
 				t.Fatalf("成功加入后的首次组队类型 %s", firstKind)
 			}
-			if err := teams.JoinTeam(user, existing.InviteCode); err != nil {
+			if err := join(user, existing.InviteCode); err != nil {
 				t.Fatalf("重复加入返回 %v", err)
 			}
 		}
@@ -212,26 +216,26 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 			if current.InviteCode == "" || current.InviteCode == previous || current.InviteMemberJoined != joined {
 				t.Fatal("未提交与成员变更匹配的新邀请码")
 			}
-			if err := teams.JoinTeam(stranger, previous); !errors.Is(err, apperr.ErrBadRequest) {
+			if err := join(stranger, previous); !errors.Is(err, apperr.ErrBadRequest) {
 				t.Fatalf("使用上一次邀请码返回 %v", err)
 			}
 			return current.InviteCode
 		}
-		must(teams.JoinTeam(first, team.InviteCode))
+		must(join(first, team.InviteCode))
 		code := current(team.InviteCode, true)
-		must(teams.JoinTeam(first, team.InviteCode))
+		must(join(first, team.InviteCode))
 		if _, err := teams.ResetTeamInviteCode(first); !errors.Is(err, apperr.ErrForbidden) {
 			t.Fatalf("普通成员重置邀请码返回 %v", err)
 		}
-		must(teams.UpdateTeam(team.ID, uuid.NewString()[:16]))
+		must(teams.UpdateTeam(team.ID, captain, uuid.NewString()[:16]))
 		if got := getTeam(t, captain); got.InviteCode != code {
 			t.Fatal("重试加入、越权重置或改名使邀请码失效")
 		}
-		must(teams.JoinTeam(second, code))
+		must(join(second, code))
 		code = current(code, true)
 		must(teams.LeaveTeam(first))
 		code = current(code, false)
-		must(teams.KickMember(team.ID, second))
+		must(teams.KickMember(team.ID, captain, second))
 		code = current(code, false)
 		newCode, err := teams.ResetTeamInviteCode(captain)
 		must(err)
@@ -244,7 +248,7 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 		if !noCode {
 			t.Fatal("解散后仍有有效邀请码")
 		}
-		if err := teams.JoinTeam(stranger, newCode); !errors.Is(err, apperr.ErrBadRequest) {
+		if err := join(stranger, newCode); !errors.Is(err, apperr.ErrBadRequest) {
 			t.Fatalf("解散后用旧码加入返回 %v", err)
 		}
 	})

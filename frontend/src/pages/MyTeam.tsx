@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { useAuth } from '../context/AuthContext'
 import ContestHistory from '../components/profile/ContestHistory'
+import TeamCaptainTransferButton from '../components/TeamCaptainTransferButton'
 import { apiUrl, staticUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
 import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
@@ -143,9 +144,13 @@ export default function MyTeam() {
             })
 
             if (response.ok) {
-                fetchTeam()
+                const joined: Team = await response.json()
+                const current = await fetchTeam()
                 fetchEligibility()
-                setMessage({ type: 'success', text: '已加入团队！' })
+                setMessage({
+                    type: 'success',
+                    text: current?.id === joined.id ? '已加入团队！' : '此邀请之前已使用。当前队伍请查看成员状态。',
+                })
             } else {
                 setMessage({ type: 'error', text: await readSafeErrorMessage(response, '加入失败，请稍后重试') })
             }
@@ -487,6 +492,18 @@ export default function MyTeam() {
                                     <div className="text-right flex items-center gap-3">
                                         <div className="flex flex-col items-end">
                                             <p className="text-sm font-bold text-blue-600">{member.score}</p>
+                                            {team.leader_id === user?.id && member.id !== user?.id && (
+                                                <TeamCaptainTransferButton
+                                                    teamID={team.id}
+                                                    memberID={member.id}
+                                                    memberName={member.display_name || member.username}
+                                                    isCaptain
+                                                    isProcessing={isProcessing}
+                                                    setIsProcessing={setIsProcessing}
+                                                    setMessage={setMessage}
+                                                    onChanged={fetchTeam}
+                                                />
+                                            )}
                                             {team.leader_id === user?.id && member.id !== user?.id && (
                                                 <button
                                                     onClick={() => handleKickMember(member.id, member.display_name || member.username)}

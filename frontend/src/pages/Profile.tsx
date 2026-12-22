@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react'
-import { Navigate, Outlet, useLocation, useMatch, useOutletContext, useParams } from 'react-router-dom'
+import { Link, Navigate, Outlet, useLocation, useMatch, useOutletContext, useParams } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import ProfileChrome from '../components/profile/ProfileChrome'
 import ProfilePanel from '../components/profile/ProfilePanel'
@@ -239,6 +239,21 @@ export const Profile: React.FC = () => {
             </ProfilePanel>
           )}
 
+          {profile.team_memberships && profile.team_memberships.length > 0 && (
+            <ProfilePanel title="队伍履历">
+              <ul className="divide-y divide-gray-100">
+                {profile.team_memberships.map(membership => (
+                  <li key={membership.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
+                    <Link to={`/team/${membership.team_id}`} className="font-semibold text-blue-700">{membership.team_name}</Link>
+                    <span>{membership.role_in_team === 'leader' ? '队长' : '成员'}</span>
+                    <span className="text-gray-600">
+                      {new Date(membership.started_at).toLocaleString('zh-CN')} 至 {membership.ended_at ? new Date(membership.ended_at).toLocaleString('zh-CN') : '现在'}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </ProfilePanel>
+          )}
           <ProfilePanel title="赛事履历">
             <ContestHistory key={profile.id} subject={{ username: profile.username }} embedded />
           </ProfilePanel>

@@ -109,12 +109,7 @@ func (r *TeamRepository) CreateTeam(userID string, name string) (*models.Team, e
 		return nil, fmt.Errorf("创建队伍失败: %w", err)
 	}
 
-	// 3. 添加成员
-	_, err = tx.Exec(`
-		INSERT INTO team_members (team_id, user_id, role_in_team, joined_at)
-		VALUES (?, ?, ?, ?)
-	`, teamID, userID, "leader", now)
-	if err != nil {
+	if err := addTeamMember(tx, teamID, userID, "leader", now, nil); err != nil {
 		return nil, fmt.Errorf("添加成员失败: %w", err)
 	}
 	if _, err := tx.Exec(`UPDATE team_creation_eligibility
@@ -206,21 +201,21 @@ func getTeamMembers(db teamQueryer, teamID string) ([]*models.TeamMemberUser, er
 }
 
 // JoinTeam 加入队伍 (通过邀请码)
-func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
+func (r *TeamRepository) JoinTeam(userID string, inviteCode string) (string, error) {
 	inviteCode = strings.ToUpper(strings.TrimSpace(inviteCode))
 	digest := sha256.Sum256([]byte(inviteCode))
 	tx, err := r.db.Begin()
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback()
 	if err := lockTeamUser(tx, userID); err != nil {
-		return err
+		return "", err
 	}
 	var firstStatus string
 	if err := tx.QueryRow(`SELECT first_membership_status FROM team_creation_eligibility
 		WHERE user_id = ? FOR UPDATE`, userID).Scan(&firstStatus); err != nil {
-		return fmt.Errorf("读取组队资格失败: %w", err)
+		return "", fmt.Errorf("读取组队资格失败: %w", err)
 	}
 
 	// 1. 锁定队伍直到成员写入完成，避免并发请求同时使用最后一个名额。
@@ -228,51 +223,43 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 	err = tx.QueryRow("SELECT id FROM teams WHERE invite_code = ? AND dissolved_at IS NULL FOR UPDATE", inviteCode).Scan(&teamID)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			var alreadyJoined bool
-			if err := tx.QueryRow(`SELECT EXISTS(
-				SELECT 1 FROM team_members WHERE user_id = ? AND joined_invite_digest = ?)`,
-				userID, digest[:]).Scan(&alreadyJoined); err != nil {
-				return err
+			err = tx.QueryRow(`SELECT team_id FROM team_membership_history
+				WHERE user_id = ? AND joined_invite_digest = ?`, userID, digest[:]).Scan(&teamID)
+			if err == sql.ErrNoRows {
+				return "", apperr.New(apperr.ErrBadRequest, "邀请已失效，请联系队长获取新邀请")
 			}
-			if alreadyJoined {
-				return nil
-			}
-			return apperr.New(apperr.ErrBadRequest, "邀请已失效，请联系队长获取新邀请")
+			return teamID, err
 		}
-		return err
+		return "", err
 	}
 	if err := ensureTeamRosterCanChange(tx, teamID); err != nil {
-		return err
+		return "", err
 	}
 
 	// 2. 检查人数限制 (最多5人)
 	var memberCount int
 	err = tx.QueryRow("SELECT COUNT(*) FROM team_members WHERE team_id = ?", teamID).Scan(&memberCount)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if memberCount >= maxTeamMembers {
-		return apperr.New(apperr.ErrConflict, "队伍已满 (上限 5 人)")
+		return "", apperr.New(apperr.ErrConflict, "队伍已满 (上限 5 人)")
 	}
 
 	// 3. 检查用户是否已在队伍中
 	var userInTeamCount int
 	err = tx.QueryRow("SELECT COUNT(*) FROM team_members WHERE user_id = ?", userID).Scan(&userInTeamCount)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if userInTeamCount > 0 {
-		return apperr.New(apperr.ErrConflict, "你已经在队伍中了，请先退出当前队伍")
+		return "", apperr.New(apperr.ErrConflict, "你已经在队伍中了，请先退出当前队伍")
 	}
 
 	// 4. 加入队伍
 	now := time.Now()
-	_, err = tx.Exec(`
-		INSERT INTO team_members (team_id, user_id, role_in_team, joined_at, joined_invite_digest)
-		VALUES (?, ?, ?, ?, ?)
-	`, teamID, userID, "member", now, digest[:])
-	if err != nil {
-		return err
+	if err := addTeamMember(tx, teamID, userID, "member", now, digest[:]); err != nil {
+		return "", err
 	}
 	if _, err := tx.Exec(`
 		INSERT INTO contest_roster_members (contest_id, user_id, participant_id)
@@ -282,25 +269,28 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 		  AND (c.start_time IS NULL OR c.start_time > CURRENT_TIMESTAMP)
 		  AND (c.end_time IS NULL OR c.end_time > CURRENT_TIMESTAMP)
 	`, userID, teamID); err != nil {
-		return contestRegistrationError(err)
+		return "", contestRegistrationError(err)
 	}
 	if firstStatus == "available" {
 		if _, err := tx.Exec(`UPDATE team_creation_eligibility
 			SET first_membership_status = 'used', first_membership_kind = 'join', first_membership_at = ?
 			WHERE user_id = ?`, now, userID); err != nil {
-			return fmt.Errorf("保存首次组队结果失败: %w", err)
+			return "", fmt.Errorf("保存首次组队结果失败: %w", err)
 		}
 	} else if firstStatus == "review_required" {
 		if _, err := tx.Exec(`UPDATE team_creation_eligibility SET first_membership_status = 'used'
 			WHERE user_id = ?`, userID); err != nil {
-			return fmt.Errorf("保存组队状态失败: %w", err)
+			return "", fmt.Errorf("保存组队状态失败: %w", err)
 		}
 	}
 
 	if err := r.rotateTeamInviteCode(tx, teamID, true); err != nil {
-		return err
+		return "", err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return teamID, nil
 }
 
 func (r *TeamRepository) GetTeamCreationEligibility(userID string) (*models.TeamCreationEligibility, error) {
@@ -360,9 +350,10 @@ func (r *TeamRepository) ReviewTeamCreationEligibility(operatorID, userID, ipAdd
 		return err
 	}
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_members WHERE user_id = ?)
+		OR EXISTS(SELECT 1 FROM team_membership_history WHERE user_id = ?)
 		OR EXISTS(SELECT 1 FROM contest_roster_members roster
 			JOIN contest_participants cp ON cp.id = roster.participant_id
-			WHERE roster.user_id = ? AND cp.team_id IS NOT NULL)`, userID, userID).Scan(&knownMembership); err != nil {
+			WHERE roster.user_id = ? AND cp.team_id IS NOT NULL)`, userID, userID, userID).Scan(&knownMembership); err != nil {
 		return err
 	}
 	if *req.CreatedCount < knownCreated ||
@@ -511,8 +502,27 @@ func (r *TeamRepository) RefreshGlobalTeamLeaderboardSnapshot(snapshotAt time.Ti
 }
 
 // UpdateTeam 更新队伍信息
-func (r *TeamRepository) UpdateTeam(teamID string, name string) error {
-	_, err := r.db.Exec("UPDATE teams SET name = ?, updated_at = ? WHERE id = ? AND dissolved_at IS NULL", name, time.Now(), teamID)
+func (r *TeamRepository) UpdateTeam(teamID, actorID, name string) error {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	leader, err := lockActiveTeamLeader(tx, teamID)
+	if err != nil {
+		return err
+	}
+	if leader.String != actorID {
+		return apperr.New(apperr.ErrForbidden, "只有队长可以修改队伍信息")
+	}
+	if err := changeTeamName(tx, teamID, name); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func changeTeamName(tx *sql.Tx, teamID, name string) error {
+	_, err := tx.Exec("UPDATE teams SET name = ?, updated_at = ? WHERE id = ?", name, time.Now(), teamID)
 	var duplicate *mysql.MySQLError
 	if errors.As(err, &duplicate) && duplicate.Number == 1062 {
 		return apperr.New(apperr.ErrConflict, "队伍名称已存在")
@@ -552,13 +562,20 @@ func teamInviteWriteError(err error) error {
 }
 
 // KickMember 踢出成员
-func (r *TeamRepository) KickMember(teamID string, userID string) error {
+func (r *TeamRepository) KickMember(teamID, actorID, userID string) error {
 	tx, err := r.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := lockMutableTeamRoster(tx, teamID); err != nil {
+	leader, err := lockActiveTeamLeader(tx, teamID)
+	if err != nil {
+		return err
+	}
+	if leader.String != actorID {
+		return apperr.New(apperr.ErrForbidden, "只有队长可以踢出成员")
+	}
+	if err := ensureTeamRosterCanChange(tx, teamID); err != nil {
 		return err
 	}
 
@@ -672,6 +689,10 @@ func (r *TeamRepository) DissolveTeam(userID string) error {
 	if _, err := tx.Exec("DELETE FROM team_members WHERE team_id = ?", teamID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`UPDATE team_membership_history SET ended_at = CURRENT_TIMESTAMP(6)
+		WHERE team_id = ? AND ended_at IS NULL`, teamID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`UPDATE teams SET dissolved_at = CURRENT_TIMESTAMP, invite_code = NULL,
 		invite_member_joined = FALSE WHERE id = ?`, teamID); err != nil {
 		return err
@@ -681,12 +702,7 @@ func (r *TeamRepository) DissolveTeam(userID string) error {
 }
 
 func lockMutableTeamRoster(tx *sql.Tx, teamID string) error {
-	var id string
-	err := tx.QueryRow("SELECT id FROM teams WHERE id = ? AND dissolved_at IS NULL FOR UPDATE", teamID).Scan(&id)
-	if err == sql.ErrNoRows {
-		return apperr.New(apperr.ErrNotFound, "队伍不存在")
-	}
-	if err != nil {
+	if _, err := lockActiveTeamLeader(tx, teamID); err != nil {
 		return err
 	}
 	return ensureTeamRosterCanChange(tx, teamID)
@@ -726,6 +742,10 @@ func removeTeamMember(tx *sql.Tx, teamID, userID string) error {
 		return apperr.New(apperr.ErrConflict, "参赛队伍至少需要 2 人，请先取消赛事报名")
 	}
 	if _, err := tx.Exec("DELETE FROM team_members WHERE team_id = ? AND user_id = ?", teamID, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE team_membership_history SET ended_at = CURRENT_TIMESTAMP(6)
+		WHERE team_id = ? AND user_id = ? AND ended_at IS NULL`, teamID, userID); err != nil {
 		return err
 	}
 	_, err := tx.Exec(`

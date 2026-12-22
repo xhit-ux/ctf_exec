@@ -65,6 +65,7 @@ DROP TABLE IF EXISTS submissions;
 DROP TABLE IF EXISTS problem_publish_receipts;
 DROP TABLE IF EXISTS problems;
 DROP TABLE IF EXISTS user_follows;
+DROP TABLE IF EXISTS team_membership_history;
 DROP TABLE IF EXISTS team_members;
 DROP TABLE IF EXISTS team_creation_eligibility;
 DROP TABLE IF EXISTS teams;
@@ -216,7 +217,6 @@ CREATE TABLE team_members (
     user_id      CHAR(36)    NOT NULL,
     role_in_team VARCHAR(16) NOT NULL DEFAULT 'member',
     joined_at    DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    joined_invite_digest BINARY(32) NULL,
 
     PRIMARY KEY (team_id, user_id),
     UNIQUE KEY uniq_team_member_user (user_id),
@@ -225,6 +225,19 @@ CREATE TABLE team_members (
         REFERENCES teams(id) ON DELETE CASCADE,
     FOREIGN KEY fk_team_members_user (user_id)
         REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE team_membership_history (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    team_id CHAR(36) NOT NULL,
+    user_id CHAR(36) NOT NULL,
+    role_in_team VARCHAR(16) NOT NULL,
+    started_at DATETIME(6) NOT NULL,
+    ended_at DATETIME(6) NULL,
+    joined_invite_digest BINARY(32) NULL,
+    KEY idx_team_history_team (team_id, started_at),
+    UNIQUE KEY uniq_team_history_join_invite (user_id, joined_invite_digest),
+    CONSTRAINT fk_team_history_team FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
 CREATE TABLE team_creation_eligibility (

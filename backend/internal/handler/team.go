@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/ctf_exec/backend/internal/apperr"
+	"github.com/ctf_exec/backend/internal/authz"
 	"github.com/ctf_exec/backend/internal/middleware"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/repository"
@@ -69,20 +70,22 @@ func (h *TeamHandler) JoinTeamGin(c *gin.Context) {
 		return
 	}
 
-	err := h.teamService.JoinTeam(claims.UserID, req.InviteCode)
+	teamID, err := h.teamService.JoinTeam(claims.UserID, req.InviteCode)
 	if err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
 
 	// 加入成功后，获取并返回更新后的团队信息
-	team, err := h.teamRepo.GetTeamByUserID(claims.UserID)
+	team, err := h.teamService.GetTeamPublic(teamID)
+	if errors.Is(err, apperr.ErrNotFound) {
+		c.JSON(http.StatusOK, models.Team{ID: teamID})
+		return
+	}
 	if err != nil {
 		writeInternal(c, "获取团队信息失败")
 		return
 	}
-	team.InviteCode = ""
-	team.InviteMemberJoined = false
 
 	c.JSON(http.StatusOK, team)
 }
@@ -233,21 +236,30 @@ func (h *TeamHandler) GetTeamPublicGin(c *gin.Context) {
 		return
 	}
 
-	team, err := h.teamRepo.GetTeamByID(teamID)
+	team, err := h.teamService.GetTeamPublic(teamID)
 	if err != nil {
-		writeNotFound(c, "队伍不存在")
+		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
-
-	members, err := h.teamRepo.GetTeamMembers(teamID)
-	if err != nil {
-		writeInternal(c, "获取成员失败")
-		return
-	}
-
-	team.Members = members
-
 	c.JSON(http.StatusOK, team)
+}
+
+func (h *TeamHandler) TransferTeamCaptainGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req models.TransferTeamCaptainRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBadRequest(c, "请选择新的队长")
+		return
+	}
+	siteAdmin := authz.CanAccessRole(claims.Role, models.RoleSiteAdmin, models.RoleRoot)
+	if err := h.teamRepo.TransferTeamCaptain(c.Param("id"), claims.UserID, req.UserID, realClientIP(c), siteAdmin); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "队长已更换"})
 }
 
 // UpdateTeamGin Gin 版本的更新团队信息 (仅队长)
