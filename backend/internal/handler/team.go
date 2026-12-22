@@ -245,16 +245,6 @@ func (h *TeamHandler) GetTeamPublicGin(c *gin.Context) {
 		return
 	}
 
-	// 隐藏所有成员的敏感信息
-	for _, member := range members {
-		member.Email = ""
-		member.PasswordHash = ""
-		member.IsActive = false
-		member.IsVerified = false
-		member.LastLoginAt = nil
-		member.Preferences = ""
-	}
-
 	team.Members = members
 
 	c.JSON(http.StatusOK, team)

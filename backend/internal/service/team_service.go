@@ -126,15 +126,6 @@ func (s *TeamServiceImpl) GetTeamPublic(teamID string) (*models.Team, error) {
 		return nil, wrapServiceError("获取成员列表失败", err)
 	}
 
-	// 隐藏敏感信息
-	for _, member := range members {
-		member.Email = ""
-		member.PasswordHash = ""
-		member.IsActive = false
-		member.IsVerified = false
-		member.LastLoginAt = nil
-	}
-
 	team.Members = members
 	return team, nil
 }

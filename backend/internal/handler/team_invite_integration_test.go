@@ -125,10 +125,23 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 	}) {
 		t.Fatal("队长刷新未读到刚加入的队友与新的邀请码")
 	}
-	private := readTeam(request(http.MethodGet, "/my", memberToken, "", http.StatusOK))
-	public := readTeam(request(http.MethodGet, "/public?id="+created.ID, captainToken, "", http.StatusOK))
-	if private.InviteCode != "" || public.InviteCode != "" {
-		t.Fatal("普通成员或公开页响应包含邀请码")
+	private := request(http.MethodGet, "/my", memberToken, "", http.StatusOK)
+	public := request(http.MethodGet, "/public?id="+created.ID, captainToken, "", http.StatusOK)
+	for _, response := range []*httptest.ResponseRecorder{private, public} {
+		var data struct {
+			Members []map[string]json.RawMessage `json:"members"`
+		}
+		must(json.Unmarshal(response.Body.Bytes(), &data))
+		if readTeam(response).InviteCode != "" || len(data.Members) != 2 {
+			t.Fatal("普通成员或公开页响应包含邀请码，或未返回团队成员")
+		}
+		for _, member := range data.Members {
+			for _, key := range []string{"email", "password_hash", "last_login_at", "preferences", "is_active", "is_verified"} {
+				if _, present := member[key]; present {
+					t.Fatalf("响应包含非公开成员字段 %s", key)
+				}
+			}
+		}
 	}
 	request(http.MethodPost, "/invite", memberToken, "", http.StatusForbidden)
 	reset := readTeam(request(http.MethodPost, "/invite", captainToken, "", http.StatusOK))

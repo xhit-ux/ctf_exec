@@ -19,7 +19,6 @@ interface TeamMember {
 interface Team {
     id: string
     name: string
-    invite_code?: string
     leader_id: string
     score: number
     solved_count: number
@@ -182,11 +181,6 @@ export default function TeamProfile() {
                                 </div>
                             )}
                             <div className="flex flex-wrap justify-center sm:justify-start items-center gap-4 text-rose-900/80">
-                                {team.invite_code && (
-                                    <div className="glass-soft px-3 py-1 rounded-full text-xs font-bold flex items-center gap-2">
-                                        邀请码: <span className="text-rose-600 font-mono tracking-widest">{team.invite_code}</span>
-                                    </div>
-                                )}
                                 <div className="text-sm font-bold glass-soft px-3 py-1 rounded-full">
                                     成员数: {team.members.length} / 5
                                 </div>
@@ -313,7 +307,7 @@ export default function TeamProfile() {
             <ContestHistory key={team.id} subject={{ teamID: team.id }} />
 
             <div className="flex justify-between items-center text-gray-400 text-sm italic px-4">
-                <p>只有队长可以修改队伍名称或移除队员。邀请码仅对本队成员可见。</p>
+                <p>队长可在「我的队伍」中邀请队友。</p>
                 <Link to="/scoreboard" className="font-bold hover:text-amber-700 transition">← 返回排行榜</Link>
             </div>
         </div>

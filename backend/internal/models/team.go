@@ -16,8 +16,13 @@ type Team struct {
 }
 
 type TeamMemberUser struct {
-	User
-	RoleInTeam string `json:"role_in_team"`
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	AvatarURL   string `json:"avatar_url"`
+	Score       int    `json:"score"`
+	SolvedCount int    `json:"solved_count"`
+	RoleInTeam  string `json:"role_in_team"`
 }
 
 type TeamMember struct {
