@@ -3,9 +3,11 @@ package repository
 import (
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
+	"strings"
 	"time"
 
 	"github.com/ctf_exec/backend/internal/apperr"
@@ -57,29 +59,54 @@ func (r *TeamRepository) CreateTeam(userID string, name string) (*models.Team, e
 		return nil, err
 	}
 	defer tx.Rollback()
+	rules, err := NewSiteConfigRepository(r.db).GetContestRulesForUpdate(tx)
+	if err != nil {
+		return nil, err
+	}
 	if err = lockTeamUser(tx, userID); err != nil {
 		return nil, err
 	}
 
-	// 1. 检查用户是否已在队伍中
 	var memberCount int
-	err = tx.QueryRow("SELECT COUNT(*) FROM team_members WHERE user_id = ?", userID).Scan(&memberCount)
-	if err != nil {
+	if err := tx.QueryRow("SELECT COUNT(*) FROM team_members WHERE user_id = ?", userID).Scan(&memberCount); err != nil {
 		return nil, err
 	}
 	if memberCount > 0 {
 		return nil, apperr.New(apperr.ErrConflict, "你已经在队伍中了")
 	}
 
-	// 2. 创建队伍
+	var score, createdCount int
+	var countVerified bool
+	var firstStatus string
+	if err := tx.QueryRow(`SELECT score FROM users WHERE id = ? FOR UPDATE`, userID).Scan(&score); err != nil {
+		return nil, fmt.Errorf("读取平台积分失败: %w", err)
+	}
+	if err := tx.QueryRow(`SELECT first_membership_status, created_count, created_count_verified FROM team_creation_eligibility
+		WHERE user_id = ? FOR UPDATE`, userID).Scan(&firstStatus, &createdCount, &countVerified); err != nil {
+		return nil, fmt.Errorf("读取建队资格失败: %w", err)
+	}
+	if !countVerified {
+		return nil, apperr.New(apperr.ErrConflict, "历史建队次数待核对")
+	}
+	if firstStatus == "review_required" {
+		return nil, apperr.New(apperr.ErrConflict, "历史建队资格待核对")
+	}
+	if createdCount >= 3 {
+		return nil, apperr.New(apperr.ErrConflict, "已用完三次累计建队额度")
+	}
+	if int64(score) < rules.TeamCreationMinPlatformScore && firstStatus != "available" {
+		return nil, apperr.New(apperr.ErrForbidden, "平台积分未达到普通建队门槛")
+	}
+
+	// 创建队伍
 	teamID := uuid.New().String()
 	inviteCode := r.GenerateInviteCode()
 	now := time.Now()
 
 	_, err = tx.Exec(`
-		INSERT INTO teams (id, name, invite_code, leader_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?)
-	`, teamID, name, inviteCode, userID, now, now)
+		INSERT INTO teams (id, name, invite_code, leader_id, creator_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`, teamID, name, inviteCode, userID, userID, now, now)
 	if err != nil {
 		var mysqlErr *mysql.MySQLError
 		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
@@ -95,6 +122,14 @@ func (r *TeamRepository) CreateTeam(userID string, name string) (*models.Team, e
 	`, teamID, userID, "leader", now)
 	if err != nil {
 		return nil, fmt.Errorf("添加成员失败: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE team_creation_eligibility
+		SET created_count = created_count + 1,
+		    first_membership_status = 'used',
+		    first_membership_kind = IF(first_membership_kind IS NULL, 'create', first_membership_kind),
+		    first_membership_at = IF(first_membership_at IS NULL, ?, first_membership_at)
+		WHERE user_id = ?`, now, userID); err != nil {
+		return nil, fmt.Errorf("保存建队额度失败: %w", err)
 	}
 
 	if err = tx.Commit(); err != nil {
@@ -182,6 +217,11 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 	if err := lockTeamUser(tx, userID); err != nil {
 		return err
 	}
+	var firstStatus string
+	if err := tx.QueryRow(`SELECT first_membership_status FROM team_creation_eligibility
+		WHERE user_id = ? FOR UPDATE`, userID).Scan(&firstStatus); err != nil {
+		return fmt.Errorf("读取组队资格失败: %w", err)
+	}
 
 	// 1. 锁定队伍直到成员写入完成，避免并发请求同时使用最后一个名额。
 	var teamID string
@@ -235,7 +275,109 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 	`, userID, teamID); err != nil {
 		return contestRegistrationError(err)
 	}
+	if firstStatus == "available" {
+		if _, err := tx.Exec(`UPDATE team_creation_eligibility
+			SET first_membership_status = 'used', first_membership_kind = 'join', first_membership_at = ?
+			WHERE user_id = ?`, now, userID); err != nil {
+			return fmt.Errorf("保存首次组队结果失败: %w", err)
+		}
+	} else if firstStatus == "review_required" {
+		if _, err := tx.Exec(`UPDATE team_creation_eligibility SET first_membership_status = 'used'
+			WHERE user_id = ?`, userID); err != nil {
+			return fmt.Errorf("保存组队状态失败: %w", err)
+		}
+	}
 
+	return tx.Commit()
+}
+
+func (r *TeamRepository) GetTeamCreationEligibility(userID string) (*models.TeamCreationEligibility, error) {
+	cfg, err := NewSiteConfigRepository(r.db).GetSiteConfig()
+	if err != nil {
+		return nil, err
+	}
+	eligibility := &models.TeamCreationEligibility{MinimumPlatformScore: cfg.TeamCreationMinPlatformScore}
+	var createdCount, currentMembership int
+	err = r.db.QueryRow(`SELECT u.score, e.first_membership_status, e.created_count, e.created_count_verified,
+		EXISTS(SELECT 1 FROM team_members WHERE user_id = u.id)
+		FROM users u JOIN team_creation_eligibility e ON e.user_id = u.id WHERE u.id = ?`, userID).Scan(
+		&eligibility.PlatformScore, &eligibility.FirstMembership, &createdCount,
+		&eligibility.CreationHistoryVerified, &currentMembership)
+	if err != nil {
+		return nil, fmt.Errorf("读取建队资格失败: %w", err)
+	}
+	eligibility.CreatedCount = createdCount
+	if eligibility.CreationHistoryVerified {
+		remaining := 3 - createdCount
+		eligibility.RemainingCreations = &remaining
+	}
+	eligibility.CanCreate = currentMembership == 0 && eligibility.CreationHistoryVerified && createdCount < 3 &&
+		(eligibility.FirstMembership == "available" || eligibility.FirstMembership == "used" &&
+			int64(eligibility.PlatformScore) >= eligibility.MinimumPlatformScore)
+	return eligibility, nil
+}
+
+func (r *TeamRepository) ReviewTeamCreationEligibility(operatorID, userID, ipAddress string, req models.ReviewTeamCreationEligibilityRequest) error {
+	if req.CreatedCount == nil || *req.CreatedCount < 0 || *req.CreatedCount > 3 ||
+		(req.FirstMembershipStatus != "available" && req.FirstMembershipStatus != "used") ||
+		len(strings.TrimSpace(req.Reason)) < 8 {
+		return apperr.New(apperr.ErrBadRequest, "建队资格核对结果或证据说明无效")
+	}
+	tx, err := r.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := lockTeamUser(tx, userID); err != nil {
+		return err
+	}
+	var oldStatus string
+	var oldCount int
+	var verified bool
+	var firstKind sql.NullString
+	if err := tx.QueryRow(`SELECT first_membership_status, created_count, created_count_verified,
+		first_membership_kind FROM team_creation_eligibility WHERE user_id = ? FOR UPDATE`, userID).Scan(
+		&oldStatus, &oldCount, &verified, &firstKind); err != nil {
+		return fmt.Errorf("读取待核对建队记录失败: %w", err)
+	}
+	if verified && oldStatus != "review_required" {
+		return apperr.New(apperr.ErrConflict, "此账号的建队资格已明确")
+	}
+	var knownCreated, knownMembership int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM teams WHERE creator_id = ?`, userID).Scan(&knownCreated); err != nil {
+		return err
+	}
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_members WHERE user_id = ?)
+		OR EXISTS(SELECT 1 FROM contest_roster_members roster
+			JOIN contest_participants cp ON cp.id = roster.participant_id
+			WHERE roster.user_id = ? AND cp.team_id IS NOT NULL)`, userID, userID).Scan(&knownMembership); err != nil {
+		return err
+	}
+	if *req.CreatedCount < knownCreated ||
+		(req.FirstMembershipStatus == "available" && (knownMembership != 0 || firstKind.Valid || *req.CreatedCount != 0)) ||
+		(verified && *req.CreatedCount < oldCount) ||
+		(oldStatus == "used" && req.FirstMembershipStatus == "available") {
+		return apperr.New(apperr.ErrConflict, "核对结果与已保存的组队证据冲突")
+	}
+	if _, err := tx.Exec(`UPDATE team_creation_eligibility SET first_membership_status = ?,
+		created_count = ?, created_count_verified = 1 WHERE user_id = ?`,
+		req.FirstMembershipStatus, req.CreatedCount, userID); err != nil {
+		return err
+	}
+	details, err := json.Marshal(map[string]any{
+		"before": map[string]any{"first_membership_status": oldStatus, "created_count": oldCount, "created_count_verified": verified},
+		"after":  map[string]any{"first_membership_status": req.FirstMembershipStatus, "created_count": *req.CreatedCount},
+		"reason": strings.TrimSpace(req.Reason),
+	})
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO user_activity_logs
+		(id, user_id, action_type, target_id, details, ip_address)
+		VALUES (?, ?, 'team_creation_eligibility_review', ?, ?, ?)`,
+		uuid.NewString(), operatorID, userID, details, normalizeIPAddress(ipAddress)); err != nil {
+		return fmt.Errorf("保存建队资格核对记录失败: %w", err)
+	}
 	return tx.Commit()
 }
 

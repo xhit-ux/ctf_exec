@@ -37,6 +37,7 @@ func TestContestHintUsesOfficialTeamScope(t *testing.T) {
 	captain, member, spectator := uuid.NewString(), uuid.NewString(), uuid.NewString()
 	for _, userID := range []string{captain, member, spectator} {
 		exec("INSERT INTO users (id, username, password_hash) VALUES (?, ?, ?)", userID, "hint_scope_"+userID[:8], uuid.NewString())
+		exec("INSERT INTO team_creation_eligibility (user_id, first_membership_status, created_count_verified) VALUES (?, 'available', 1)", userID)
 	}
 	teamRepo, contestRepo := NewTeamRepository(db), NewContestRepository(db)
 	team, err := teamRepo.CreateTeam(captain, uuid.NewString())

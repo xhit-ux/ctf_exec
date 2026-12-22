@@ -62,7 +62,7 @@ func TestSiteConfigControlsRegistration(t *testing.T) {
 	db, err := sql.Open("mysql", dsn.FormatDSN())
 	must(err)
 	defer db.Close()
-	for _, table := range []string{"users", "user_activity_logs", "refresh_tokens", "site_settings"} {
+	for _, table := range []string{"users", "user_activity_logs", "refresh_tokens", "site_settings", "team_creation_eligibility"} {
 		var name, ddl string
 		must(shared.QueryRowContext(t.Context(), "SHOW CREATE TABLE "+table).Scan(&name, &ddl))
 		_, err := db.ExecContext(t.Context(), ddl)

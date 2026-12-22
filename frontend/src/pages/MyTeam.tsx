@@ -25,6 +25,15 @@ interface Team {
     members: TeamMember[]
 }
 
+interface TeamCreationEligibility {
+    platform_score: number
+    minimum_platform_score: number
+    remaining_creations: number | null
+    first_membership_status: 'available' | 'used' | 'review_required'
+    creation_history_verified: boolean
+    can_create: boolean
+}
+
 export default function MyTeam() {
     const { user } = useAuth()
     const [team, setTeam] = useState<Team | null>(null)
@@ -35,6 +44,16 @@ export default function MyTeam() {
     const [isProcessing, setIsProcessing] = useState(false)
     const [isEditing, setIsEditing] = useState(false)
     const [editName, setEditName] = useState('')
+    const [eligibility, setEligibility] = useState<TeamCreationEligibility | null>(null)
+
+    const fetchEligibility = async () => {
+        try {
+            const response = await apiFetch(apiUrl('/api/teams/creation-eligibility'))
+            setEligibility(response.ok ? await response.json() : null)
+        } catch {
+            setEligibility(null)
+        }
+    }
 
     const fetchTeam = async () => {
         let keepLoading = false
@@ -62,6 +81,7 @@ export default function MyTeam() {
 
     useEffect(() => {
         fetchTeam()
+        fetchEligibility()
     }, [])
 
     const handleCreateTeam = async (e: React.FormEvent) => {
@@ -81,6 +101,7 @@ export default function MyTeam() {
 
             if (response.ok) {
                 fetchTeam()
+                fetchEligibility()
                 setMessage({ type: 'success', text: '队伍创建成功！' })
             } else {
                 setMessage({ type: 'error', text: await readSafeErrorMessage(response, '创建失败，请稍后重试') })
@@ -109,6 +130,7 @@ export default function MyTeam() {
 
             if (response.ok) {
                 fetchTeam()
+                fetchEligibility()
                 setMessage({ type: 'success', text: '已加入团队！' })
             } else {
                 setMessage({ type: 'error', text: await readSafeErrorMessage(response, '加入失败，请稍后重试') })
@@ -190,6 +212,7 @@ export default function MyTeam() {
 
             if (response.ok) {
                 setTeam(null)
+                fetchEligibility()
                 setMessage({ type: 'success', text: '已退出队伍' })
             } else {
                 alert(await readSafeErrorMessage(response, '退出失败，请稍后重试'))
@@ -212,6 +235,7 @@ export default function MyTeam() {
 
             if (response.ok) {
                 setTeam(null)
+                fetchEligibility()
                 setMessage({ type: 'success', text: '队伍已解散' })
             } else {
                 alert(await readSafeErrorMessage(response, '解散失败，请稍后重试'))
@@ -246,6 +270,15 @@ export default function MyTeam() {
                     {/* 创建队伍 */}
                     <div className="glass-card p-8">
                         <h2 className="text-xl font-semibold mb-4 text-gray-900">创建新队伍</h2>
+                        {eligibility && (
+                            <p className="mb-4 text-sm text-gray-600">
+                                普通建队需要 {eligibility.minimum_platform_score} 平台积分，当前 {eligibility.platform_score} 分。
+                                {eligibility.remaining_creations !== null && ` 还可创建 ${eligibility.remaining_creations} 支队伍。`}
+                                {eligibility.first_membership_status === 'available' && ' 首次组队可提前建队。'}
+                                {!eligibility.creation_history_verified && ' 历史建队次数待站点管理员核对。'}
+                                {eligibility.first_membership_status === 'review_required' && ' 首次组队记录待核对。'}
+                            </p>
+                        )}
                         <form onSubmit={handleCreateTeam} className="space-y-4">
                             <div>
                                 <label className="block text-sm font-medium text-gray-700 mb-1">团队名称</label>
@@ -259,7 +292,7 @@ export default function MyTeam() {
                             </div>
                             <button
                                 type="submit"
-                                disabled={isProcessing || !createName}
+                                disabled={isProcessing || !createName || (eligibility !== null && !eligibility.can_create)}
                                 className="btn-primary w-full"
                             >
                                 {isProcessing ? '处理中...' : '立即创建'}

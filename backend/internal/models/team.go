@@ -34,6 +34,22 @@ type JoinTeamRequest struct {
 	InviteCode string `json:"invite_code"`
 }
 
+type TeamCreationEligibility struct {
+	PlatformScore           int    `json:"platform_score"`
+	MinimumPlatformScore    int64  `json:"minimum_platform_score"`
+	RemainingCreations      *int   `json:"remaining_creations"`
+	CreatedCount            int    `json:"created_count"`
+	FirstMembership         string `json:"first_membership_status"`
+	CreationHistoryVerified bool   `json:"creation_history_verified"`
+	CanCreate               bool   `json:"can_create"`
+}
+
+type ReviewTeamCreationEligibilityRequest struct {
+	CreatedCount          *int   `json:"created_count"`
+	FirstMembershipStatus string `json:"first_membership_status"`
+	Reason                string `json:"reason"`
+}
+
 type TeamLeaderboardEntry struct {
 	Rank        int     `json:"rank"`
 	ID          string  `json:"id"`

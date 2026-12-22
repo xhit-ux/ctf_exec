@@ -328,6 +328,8 @@ func main() {
 				adminUsers.GET("/role-change-logs", middleware.RequireRoot(), userHandler.ListRoleChangeLogsGin)
 				adminUsers.PATCH(":id/active", middleware.RequireSiteAdminOrRoot(), userHandler.PatchUserActiveGin)
 				adminUsers.PATCH(":id/role", middleware.RequireRoot(), userHandler.PatchUserRoleGin)
+				adminUsers.GET(":id/team-creation-eligibility", middleware.RequireSiteAdminOrRoot(), teamHandler.GetTeamCreationEligibilityForReviewGin)
+				adminUsers.PUT(":id/team-creation-eligibility", middleware.RequireSiteAdminOrRoot(), teamHandler.ReviewTeamCreationEligibilityGin)
 			}
 			adminSiteConfig := admin.Group("/site-config")
 			{
@@ -382,6 +384,7 @@ func main() {
 			teams.Use(middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore))
 			teams.POST("", teamHandler.CreateTeamGin)
 			teams.POST("/join", teamHandler.JoinTeamGin)
+			teams.GET("/creation-eligibility", teamHandler.GetTeamCreationEligibilityGin)
 			teams.GET("/my", teamHandler.GetMyTeamGin)
 			teams.DELETE("/leave", teamHandler.LeaveTeamGin)
 			teams.DELETE("/dissolve", teamHandler.DissolveTeamGin)

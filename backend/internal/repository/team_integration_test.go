@@ -150,5 +150,33 @@ func TestTeamMembershipConcurrency(t *testing.T) {
 		if err := db.QueryRow("SELECT COUNT(*) FROM team_members WHERE user_id = ?", user).Scan(&count); err != nil || count != 1 {
 			t.Fatalf("用户的成员记录数为 %d，预期 1，查询错误 %v", count, err)
 		}
+		var firstKind, teamID string
+		if err := db.QueryRow(`SELECT e.first_membership_kind, tm.team_id
+			FROM team_creation_eligibility e JOIN team_members tm ON tm.user_id = e.user_id
+			WHERE e.user_id = ?`, user).Scan(&firstKind, &teamID); err != nil {
+			t.Fatal(err)
+		}
+		remaining := 3
+		if teamID != existing.ID {
+			remaining = 2
+			if firstKind != "create" {
+				t.Fatalf("成功创建后的首次组队类型 %s", firstKind)
+			}
+			if _, err := teams.CreateTeam(user, name); !errors.Is(err, apperr.ErrConflict) {
+				t.Fatalf("重复创建返回 %v", err)
+			}
+		} else {
+			if firstKind != "join" {
+				t.Fatalf("成功加入后的首次组队类型 %s", firstKind)
+			}
+			if err := teams.JoinTeam(user, existing.InviteCode); !errors.Is(err, apperr.ErrConflict) {
+				t.Fatalf("重复加入返回 %v", err)
+			}
+		}
+		got, err := teams.GetTeamCreationEligibility(user)
+		if err != nil || got.FirstMembership != "used" ||
+			got.RemainingCreations == nil || *got.RemainingCreations != remaining {
+			t.Fatalf("并发与重试后的资格 %+v，期望剩余 %d，查询错误 %v", got, remaining, err)
+		}
 	})
 }

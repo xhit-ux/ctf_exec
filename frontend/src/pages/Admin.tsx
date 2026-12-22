@@ -48,6 +48,12 @@ type AdminUserListItem = {
   updated_at: string
 }
 
+type TeamEligibilityReview = {
+  first_membership_status: 'available' | 'used' | 'review_required'
+  created_count: number
+  creation_history_verified: boolean
+}
+
 type AdminRoleChangeLogItem = {
   id: string
   operator_user_id: string
@@ -142,6 +148,10 @@ export default function Admin() {
   const [statusLoading, setStatusLoading] = useState(false)
   const [statusUpdatingUserID, setStatusUpdatingUserID] = useState('')
   const [statusReasonDraft, setStatusReasonDraft] = useState<Record<string, string>>({})
+  const [reviewUser, setReviewUser] = useState<AdminUserListItem | null>(null)
+  const [reviewStatus, setReviewStatus] = useState<TeamEligibilityReview | null>(null)
+  const [reviewForm, setReviewForm] = useState({ first_membership_status: '', created_count: '', reason: '' })
+  const [reviewBusy, setReviewBusy] = useState(false)
 
   const [roleUsers, setRoleUsers] = useState<AdminUserListItem[]>([])
   const [roleKeyword, setRoleKeyword] = useState('')
@@ -658,6 +668,50 @@ export default function Admin() {
     setTabAccent((prev) => randomTabAccent(prev))
   }
 
+  const openTeamEligibilityReview = async (target: AdminUserListItem) => {
+    setReviewUser(target)
+    setReviewStatus(null)
+    setReviewBusy(true)
+    setError('')
+    setSuccessHint('')
+    try {
+      const response = await apiFetch(apiUrl(`/api/admin/users/${target.id}/team-creation-eligibility`))
+      if (!response.ok) throw new Error(await readSafeErrorMessage(response, '读取建队资格失败'))
+      const status: TeamEligibilityReview = await response.json()
+      setReviewStatus(status)
+      setReviewForm({
+        first_membership_status: status.first_membership_status === 'review_required' ? '' : status.first_membership_status,
+        created_count: status.creation_history_verified ? String(status.created_count) : '',
+        reason: '',
+      })
+    } catch (error) {
+      setError(fromUnknownError(error, '读取建队资格失败'))
+    } finally {
+      setReviewBusy(false)
+    }
+  }
+
+  const submitTeamEligibilityReview = async (event: React.FormEvent) => {
+    event.preventDefault()
+    if (!reviewUser) return
+    setReviewBusy(true)
+    setError('')
+    try {
+      const response = await apiFetch(apiUrl(`/api/admin/users/${reviewUser.id}/team-creation-eligibility`), {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...reviewForm, created_count: Number(reviewForm.created_count) }),
+      })
+      if (!response.ok) throw new Error(await readSafeErrorMessage(response, '保存核对结果失败'))
+      setReviewUser(null)
+      setSuccessHint('建队资格核对结果已保存')
+    } catch (error) {
+      setError(fromUnknownError(error, '保存核对结果失败'))
+    } finally {
+      setReviewBusy(false)
+    }
+  }
+
   return (
     <div className="max-w-7xl mx-auto space-y-6">
       <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-4">
@@ -674,7 +728,7 @@ export default function Admin() {
         <button onClick={() => handleTabSwitch('overview')} className={`tab-pill ${activeTab === 'overview' ? 'tab-pill--active' : ''}`} style={activeTab === 'overview' ? tabAccentStyle(tabAccent) : undefined}>概览</button>
         <button onClick={() => handleTabSwitch('problem-manage')} className={`tab-pill ${activeTab === 'problem-manage' ? 'tab-pill--active' : ''}`} style={activeTab === 'problem-manage' ? tabAccentStyle(tabAccent) : undefined}>题目管理</button>
         <button onClick={() => handleTabSwitch('contest')} className={`tab-pill ${activeTab === 'contest' ? 'tab-pill--active' : ''}`} style={activeTab === 'contest' ? tabAccentStyle(tabAccent) : undefined}>新建赛事</button>
-        <button onClick={() => handleTabSwitch('user-status')} className={`tab-pill ${activeTab === 'user-status' ? 'tab-pill--active' : ''}`} style={activeTab === 'user-status' ? tabAccentStyle(tabAccent) : undefined}>用户封禁/解封</button>
+        <button onClick={() => handleTabSwitch('user-status')} className={`tab-pill ${activeTab === 'user-status' ? 'tab-pill--active' : ''}`} style={activeTab === 'user-status' ? tabAccentStyle(tabAccent) : undefined}>用户管理</button>
         {isRoot && <button onClick={() => handleTabSwitch('root-users')} className={`tab-pill ${activeTab === 'root-users' ? 'tab-pill--active' : ''}`} style={activeTab === 'root-users' ? tabAccentStyle(tabAccent) : undefined}>Root 角色治理</button>}
         {isRoot && <button onClick={() => handleTabSwitch('root-audit')} className={`tab-pill ${activeTab === 'root-audit' ? 'tab-pill--active' : ''}`} style={activeTab === 'root-audit' ? tabAccentStyle(tabAccent) : undefined}>角色变更审计</button>}
         {isRoot && <button onClick={() => handleTabSwitch('root-site-config')} className={`tab-pill ${activeTab === 'root-site-config' ? 'tab-pill--active' : ''}`} style={activeTab === 'root-site-config' ? tabAccentStyle(tabAccent) : undefined}>站点配置</button>}
@@ -841,7 +895,7 @@ export default function Admin() {
           {activeTab === 'user-status' && (
             <div className={CARD_CLASS}>
               <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
-                <h2 className="text-lg font-bold text-gray-900">用户封禁/解封（site_admin）</h2>
+                <h2 className="text-lg font-bold text-gray-900">用户管理</h2>
                 <div className="flex flex-wrap gap-2">
                   <input
                     value={statusKeyword}
@@ -862,6 +916,38 @@ export default function Admin() {
                   </select>
                 </div>
               </div>
+
+              {reviewUser && (
+                <form onSubmit={submitTeamEligibilityReview} className="space-y-3 border-b border-gray-200 pb-4">
+                  <h3 className="font-semibold">核对 @{reviewUser.username} 的建队资格</h3>
+                  {reviewStatus && (
+                    reviewStatus.creation_history_verified && reviewStatus.first_membership_status !== 'review_required'
+                      ? <p className="text-sm text-gray-600">建队资格已明确，累计创建 {reviewStatus.created_count} 支队伍。</p>
+                      : (
+                        <div className="flex flex-wrap items-end gap-3">
+                          <label className="text-sm">
+                            首次组队资格
+                            <select required value={reviewForm.first_membership_status} onChange={(event) => setReviewForm({ ...reviewForm, first_membership_status: event.target.value })} className="glass-input">
+                              <option value="">请选择核对结果</option>
+                              {reviewStatus.first_membership_status !== 'used' && <option value="available">从未组队</option>}
+                              <option value="used">曾经组队</option>
+                            </select>
+                          </label>
+                          <label className="text-sm">
+                            累计创建次数
+                            <input type="number" required min={0} max={3} step={1} value={reviewForm.created_count} onChange={(event) => setReviewForm({ ...reviewForm, created_count: event.target.value })} className="glass-input" />
+                          </label>
+                          <label className="text-sm">
+                            核对依据
+                            <input required value={reviewForm.reason} onChange={(event) => setReviewForm({ ...reviewForm, reason: event.target.value })} className="glass-input" />
+                          </label>
+                          <button type="submit" disabled={reviewBusy} className="btn-primary">保存核对结果</button>
+                        </div>
+                      )
+                  )}
+                  <button type="button" disabled={reviewBusy} onClick={() => setReviewUser(null)} className="btn-secondary">关闭</button>
+                </form>
+              )}
 
               {statusLoading ? (
                 <div className="text-sm text-gray-500">加载中...</div>
@@ -890,6 +976,9 @@ export default function Admin() {
                           <td className="px-3 py-3">
                             <button onClick={() => updateUserActiveStatus(item, !item.is_active)} disabled={statusUpdatingUserID === item.id || !canUpdateUserStatus(item) || !statusReasonDraft[item.id]?.trim()} className={`px-3 py-1.5 rounded-md text-xs font-semibold text-white ${item.is_active ? 'bg-red-600 hover:bg-red-700' : 'bg-emerald-600 hover:bg-emerald-700'} disabled:opacity-60`}>
                               {statusUpdatingUserID === item.id ? '提交中...' : (item.is_active ? '封禁' : '解封')}
+                            </button>
+                            <button type="button" disabled={reviewBusy} onClick={() => openTeamEligibilityReview(item)} className="ml-2 text-xs font-semibold text-blue-700">
+                              核对建队资格
                             </button>
                           </td>
                         </tr>

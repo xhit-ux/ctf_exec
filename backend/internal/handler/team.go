@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/ctf_exec/backend/internal/apperr"
@@ -81,6 +83,47 @@ func (h *TeamHandler) JoinTeamGin(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, team)
+}
+
+func (h *TeamHandler) GetTeamCreationEligibilityGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	eligibility, err := h.teamRepo.GetTeamCreationEligibility(claims.UserID)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, eligibility)
+}
+
+func (h *TeamHandler) ReviewTeamCreationEligibilityGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var request models.ReviewTeamCreationEligibilityRequest
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF {
+		writeBadRequest(c, "请求体格式错误")
+		return
+	}
+	if err := h.teamRepo.ReviewTeamCreationEligibility(claims.UserID, c.Param("id"), realClientIP(c), request); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "建队资格核对结果已保存"})
+}
+
+func (h *TeamHandler) GetTeamCreationEligibilityForReviewGin(c *gin.Context) {
+	eligibility, err := h.teamRepo.GetTeamCreationEligibility(c.Param("id"))
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, eligibility)
 }
 
 // GetMyTeamGin Gin 版本的获取我的队伍信息

@@ -60,6 +60,7 @@ DROP TABLE IF EXISTS problem_publish_receipts;
 DROP TABLE IF EXISTS problems;
 DROP TABLE IF EXISTS user_follows;
 DROP TABLE IF EXISTS team_members;
+DROP TABLE IF EXISTS team_creation_eligibility;
 DROP TABLE IF EXISTS teams;
 DROP TABLE IF EXISTS email_change_notices;
 DROP TABLE IF EXISTS contest_rule_history;
@@ -183,6 +184,7 @@ CREATE TABLE teams (
     name         VARCHAR(100) NOT NULL,
     invite_code  VARCHAR(32)  NOT NULL,
     leader_id    CHAR(36)     NULL,
+    creator_id   CHAR(36)     NULL,
 
     score        INT          NOT NULL DEFAULT 0,
     solved_count INT          NOT NULL DEFAULT 0,
@@ -215,6 +217,19 @@ CREATE TABLE team_members (
         REFERENCES teams(id) ON DELETE CASCADE,
     FOREIGN KEY fk_team_members_user (user_id)
         REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE team_creation_eligibility (
+    user_id CHAR(36) NOT NULL PRIMARY KEY,
+    first_membership_status VARCHAR(16) NOT NULL,
+    first_membership_kind VARCHAR(16) NULL,
+    created_count TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    created_count_verified TINYINT(1) NOT NULL DEFAULT 0,
+    first_membership_at DATETIME(6) NULL,
+    CONSTRAINT chk_team_first_membership_status CHECK (first_membership_status IN ('available', 'used', 'review_required')),
+    CONSTRAINT chk_team_first_membership_kind CHECK (first_membership_kind IS NULL OR first_membership_kind IN ('create', 'join')),
+    CONSTRAINT chk_team_created_count CHECK (created_count <= 3),
+    CONSTRAINT fk_team_creation_eligibility_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
 -- ==========================================================

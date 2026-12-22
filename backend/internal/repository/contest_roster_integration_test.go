@@ -148,6 +148,7 @@ func TestContestRosterFreeze(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("解散后保留 %d 条参赛记录，期望 1 条", count)
 	}
+	exec("UPDATE users SET score = 1000 WHERE id = ?", captain)
 	replacement, err := teams.CreateTeam(captain, team.Name)
 	must(err)
 	cleanup("DELETE FROM teams WHERE id = ?", replacement.ID)
