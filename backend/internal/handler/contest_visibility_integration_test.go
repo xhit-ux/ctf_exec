@@ -148,6 +148,8 @@ func TestContestVisibility(t *testing.T) {
 	authenticated.POST("/:id/leave", handler.LeaveContestGin)
 	management := router.Group("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdmin(users, admins))
 	management.DELETE("/challenges/:challengeID", handler.RemoveChallengeFromContestGin)
+	management.PUT("/challenges/publication-plans", handler.SetContestPublicationPlansGin)
+	router.GET("/api/admin/contests/:id/challenges/publication-plans", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdminView(users, admins), handler.ListContestPublicationPlansGin)
 	router.DELETE("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireSiteAdminOrRoot(), handler.DeleteContestGin)
 	management.GET("/enrollment-policy", handler.GetContestReviewPolicyGin)
 	management.PUT("/enrollment-policy", handler.SetContestReviewPolicyGin)
@@ -250,6 +252,30 @@ func TestContestVisibility(t *testing.T) {
 	}
 	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+inviteID+"/challenges", observerToken, http.StatusOK)
+	publicationPath := "/admin/contests/" + inviteID + "/challenges/publication-plans"
+	request(http.MethodGet, publicationPath, otherAdminToken, http.StatusForbidden)
+	request(http.MethodGet, publicationPath, observerToken, http.StatusOK)
+	request(http.MethodPut, publicationPath, observerToken, http.StatusForbidden, `{"items":[]}`)
+	pubTime := end.Add(time.Hour)
+	invalidBatch := fmt.Sprintf(`{"items":[{"problem_id":%q,"public_at":%q},{"problem_id":%q,"public_at":%q}]}`,
+		problemID, pubTime.Format(time.RFC3339), prerequisiteID, pubTime.Format(time.RFC3339))
+	rejected := request(http.MethodPut, publicationPath, adminToken, http.StatusBadRequest, invalidBatch)
+	if !strings.Contains(rejected.Body.String(), prerequisiteID) {
+		t.Fatalf("批量排期错误缺少题目标识：%s", rejected.Body)
+	}
+	readPublication := func(expected time.Time) {
+		t.Helper()
+		var plans []repository.ContestPublicationPlan
+		response := request(http.MethodGet, publicationPath, observerToken, http.StatusOK)
+		must(json.Unmarshal(response.Body.Bytes(), &plans))
+		if len(plans) != 1 || plans[0].ProblemID != problemID || plans[0].PublicAt == nil || !plans[0].PublicAt.Equal(expected) {
+			t.Fatalf("赛事题目公开时间返回错误：%s", response.Body)
+		}
+	}
+	readPublication(end)
+	validBatch := fmt.Sprintf(`{"items":[{"problem_id":%q,"public_at":%q}]}`, problemID, pubTime.Format(time.RFC3339))
+	request(http.MethodPut, publicationPath, adminToken, http.StatusOK, validBatch)
+	readPublication(pubTime)
 	request(http.MethodGet, "/"+inviteID+"/participants", pendingToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+inviteID+"/my-submissions", pendingToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+publicID+"/scoreboard", "", http.StatusOK)

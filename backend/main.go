@@ -368,6 +368,8 @@ func main() {
 				adminContests.PUT(":id", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.UpdateContestGin)
 				adminContests.POST(":id/challenges", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.AddChallengeToContestGin)
 				adminContests.PATCH(":id/challenges/:challengeID", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.UpdateContestChallengeGin)
+				adminContests.GET(":id/challenges/publication-plans", middleware.RequireContestAdminView(userRepo, contestAdminRepo), contestHandler.ListContestPublicationPlansGin)
+				adminContests.PUT(":id/challenges/publication-plans", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.SetContestPublicationPlansGin)
 				adminContests.DELETE(":id/challenges/:challengeID", middleware.RequireContestAdmin(userRepo, contestAdminRepo), contestHandler.RemoveChallengeFromContestGin)
 				adminContests.GET(":id/submissions", middleware.RequireContestAdminView(userRepo, contestAdminRepo), contestHandler.ListContestSubmissionsGin)
 				enrollment := adminContests.Group("/:id", middleware.RequireContestAdmin(userRepo, contestAdminRepo))

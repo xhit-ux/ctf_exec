@@ -162,17 +162,11 @@ func (h *ContestHandler) UpdateContestGin(c *gin.Context) {
 		return
 	}
 
-	contest, err := h.repo.GetContestByID(contestID)
-	if err != nil {
-		writeError(c, err, http.StatusNotFound)
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
 		return
 	}
-	if contest.EndTime != nil && time.Now().After(*contest.EndTime) {
-		writeForbidden(c, "赛事已结束，无法修改赛事信息")
-		return
-	}
-
-	if err := h.repo.UpdateContest(contestID, &req); err != nil {
+	if err := h.repo.UpdateContest(c.Request.Context(), contestID, &req, claims.UserID, realClientIP(c)); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
@@ -267,6 +261,54 @@ func (h *ContestHandler) UpdateContestChallengeGin(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "赛事题目计分已更新"})
+}
+
+func (h *ContestHandler) ListContestPublicationPlansGin(c *gin.Context) {
+	view, ok := h.contestView(c)
+	if !ok {
+		return
+	}
+	if view.AdminRole != models.ContestAdminRoleAdmin && view.AdminRole != models.ContestAdminRoleObserver {
+		writeForbidden(c, "无权查看赛事题目公开时间")
+		return
+	}
+	plans, err := h.repo.ListContestPublicationPlans(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, plans)
+}
+
+func (h *ContestHandler) SetContestPublicationPlansGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Items []struct {
+			ProblemID string `json:"problem_id"`
+			PublicAt  string `json:"public_at"`
+		} `json:"items" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBadRequest(c, "公开时间请求格式错误")
+		return
+	}
+	plans := make([]repository.ContestPublicationPlan, 0, len(req.Items))
+	for _, item := range req.Items {
+		publicAt, err := time.Parse(time.RFC3339Nano, item.PublicAt)
+		if err != nil {
+			writeBadRequest(c, "题目 "+item.ProblemID+" 的公开时间无效")
+			return
+		}
+		plans = append(plans, repository.ContestPublicationPlan{ProblemID: item.ProblemID, PublicAt: &publicAt})
+	}
+	if err := h.repo.SetContestPublicationPlans(c.Request.Context(), c.Param("id"), claims.UserID, realClientIP(c), plans); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "题目公开时间已保存"})
 }
 
 func (h *ContestHandler) JoinContestGin(c *gin.Context) {

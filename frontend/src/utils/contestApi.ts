@@ -51,6 +51,11 @@ export type ContestChallenge = {
   sort_order?: number
 }
 
+export type ContestPublicationPlan = {
+  problem_id: string
+  public_at: string | null
+}
+
 // v3.0：管理端绑定/更新所用 5 字段计分配置。
 export type ContestChallengeBindPayload = {
   challenge_id: string
@@ -345,6 +350,21 @@ export async function updateContestChallenge(
     },
   )
   await mustOK(response, '更新赛事题目计分失败')
+}
+
+export async function fetchContestPublicationPlans(contestID: string): Promise<ContestPublicationPlan[]> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/challenges/publication-plans`))
+  await mustOK(response, '获取赛事题目公开时间失败')
+  return await response.json() as ContestPublicationPlan[]
+}
+
+export async function saveContestPublicationPlans(contestID: string, items: ContestPublicationPlan[]): Promise<void> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/challenges/publication-plans`), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  })
+  await mustOK(response, '保存赛事题目公开时间失败')
 }
 
 export async function createAdminProblem(payload: CreateAdminProblemPayload): Promise<void> {

@@ -101,7 +101,28 @@ func (r *ContestRepository) GetContestByID(contestID string) (*models.Contest, e
 	return contest, nil
 }
 
-func (r *ContestRepository) UpdateContest(contestID string, req *models.UpdateContestRequest) error {
+func (r *ContestRepository) UpdateContest(ctx context.Context, contestID string, req *models.UpdateContestRequest, operatorID, ip string) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("开启赛事更新事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	var previousEnd sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT end_time FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&previousEnd); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperr.New(apperr.ErrNotFound, "赛事不存在")
+		}
+		return err
+	}
+	if previousEnd.Valid {
+		now, err := contestPublicationClock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if !now.Before(previousEnd.Time) {
+			return apperr.New(apperr.ErrForbidden, "赛事已结束，无法修改赛事信息")
+		}
+	}
 	query := `
 		UPDATE contests
 		SET title = ?, description = ?, cover_image = ?, visibility = ?, start_time = ?, end_time = ?, scoring_type = ?, updated_at = NOW()
@@ -112,7 +133,8 @@ func (r *ContestRepository) UpdateContest(contestID string, req *models.UpdateCo
 		visibility = "public"
 	}
 
-	result, err := r.db.Exec(
+	_, err = tx.ExecContext(
+		ctx,
 		query,
 		req.Title,
 		req.Description,
@@ -127,15 +149,17 @@ func (r *ContestRepository) UpdateContest(contestID string, req *models.UpdateCo
 		return fmt.Errorf("更新赛事失败: %w", err)
 	}
 
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("获取影响行数失败: %w", err)
-	}
-	if rowsAffected == 0 {
-		return apperr.New(apperr.ErrNotFound, "赛事不存在")
+	if previousEnd.Valid && req.EndTime != nil && !req.EndTime.Equal(previousEnd.Time) {
+		var endAt time.Time
+		if err := tx.QueryRowContext(ctx, `SELECT end_time FROM contests WHERE id=?`, contestID).Scan(&endAt); err != nil {
+			return err
+		}
+		if err := rescheduleContestPublication(ctx, tx, contestID, operatorID, ip, previousEnd.Time, endAt); err != nil {
+			return err
+		}
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 func (r *ContestRepository) DeleteContest(ctx context.Context, contestID string) error {

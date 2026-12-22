@@ -674,6 +674,7 @@ CREATE INDEX idx_contest_admins_user    ON contest_admins(user_id);
 CREATE TABLE contest_challenges (
     contest_id        CHAR(36)   NOT NULL,
     challenge_id      CHAR(36)   NOT NULL,
+    public_at         DATETIME(6) NULL,
 
     contest_score     INT        NOT NULL DEFAULT 500,
     is_dynamic_score  TINYINT(1) NOT NULL DEFAULT 0,
