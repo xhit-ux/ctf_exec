@@ -3,15 +3,16 @@ package models
 import "time"
 
 type Team struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	InviteCode  string            `json:"invite_code,omitempty"`
-	LeaderID    string            `json:"leader_id"`
-	Score       int               `json:"score"`
-	SolvedCount int               `json:"solved_count"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-	Members     []*TeamMemberUser `json:"members,omitempty"`
+	ID                 string            `json:"id"`
+	Name               string            `json:"name"`
+	InviteCode         string            `json:"invite_code,omitempty"`
+	InviteMemberJoined bool              `json:"invite_member_joined,omitempty"`
+	LeaderID           string            `json:"leader_id"`
+	Score              int               `json:"score"`
+	SolvedCount        int               `json:"solved_count"`
+	CreatedAt          time.Time         `json:"created_at"`
+	UpdatedAt          time.Time         `json:"updated_at"`
+	Members            []*TeamMemberUser `json:"members,omitempty"`
 }
 
 type TeamMemberUser struct {

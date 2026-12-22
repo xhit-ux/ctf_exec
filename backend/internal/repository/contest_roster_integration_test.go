@@ -71,8 +71,14 @@ func TestContestRosterFreeze(t *testing.T) {
 	team, err := teams.CreateTeam(captain, uuid.NewString()[:16])
 	must(err)
 	cleanup("DELETE FROM teams WHERE id = ?", team.ID)
+	currentInvite := func() string {
+		t.Helper()
+		current, err := teams.GetTeamByUserID(captain)
+		must(err)
+		return current.InviteCode
+	}
 	must(teams.JoinTeam(member, team.InviteCode))
-	must(teams.JoinTeam(departing, team.InviteCode))
+	must(teams.JoinTeam(departing, currentInvite()))
 
 	contest := uuid.NewString()
 	exec(`INSERT INTO contests (id, title, start_time, end_time)
@@ -99,17 +105,17 @@ func TestContestRosterFreeze(t *testing.T) {
 	checkRoster(member, &team.ID)
 	expect(contests.JoinContest(contest, member, nil), apperr.ErrConflict)
 	must(contests.JoinContest(contest, individual, nil))
-	expect(teams.JoinTeam(individual, team.InviteCode), apperr.ErrConflict)
+	expect(teams.JoinTeam(individual, currentInvite()), apperr.ErrConflict)
 	_, err = teams.GetTeamByUserID(individual)
 	expect(err, apperr.ErrNotFound)
 	must(teams.LeaveTeam(departing))
 	checkRoster(departing, nil)
 	expect(teams.LeaveTeam(member), apperr.ErrConflict)
-	must(teams.JoinTeam(newcomer, team.InviteCode))
+	must(teams.JoinTeam(newcomer, currentInvite()))
 	checkRoster(newcomer, &team.ID)
 
 	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 1 MINUTE WHERE id = ?", contest)
-	expect(teams.JoinTeam(departing, team.InviteCode), apperr.ErrConflict)
+	expect(teams.JoinTeam(departing, currentInvite()), apperr.ErrConflict)
 	expect(teams.LeaveTeam(member), apperr.ErrConflict)
 	expect(teams.KickMember(team.ID, member), apperr.ErrConflict)
 	expect(teams.DissolveTeam(captain), apperr.ErrConflict)

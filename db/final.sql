@@ -185,7 +185,8 @@ CREATE INDEX idx_leaderboard_board_user ON leaderboard_global(board_type, userna
 CREATE TABLE teams (
     id           CHAR(36)     NOT NULL,
     name         VARCHAR(100) NOT NULL,
-    invite_code  VARCHAR(32)  NOT NULL,
+    invite_code  VARCHAR(32)  NULL,
+    invite_member_joined BOOLEAN NOT NULL DEFAULT FALSE,
     leader_id    CHAR(36)     NULL,
     creator_id   CHAR(36)     NULL,
 
@@ -212,6 +213,7 @@ CREATE TABLE team_members (
     user_id      CHAR(36)    NOT NULL,
     role_in_team VARCHAR(16) NOT NULL DEFAULT 'member',
     joined_at    DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    joined_invite_digest BINARY(32) NULL,
 
     PRIMARY KEY (team_id, user_id),
     UNIQUE KEY uniq_team_member_user (user_id),

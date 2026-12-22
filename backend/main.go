@@ -388,6 +388,7 @@ func main() {
 			teams.POST("/join", teamHandler.JoinTeamGin)
 			teams.GET("/creation-eligibility", teamHandler.GetTeamCreationEligibilityGin)
 			teams.GET("/my", teamHandler.GetMyTeamGin)
+			teams.POST("/invite", teamHandler.ResetTeamInviteCodeGin)
 			teams.DELETE("/leave", teamHandler.LeaveTeamGin)
 			teams.DELETE("/dissolve", teamHandler.DissolveTeamGin)
 			teams.PUT("/update", teamHandler.UpdateTeamGin)

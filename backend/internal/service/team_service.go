@@ -69,13 +69,6 @@ func (s *TeamServiceImpl) GetMyTeam(userID string) (*models.Team, error) {
 		return nil, wrapServiceError("获取队伍信息失败", err)
 	}
 
-	// 获取成员列表
-	members, err := s.teamRepo.GetTeamMembers(team.ID)
-	if err != nil {
-		return nil, wrapServiceError("获取成员列表失败", err)
-	}
-
-	team.Members = members
 	return team, nil
 }
 

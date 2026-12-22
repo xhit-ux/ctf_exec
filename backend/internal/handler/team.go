@@ -81,6 +81,8 @@ func (h *TeamHandler) JoinTeamGin(c *gin.Context) {
 		writeInternal(c, "获取团队信息失败")
 		return
 	}
+	team.InviteCode = ""
+	team.InviteMemberJoined = false
 
 	c.JSON(http.StatusOK, team)
 }
@@ -143,7 +145,22 @@ func (h *TeamHandler) GetMyTeamGin(c *gin.Context) {
 		return
 	}
 
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, team)
+}
+
+func (h *TeamHandler) ResetTeamInviteCodeGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	code, err := h.teamRepo.ResetTeamInviteCode(claims.UserID)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"invite_code": code})
 }
 
 // LeaveTeamGin Gin 版本的退出队伍
@@ -239,21 +256,6 @@ func (h *TeamHandler) GetTeamPublicGin(c *gin.Context) {
 	}
 
 	team.Members = members
-
-	// 脱敏处理：如果请求者不是成员，隐藏邀请码
-	isMember := false
-	if claims, err := middleware.GetClaims(c); err == nil {
-		for _, m := range members {
-			if m.ID == claims.UserID {
-				isMember = true
-				break
-			}
-		}
-	}
-
-	if !isMember {
-		team.InviteCode = "" // 隐藏邀请码
-	}
 
 	c.JSON(http.StatusOK, team)
 }

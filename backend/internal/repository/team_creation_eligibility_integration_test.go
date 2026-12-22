@@ -166,7 +166,8 @@ func TestTeamCreationEligibility(t *testing.T) {
 			must(db.QueryRow("SHOW CREATE TABLE "+table).Scan(&name, &ddl))
 			exec(ddl)
 		}
-		exec("ALTER TABLE teams DROP COLUMN creator_id")
+		exec("ALTER TABLE teams DROP COLUMN creator_id, DROP COLUMN invite_member_joined, MODIFY invite_code VARCHAR(32) NOT NULL")
+		exec("ALTER TABLE team_members DROP COLUMN joined_invite_digest")
 		exec("INSERT INTO site_settings SELECT * FROM ctf_exec.site_settings")
 		legacy, teamRosterUser, individual := uuid.NewString(), uuid.NewString(), uuid.NewString()
 		for _, user := range []string{legacy, teamRosterUser, individual} {
@@ -190,6 +191,20 @@ func TestTeamCreationEligibility(t *testing.T) {
 		files["20261211_06_contest_rule_history.sql"] = &fstest.MapFile{Data: history}
 		for range 2 {
 			must(migrationdb.ApplyMigrations(t.Context(), oldDB, files))
+		}
+		dissolvedID := uuid.NewString()
+		exec(`INSERT INTO teams (id, name, invite_code, dissolved_at) VALUES (?, 'Dissolved legacy team', ?, NOW())`, dissolvedID, dissolvedID[:12])
+		inviteMigration, err := os.ReadFile("../../../db/migrations/20261213_31_01_team_single_use_invites.sql")
+		must(err)
+		files["20261213_31_01_team_single_use_invites.sql"] = &fstest.MapFile{Data: inviteMigration}
+		for range 2 {
+			must(migrationdb.ApplyMigrations(t.Context(), oldDB, files))
+		}
+		var inactiveInvite, activeInvite sql.NullString
+		must(oldDB.QueryRow("SELECT invite_code FROM teams WHERE id = ?", dissolvedID).Scan(&inactiveInvite))
+		must(oldDB.QueryRow("SELECT invite_code FROM teams WHERE id = ?", teamID).Scan(&activeInvite))
+		if inactiveInvite.Valid || activeInvite.String != teamID[:12] {
+			t.Fatal("邀请码迁移未保留有效战队的邀请或未停用已解散战队的邀请")
 		}
 		oldTeams := NewTeamRepository(oldDB)
 		for userID, expected := range map[string]string{legacy: "used", teamRosterUser: "used", individual: "review_required"} {

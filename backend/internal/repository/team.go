@@ -1,12 +1,12 @@
 package repository
 
 import (
-	"crypto/rand"
+	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 	"time"
 
@@ -20,6 +20,11 @@ type TeamRepository struct {
 	db *sql.DB
 }
 
+type teamQueryer interface {
+	QueryRow(string, ...any) *sql.Row
+	Query(string, ...any) (*sql.Rows, error)
+}
+
 const maxTeamMembers = 5
 
 func NewTeamRepository(db *sql.DB) *TeamRepository {
@@ -28,18 +33,7 @@ func NewTeamRepository(db *sql.DB) *TeamRepository {
 
 // GenerateInviteCode 生成随机邀请码
 func (r *TeamRepository) GenerateInviteCode() string {
-	const charset = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	max := big.NewInt(int64(len(charset)))
-
-	code := make([]byte, 8)
-	for i := range code {
-		n, err := rand.Int(rand.Reader, max)
-		if err != nil {
-			return uuid.NewString()[:8]
-		}
-		code[i] = charset[n.Int64()]
-	}
-	return string(code)
+	return strings.ToUpper(strings.ReplaceAll(uuid.NewString(), "-", ""))
 }
 
 // lockTeamUser 串行化同一用户的创建和加入操作。
@@ -148,9 +142,14 @@ func (r *TeamRepository) CreateTeam(userID string, name string) (*models.Team, e
 
 // GetTeamByID 获取队伍详情 (包含动态计算的积分和解题数)
 func (r *TeamRepository) GetTeamByID(teamID string) (*models.Team, error) {
+	return getTeamByID(r.db, teamID, "")
+}
+
+func getTeamByID(db teamQueryer, teamID string, viewerID string) (*models.Team, error) {
 	team := &models.Team{}
-	err := r.db.QueryRow(`
-		SELECT t.id, t.name, t.invite_code, t.leader_id, 
+	err := db.QueryRow(`
+		SELECT t.id, t.name, IF(t.leader_id = ?, COALESCE(t.invite_code, ''), ''),
+		       IF(t.leader_id = ?, t.invite_member_joined, FALSE), t.leader_id,
 		       COALESCE(SUM(u.score), 0) as total_score, 
 		       COALESCE(SUM(u.solved_count), 0) as total_solved, 
 		       t.created_at, t.updated_at
@@ -159,8 +158,8 @@ func (r *TeamRepository) GetTeamByID(teamID string) (*models.Team, error) {
 		LEFT JOIN users u ON tm.user_id = u.id
 		WHERE t.id = ? AND t.dissolved_at IS NULL
 		GROUP BY t.id
-	`, teamID).Scan(
-		&team.ID, &team.Name, &team.InviteCode, &team.LeaderID,
+	`, viewerID, viewerID, teamID).Scan(
+		&team.ID, &team.Name, &team.InviteCode, &team.InviteMemberJoined, &team.LeaderID,
 		&team.Score, &team.SolvedCount, &team.CreatedAt, &team.UpdatedAt,
 	)
 	if err != nil {
@@ -174,7 +173,11 @@ func (r *TeamRepository) GetTeamByID(teamID string) (*models.Team, error) {
 
 // GetTeamMembers 获取队伍成员
 func (r *TeamRepository) GetTeamMembers(teamID string) ([]*models.TeamMemberUser, error) {
-	rows, err := r.db.Query(`
+	return getTeamMembers(r.db, teamID)
+}
+
+func getTeamMembers(db teamQueryer, teamID string) ([]*models.TeamMemberUser, error) {
+	rows, err := db.Query(`
 		SELECT 
 			u.id, u.username, u.email, u.password_hash, u.role, u.display_name,
 			COALESCE(u.avatar_url, ''), COALESCE(u.bio, ''), u.score, u.solved_count,
@@ -204,11 +207,13 @@ func (r *TeamRepository) GetTeamMembers(teamID string) ([]*models.TeamMemberUser
 		}
 		members = append(members, member)
 	}
-	return members, nil
+	return members, rows.Err()
 }
 
 // JoinTeam 加入队伍 (通过邀请码)
 func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
+	inviteCode = strings.ToUpper(strings.TrimSpace(inviteCode))
+	digest := sha256.Sum256([]byte(inviteCode))
 	tx, err := r.db.Begin()
 	if err != nil {
 		return err
@@ -228,7 +233,16 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 	err = tx.QueryRow("SELECT id FROM teams WHERE invite_code = ? AND dissolved_at IS NULL FOR UPDATE", inviteCode).Scan(&teamID)
 	if err != nil {
 		if err == sql.ErrNoRows {
-			return apperr.New(apperr.ErrBadRequest, "无效的邀请码")
+			var alreadyJoined bool
+			if err := tx.QueryRow(`SELECT EXISTS(
+				SELECT 1 FROM team_members WHERE user_id = ? AND joined_invite_digest = ?)`,
+				userID, digest[:]).Scan(&alreadyJoined); err != nil {
+				return err
+			}
+			if alreadyJoined {
+				return nil
+			}
+			return apperr.New(apperr.ErrBadRequest, "邀请已失效，请联系队长获取新邀请")
 		}
 		return err
 	}
@@ -259,9 +273,9 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 	// 4. 加入队伍
 	now := time.Now()
 	_, err = tx.Exec(`
-		INSERT INTO team_members (team_id, user_id, role_in_team, joined_at)
-		VALUES (?, ?, ?, ?)
-	`, teamID, userID, "member", now)
+		INSERT INTO team_members (team_id, user_id, role_in_team, joined_at, joined_invite_digest)
+		VALUES (?, ?, ?, ?, ?)
+	`, teamID, userID, "member", now, digest[:])
 	if err != nil {
 		return err
 	}
@@ -288,6 +302,9 @@ func (r *TeamRepository) JoinTeam(userID string, inviteCode string) error {
 		}
 	}
 
+	if err := r.rotateTeamInviteCode(tx, teamID, true); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -320,7 +337,7 @@ func (r *TeamRepository) GetTeamCreationEligibility(userID string) (*models.Team
 func (r *TeamRepository) ReviewTeamCreationEligibility(operatorID, userID, ipAddress string, req models.ReviewTeamCreationEligibilityRequest) error {
 	if req.CreatedCount == nil || *req.CreatedCount < 0 || *req.CreatedCount > 3 ||
 		(req.FirstMembershipStatus != "available" && req.FirstMembershipStatus != "used") ||
-		len(strings.TrimSpace(req.Reason)) < 8 {
+		strings.TrimSpace(req.Reason) == "" {
 		return apperr.New(apperr.ErrBadRequest, "建队资格核对结果或证据说明无效")
 	}
 	tx, err := r.db.Begin()
@@ -508,6 +525,37 @@ func (r *TeamRepository) UpdateTeam(teamID string, name string) error {
 	return err
 }
 
+func (r *TeamRepository) ResetTeamInviteCode(userID string) (string, error) {
+	code := r.GenerateInviteCode()
+	result, err := r.db.Exec(`UPDATE teams SET invite_code = ?, invite_member_joined = FALSE
+		WHERE leader_id = ? AND dissolved_at IS NULL`, code, userID)
+	if err != nil {
+		return "", teamInviteWriteError(err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return "", err
+	}
+	if count == 0 {
+		return "", apperr.New(apperr.ErrForbidden, "只有队长可以生成一次性邀请")
+	}
+	return code, nil
+}
+
+func (r *TeamRepository) rotateTeamInviteCode(tx *sql.Tx, teamID string, memberJoined bool) error {
+	_, err := tx.Exec(`UPDATE teams SET invite_code = ?, invite_member_joined = ? WHERE id = ?`,
+		r.GenerateInviteCode(), memberJoined, teamID)
+	return teamInviteWriteError(err)
+}
+
+func teamInviteWriteError(err error) error {
+	var duplicate *mysql.MySQLError
+	if errors.As(err, &duplicate) && duplicate.Number == 1062 {
+		return apperr.New(apperr.ErrConflict, "邀请码生成冲突，请重试")
+	}
+	return err
+}
+
 // KickMember 踢出成员
 func (r *TeamRepository) KickMember(teamID string, userID string) error {
 	tx, err := r.db.Begin()
@@ -537,6 +585,9 @@ func (r *TeamRepository) KickMember(teamID string, userID string) error {
 	}
 
 	if err := removeTeamMember(tx, teamID, userID); err != nil {
+		return err
+	}
+	if err := r.rotateTeamInviteCode(tx, teamID, false); err != nil {
 		return err
 	}
 
@@ -576,6 +627,9 @@ func (r *TeamRepository) LeaveTeam(userID string) error {
 	}
 
 	if err := removeTeamMember(tx, teamID, userID); err != nil {
+		return err
+	}
+	if err := r.rotateTeamInviteCode(tx, teamID, false); err != nil {
 		return err
 	}
 
@@ -623,7 +677,8 @@ func (r *TeamRepository) DissolveTeam(userID string) error {
 	if _, err := tx.Exec("DELETE FROM team_members WHERE team_id = ?", teamID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec("UPDATE teams SET dissolved_at = CURRENT_TIMESTAMP WHERE id = ?", teamID); err != nil {
+	if _, err := tx.Exec(`UPDATE teams SET dissolved_at = CURRENT_TIMESTAMP, invite_code = NULL,
+		invite_member_joined = FALSE WHERE id = ?`, teamID); err != nil {
 		return err
 	}
 
@@ -691,8 +746,13 @@ func removeTeamMember(tx *sql.Tx, teamID, userID string) error {
 
 // GetTeamByUserID 获取用户所属的队伍
 func (r *TeamRepository) GetTeamByUserID(userID string) (*models.Team, error) {
+	tx, err := r.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	var teamID sql.NullString
-	err := r.db.QueryRow("SELECT team_id FROM team_members WHERE user_id = ?", userID).Scan(&teamID)
+	err = tx.QueryRow("SELECT team_id FROM team_members WHERE user_id = ?", userID).Scan(&teamID)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, apperr.New(apperr.ErrNotFound, "不在队伍中")
@@ -703,14 +763,17 @@ func (r *TeamRepository) GetTeamByUserID(userID string) (*models.Team, error) {
 		return nil, apperr.New(apperr.ErrNotFound, "不在队伍中")
 	}
 
-	team, err := r.GetTeamByID(teamID.String)
+	team, err := getTeamByID(tx, teamID.String, userID)
 	if err != nil {
 		return nil, err
 	}
 
-	members, err := r.GetTeamMembers(team.ID)
-	if err == nil {
-		team.Members = members
+	team.Members, err = getTeamMembers(tx, team.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
 
 	return team, nil
@@ -720,7 +783,7 @@ func (r *TeamRepository) GetTeamByUserID(userID string) (*models.Team, error) {
 func (r *TeamRepository) GetAllTeams() ([]*models.Team, error) {
 	var teams []*models.Team
 	query := `
-		SELECT t.id, t.name, t.invite_code, t.leader_id, 
+		SELECT t.id, t.name, t.leader_id,
 		       COALESCE(SUM(u.score), 0) as total_score, 
 		       COALESCE(SUM(u.solved_count), 0) as total_solved, 
 		       t.created_at, t.updated_at
@@ -741,7 +804,7 @@ func (r *TeamRepository) GetAllTeams() ([]*models.Team, error) {
 	for rows.Next() {
 		team := &models.Team{}
 		err := rows.Scan(
-			&team.ID, &team.Name, &team.InviteCode, &team.LeaderID,
+			&team.ID, &team.Name, &team.LeaderID,
 			&team.Score, &team.SolvedCount, &team.CreatedAt, &team.UpdatedAt,
 		)
 		if err != nil {
