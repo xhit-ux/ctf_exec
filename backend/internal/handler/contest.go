@@ -99,6 +99,10 @@ func (h *ContestHandler) GetContestDetailGin(c *gin.Context) {
 		writeForbidden(c, "无权访问该私有赛事")
 		return
 	}
+	if _, err := h.repo.EnsureContestRound(c.Request.Context(), contest.ID); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
 	serverTime, err := h.repo.GetServerTime()
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
@@ -124,8 +128,8 @@ func (h *ContestHandler) CreateContestGin(c *gin.Context) {
 		writeBadRequest(c, "title 不能为空")
 		return
 	}
-	if req.StartTime != nil && req.EndTime != nil && req.EndTime.Before(*req.StartTime) {
-		writeBadRequest(c, "结束时间不能早于开始时间")
+	if req.StartTime != nil && req.EndTime != nil && !req.EndTime.Truncate(time.Second).After(req.StartTime.Truncate(time.Second)) {
+		writeBadRequest(c, "结束时间必须晚于开始时间")
 		return
 	}
 	if !isValidContestVisibility(req.Visibility) {
@@ -159,8 +163,8 @@ func (h *ContestHandler) UpdateContestGin(c *gin.Context) {
 		writeBadRequest(c, "title 不能为空")
 		return
 	}
-	if req.StartTime != nil && req.EndTime != nil && req.EndTime.Before(*req.StartTime) {
-		writeBadRequest(c, "结束时间不能早于开始时间")
+	if req.StartTime != nil && req.EndTime != nil && !req.EndTime.Truncate(time.Second).After(req.StartTime.Truncate(time.Second)) {
+		writeBadRequest(c, "结束时间必须晚于开始时间")
 		return
 	}
 	if !isValidContestVisibility(req.Visibility) {

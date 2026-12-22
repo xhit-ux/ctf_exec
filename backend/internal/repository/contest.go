@@ -25,6 +25,9 @@ func NewContestRepository(db *sql.DB) *ContestRepository {
 }
 
 func (r *ContestRepository) CreateContest(req *models.CreateContestRequest, createdBy string) (*models.Contest, error) {
+	if req.StartTime != nil && req.EndTime != nil && !req.EndTime.Truncate(time.Second).After(req.StartTime.Truncate(time.Second)) {
+		return nil, apperr.New(apperr.ErrBadRequest, "结束时间必须晚于开始时间")
+	}
 	contestID := uuid.New().String()
 	now := time.Now()
 	scoringType := req.ScoringType
@@ -110,26 +113,42 @@ func (r *ContestRepository) GetServerTime() (string, error) {
 }
 
 func (r *ContestRepository) UpdateContest(ctx context.Context, contestID string, req *models.UpdateContestRequest, operatorID, ip string) error {
+	if req.StartTime != nil && req.EndTime != nil && !req.EndTime.Truncate(time.Second).After(req.StartTime.Truncate(time.Second)) {
+		return apperr.New(apperr.ErrBadRequest, "结束时间必须晚于开始时间")
+	}
+	existingRound, err := r.latestContestRound(ctx, contestID)
+	if err != nil {
+		return err
+	}
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("开启赛事更新事务失败: %w", err)
 	}
 	defer tx.Rollback()
-	var previousEnd sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT end_time FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&previousEnd); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return apperr.New(apperr.ErrNotFound, "赛事不存在")
-		}
-		return err
-	}
-	if previousEnd.Valid {
-		now, err := contestPublicationClock(ctx, tx)
-		if err != nil {
+	if existingRound == nil {
+		if _, err := NewSiteConfigRepository(r.db).GetContestRulesForUpdate(tx); err != nil {
 			return err
 		}
-		if !now.Before(previousEnd.Time) {
-			return apperr.New(apperr.ErrForbidden, "赛事已结束，无法修改赛事信息")
+	}
+	schedule, err := lockContestScheduleTx(ctx, tx, contestID)
+	if err != nil {
+		return err
+	}
+	previousEnd := schedule.endsAt
+	if previousEnd != nil && !schedule.now.Before(*previousEnd) {
+		return apperr.New(apperr.ErrForbidden, "赛事已结束，无法修改赛事信息")
+	}
+	if schedule.startsAt != nil && !schedule.now.Before(*schedule.startsAt) {
+		if req.StartTime == nil || !req.StartTime.Truncate(time.Second).Equal(*schedule.startsAt) {
+			return apperr.New(apperr.ErrForbidden, "赛事已开赛，无法修改开始时间")
 		}
+		if previousEnd != nil && req.EndTime == nil {
+			return apperr.New(apperr.ErrForbidden, "赛事已开赛，无法移除结束时间")
+		}
+	}
+	round, err := r.EnsureContestRoundTx(ctx, tx, contestID)
+	if err != nil {
+		return err
 	}
 	query := `
 		UPDATE contests
@@ -157,12 +176,17 @@ func (r *ContestRepository) UpdateContest(ctx context.Context, contestID string,
 		return fmt.Errorf("更新赛事失败: %w", err)
 	}
 
-	if previousEnd.Valid && req.EndTime != nil && !req.EndTime.Equal(previousEnd.Time) {
-		var endAt time.Time
-		if err := tx.QueryRowContext(ctx, `SELECT end_time FROM contests WHERE id=?`, contestID).Scan(&endAt); err != nil {
+	if previousEnd != nil && req.EndTime != nil && !req.EndTime.Truncate(time.Second).Equal(*previousEnd) {
+		updated, err := lockContestScheduleTx(ctx, tx, contestID)
+		if err != nil {
 			return err
 		}
-		if err := rescheduleContestPublication(ctx, tx, contestID, operatorID, ip, previousEnd.Time, endAt); err != nil {
+		if round != nil {
+			if err := r.updateContestRoundEndTx(ctx, tx, round, *updated.endsAt, updated.now, operatorID); err != nil {
+				return err
+			}
+		}
+		if err := rescheduleContestPublication(ctx, tx, contestID, operatorID, ip, *previousEnd, *updated.endsAt); err != nil {
 			return err
 		}
 	}

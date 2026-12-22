@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"crypto/rand"
 	"fmt"
 	"strconv"
@@ -67,6 +68,9 @@ func (s *ContestServiceImpl) LeaveContest(contestID, userID string, teamID *stri
 }
 
 func (s *ContestServiceImpl) GetContestChallengesForUser(contestID, userID, userRole string) ([]*models.ContestChallengeView, error) {
+	if _, err := s.contestRepo.EnsureContestRound(context.Background(), contestID); err != nil {
+		return nil, err
+	}
 	contest, err := s.contestRepo.GetContestByID(contestID)
 	if err != nil {
 		return nil, err
@@ -119,6 +123,9 @@ func (s *ContestServiceImpl) GetContestScoreboard(contestID, boardType string, l
 }
 
 func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID, problemID string, receivedAt time.Time) (*models.ContestParticipantScope, error) {
+	if _, err := s.contestRepo.EnsureContestRound(context.Background(), contestID); err != nil {
+		return nil, err
+	}
 	contest, err := s.contestRepo.GetContestByID(contestID)
 	if err != nil {
 		return nil, err
