@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -194,7 +195,16 @@ func (r *ProblemRepository) RequireContestProblemAccess(problemID, contestID, us
 	if !bound {
 		return nil, apperr.New(apperr.ErrNotFound, "赛事题目不存在")
 	}
-	return view, r.RequirePracticeProblemAccess(problemID, userID, false)
+	var visible bool
+	if err := r.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM problems p WHERE p.id=? AND p.status='ready'
+		AND NOT EXISTS(SELECT 1 FROM problem_placements placement WHERE placement.problem_id=p.id
+			AND placement.scope='contest' AND placement.contest_id<>?))`, problemID, contestID).Scan(&visible); err != nil {
+		return nil, err
+	}
+	if !visible {
+		return nil, apperr.New(apperr.ErrNotFound, "赛事题目不存在")
+	}
+	return view, nil
 }
 
 func (r *ProblemRepository) GetContestProblemByIDForUser(id, contestID, userID, role string) (*models.Problem, error) {
@@ -206,13 +216,17 @@ func (r *ProblemRepository) GetContestProblemByIDForUser(id, contestID, userID, 
 }
 
 func (r *ProblemRepository) getProblemByID(id, userID string, contest *models.ContestView) (*models.Problem, error) {
+	placement := ""
+	if contest == nil {
+		placement = " AND " + practiceProblemPlacement
+	}
 	query := `
 		SELECT p.id, p.title, p.author, p.category, p.type, p.description, p.platform_score,
 		       p.difficulty, p.deploy_mode, p.use_kata, p.status, p.created_at, p.updated_at,
 		       IFNULL(CAST(JSON_ARRAYAGG(pt.tag) AS CHAR), '[]') as tags
 		FROM problems p
 		LEFT JOIN problem_tags pt ON p.id = pt.problem_id
-		WHERE p.id = ? AND p.status = 'ready'
+		WHERE p.id = ? AND p.status = 'ready'` + placement + `
 		GROUP BY p.id, p.title, p.author, p.category, p.type, p.description, p.platform_score,
 		         p.difficulty, p.deploy_mode, p.use_kata, p.status, p.created_at, p.updated_at
 	`
@@ -330,6 +344,11 @@ func (r *ProblemRepository) getProblemByID(id, userID string, contest *models.Co
 
 func (r *ProblemRepository) DeleteProblem(problemID string) error {
 	cleanID := strings.TrimSpace(problemID)
+	tx, err := r.beginProblemContentEdit(cleanID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	logger.Info("开始删除题目", "problem_id", cleanID)
 
 	r.cleanupProblemK8sResources(cleanID)
@@ -338,7 +357,7 @@ func (r *ProblemRepository) DeleteProblem(problemID string) error {
 	r.cleanupUploadedFiles(cleanID)
 	r.cleanupBuildTempDirs(cleanID)
 
-	result, err := r.db.Exec(`DELETE FROM problems WHERE id = ?`, cleanID)
+	result, err := tx.Exec(`DELETE FROM problems WHERE id = ?`, cleanID)
 	if err != nil {
 		logger.Error("删除题目失败", "problem_id", cleanID, "err", err)
 		return fmt.Errorf("删除题目失败: %w", err)
@@ -349,6 +368,9 @@ func (r *ProblemRepository) DeleteProblem(problemID string) error {
 	}
 	if rows == 0 {
 		return apperr.New(apperr.ErrNotFound, "题目不存在")
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	logger.Info("题目已删除", "problem_id", cleanID)
 	return nil
@@ -1073,9 +1095,13 @@ func (r *ProblemRepository) GetActiveInstanceFlagValue(userID, problemID string)
 // GetProblemAttachment 返回该题目唯一的附件（v2.1：一题一包）。
 // 不存在时返回 (nil, nil)。
 func (r *ProblemRepository) GetProblemAttachment(problemID string) (*models.Attachment, error) {
+	return getProblemAttachment(r.db.QueryRow, problemID)
+}
+
+func getProblemAttachment(queryRow func(string, ...any) *sql.Row, problemID string) (*models.Attachment, error) {
 	item := &models.Attachment{}
 	var sha sql.NullString
-	err := r.db.QueryRow(`
+	err := queryRow(`
 		SELECT id, problem_id, file_name, bucket_name, object_key, file_size, sha256, created_at
 		FROM attachments
 		WHERE problem_id = ?
@@ -1109,24 +1135,39 @@ func (r *ProblemRepository) GetProblemAttachment(problemID string) (*models.Atta
 }
 
 func (r *ProblemRepository) ReplaceProblemAttachment(problemID, fileName, bucketName, objectKey string, fileSize int64, sha256 string) (*models.Attachment, error) {
+	item, _, err := r.SwapProblemAttachment(problemID, fileName, bucketName, objectKey, fileSize, sha256)
+	return item, err
+}
+
+func (r *ProblemRepository) SwapProblemAttachment(problemID, fileName, bucketName, objectKey string, fileSize int64, sha256 string) (*models.Attachment, *models.Attachment, error) {
 	cleanID := strings.TrimSpace(problemID)
 	cleanName := strings.TrimSpace(fileName)
 	cleanBucket := strings.TrimSpace(bucketName)
 	cleanKey := strings.TrimSpace(objectKey)
 	cleanSHA := strings.TrimSpace(sha256)
 
-	tx, err := r.db.Begin()
+	tx, err := r.beginProblemContentEdit(cleanID)
 	if err != nil {
-		return nil, fmt.Errorf("开启事务失败: %w", err)
+		return nil, nil, err
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
+	defer tx.Rollback()
+	previous, err := getProblemAttachment(tx.QueryRow, cleanID)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	if _, err = tx.Exec(`DELETE FROM attachments WHERE problem_id = ?`, cleanID); err != nil {
-		return nil, fmt.Errorf("清理旧附件失败: %w", err)
+		return nil, nil, fmt.Errorf("清理旧附件失败: %w", err)
+	}
+	if previous != nil {
+		var shared bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM attachments WHERE bucket_name=? AND object_key=?)`,
+			previous.BucketName, previous.ObjectKey).Scan(&shared); err != nil {
+			return nil, nil, err
+		}
+		if shared {
+			previous = nil
+		}
 	}
 
 	newID := uuid.New().String()
@@ -1135,11 +1176,11 @@ func (r *ProblemRepository) ReplaceProblemAttachment(problemID, fileName, bucket
 		INSERT INTO attachments (id, problem_id, file_name, bucket_name, object_key, file_size, sha256, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, newID, cleanID, cleanName, cleanBucket, cleanKey, fileSize, nullIfEmpty(cleanSHA), now); err != nil {
-		return nil, fmt.Errorf("写入附件失败: %w", err)
+		return nil, nil, fmt.Errorf("写入附件失败: %w", err)
 	}
 
 	if err = tx.Commit(); err != nil {
-		return nil, fmt.Errorf("提交事务失败: %w", err)
+		return nil, nil, fmt.Errorf("提交事务失败: %w", err)
 	}
 
 	item := &models.Attachment{
@@ -1154,7 +1195,7 @@ func (r *ProblemRepository) ReplaceProblemAttachment(problemID, fileName, bucket
 	if cleanSHA != "" {
 		item.Sha256 = &cleanSHA
 	}
-	return item, nil
+	return item, previous, nil
 }
 
 const mysqlDateTimeLayout = "2006-01-02 15:04:05"
@@ -1219,7 +1260,7 @@ func (r *ProblemRepository) CreateProblemDraft(req *models.CreateProblemDraftReq
 		return id, nil
 	}
 
-	tx, err := r.db.Begin()
+	tx, err := r.beginProblemContentEdit(cleanSourceID)
 	if err != nil {
 		return "", fmt.Errorf("开启事务失败: %w", err)
 	}
@@ -1329,7 +1370,7 @@ func (r *ProblemRepository) CreateProblemDraft(req *models.CreateProblemDraftReq
 }
 
 func (r *ProblemRepository) UpdateProblemBasic(problemID string, req *models.UpdateProblemBasicRequest) error {
-	tx, err := r.db.Begin()
+	tx, err := r.beginProblemContentEdit(problemID)
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
@@ -1373,7 +1414,7 @@ func (r *ProblemRepository) UpsertProblemFlag(problemID string, req *models.Save
 			return apperr.New(apperr.ErrBadRequest, "shared 部署模式不支持 dynamic flag，请改为 per_user")
 		}
 	}
-	tx, err := r.db.Begin()
+	tx, err := r.beginProblemContentEdit(problemID)
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
@@ -1392,7 +1433,7 @@ func (r *ProblemRepository) UpsertProblemFlag(problemID string, req *models.Save
 }
 
 func (r *ProblemRepository) UpsertProblemContainer(problemID string, req *models.SaveProblemContainerRequest) error {
-	tx, err := r.db.Begin()
+	tx, err := r.beginProblemContentEdit(problemID)
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
@@ -1439,6 +1480,9 @@ func (r *ProblemRepository) GetProblemPublishStatus(problemID string) (*models.P
 //  4. container 题：镜像配置完整 + 镜像构建成功
 //  5. container_web：ingress_host_tpl 存在（缺失时自动从全局模板填充）
 func (r *ProblemRepository) PublishProblem(problemID string) error {
+	if err := r.RequireEditableProblemContent(problemID); err != nil {
+		return err
+	}
 	detail, err := r.GetAdminProblemByID(problemID)
 	if err != nil {
 		return err
@@ -1475,6 +1519,8 @@ func (r *ProblemRepository) PublishProblem(problemID string) error {
 	if detail.Flag.FlagType == "dynamic" && strings.EqualFold(strings.TrimSpace(detail.DeployMode), "shared") {
 		return apperr.New(apperr.ErrBadRequest, "shared 部署模式不支持 dynamic flag，请改为 per_user")
 	}
+	downgradeToStatic := false
+	var ingressTemplate string
 	if detail.Type == "container_web" || detail.Type == "container_tcp" {
 		if detail.Container == nil {
 			buildTask, getBuildErr := r.GetLatestImageBuildTask(problemID)
@@ -1485,7 +1531,7 @@ func (r *ProblemRepository) PublishProblem(problemID string) error {
 				return apperr.New(apperr.ErrBadRequest, "容器配置缺失，无法发布")
 			}
 			// 无容器配置且没有镜像构建记录时，自动降级为 static。
-			_, _ = r.db.Exec(`UPDATE problems SET type = 'static' WHERE id = ?`, strings.TrimSpace(problemID))
+			downgradeToStatic = true
 			detail.Type = "static"
 		} else {
 			if strings.TrimSpace(detail.Container.ImageName) == "" {
@@ -1505,11 +1551,7 @@ func (r *ProblemRepository) PublishProblem(problemID string) error {
 					if cfgErr == nil {
 						tpl := strings.TrimSpace(cfg.Ingress.DomainTemplate)
 						if tpl != "" {
-							_, _ = r.db.Exec(`
-								UPDATE problem_containers
-								SET ingress_host_tpl = ?
-								WHERE problem_id = ? AND (ingress_host_tpl IS NULL OR ingress_host_tpl = '')
-							`, tpl, strings.TrimSpace(problemID))
+							ingressTemplate = tpl
 							hasIngress = true
 						}
 					}
@@ -1521,23 +1563,28 @@ func (r *ProblemRepository) PublishProblem(problemID string) error {
 		}
 	}
 
-	if detail.SourceProblemID != nil && strings.TrimSpace(*detail.SourceProblemID) != "" {
-		return r.publishDraftToSource(detail, strings.TrimSpace(*detail.SourceProblemID))
-	}
-
-	res, err := r.db.Exec(`UPDATE problems SET status = 'ready', updated_at = NOW() WHERE id = ?`, strings.TrimSpace(problemID))
+	tx, err := r.beginProblemContentEdit(problemID)
 	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if ingressTemplate != "" {
+		if _, err := tx.Exec(`UPDATE problem_containers SET ingress_host_tpl=?
+			WHERE problem_id=? AND (ingress_host_tpl IS NULL OR ingress_host_tpl='')`, ingressTemplate, strings.TrimSpace(problemID)); err != nil {
+			return err
+		}
+	}
+	if detail.SourceProblemID != nil && strings.TrimSpace(*detail.SourceProblemID) != "" {
+		if err := publishDraftToSource(tx, detail, strings.TrimSpace(*detail.SourceProblemID)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if _, err := tx.Exec(`UPDATE problems SET status='ready', type=IF(?, 'static', type), updated_at=NOW() WHERE id=?`,
+		downgradeToStatic, strings.TrimSpace(problemID)); err != nil {
 		return fmt.Errorf("发布题目失败: %w", err)
 	}
-	changed, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if changed == 0 {
-		_, err = r.GetProblemPublishStatus(problemID)
-		return err
-	}
-	return nil
+	return tx.Commit()
 }
 
 func (r *ProblemRepository) SetProblemStatus(problemID, status string) error {
@@ -1559,20 +1606,15 @@ func (r *ProblemRepository) SetProblemStatus(problemID, status string) error {
 	return nil
 }
 
-func (r *ProblemRepository) publishDraftToSource(detail *models.Problem, sourceID string) error {
+func publishDraftToSource(tx *sql.Tx, detail *models.Problem, sourceID string) error {
 	cleanDraftID := strings.TrimSpace(detail.ID)
 	cleanSourceID := strings.TrimSpace(sourceID)
 	if cleanDraftID == "" || cleanSourceID == "" {
 		return apperr.New(apperr.ErrBadRequest, "无效的草稿或源题目ID")
 	}
 
-	tx, err := r.db.Begin()
-	if err != nil {
-		return fmt.Errorf("开启事务失败: %w", err)
-	}
-	defer tx.Rollback()
 	var draftStatus string
-	err = tx.QueryRow(`SELECT status FROM problems WHERE id = ? FOR UPDATE`, cleanDraftID).Scan(&draftStatus)
+	err := tx.QueryRow(`SELECT status FROM problems WHERE id = ? FOR UPDATE`, cleanDraftID).Scan(&draftStatus)
 	if err == sql.ErrNoRows {
 		return apperr.New(apperr.ErrNotFound, "草稿不存在")
 	}
@@ -1642,9 +1684,6 @@ func (r *ProblemRepository) publishDraftToSource(detail *models.Problem, sourceI
 		return fmt.Errorf("删除草稿失败: %w", err)
 	}
 
-	if err = tx.Commit(); err != nil {
-		return fmt.Errorf("提交事务失败: %w", err)
-	}
 	return nil
 }
 
@@ -1661,7 +1700,12 @@ func (r *ProblemRepository) CreateImageBuildTask(problemID, filePath string, fil
 	}
 	repoVal = r.normalizeRegistryRepo(repoVal)
 
-	_, err := r.db.Exec(`
+	tx, err := r.beginProblemContentEdit(cleanProblemID)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`
 		INSERT INTO image_build_tasks (
 			id, problem_id, file_path, file_size,
 			status, current_step, image_repo, image_tag,
@@ -1672,11 +1716,16 @@ func (r *ProblemRepository) CreateImageBuildTask(problemID, filePath string, fil
 		return nil, fmt.Errorf("创建构建任务失败: %w", err)
 	}
 
-	_, _ = r.db.Exec(`
+	if _, err := tx.Exec(`
 		UPDATE problem_containers
 		SET image_name = ?, image_tag = ?
 		WHERE problem_id = ?
-	`, repoVal, tagVal, cleanProblemID)
+	`, repoVal, tagVal, cleanProblemID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 
 	return r.GetLatestImageBuildTask(cleanProblemID)
 }
@@ -1949,7 +1998,19 @@ func (r *ProblemRepository) RunImageBuildPipeline(task *models.ImageBuildTask, u
 }
 
 func (r *ProblemRepository) ClaimImageBuildTask(taskID string) (bool, error) {
-	result, err := r.db.Exec(`
+	var problemID string
+	if err := r.db.QueryRow(`SELECT problem_id FROM image_build_tasks WHERE id=?`, strings.TrimSpace(taskID)).Scan(&problemID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	tx, err := r.beginProblemContentEdit(problemID)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`
 		UPDATE image_build_tasks
 		SET status = 'running', current_step = 'queued', error_log = NULL, finished_at = NULL, started_at = NOW(), worker_id = NULL
 		WHERE id = ? AND status NOT IN ('running', 'success')
@@ -1958,7 +2019,10 @@ func (r *ProblemRepository) ClaimImageBuildTask(taskID string) (bool, error) {
 		return false, fmt.Errorf("启动构建任务失败: %w", err)
 	}
 	changed, err := result.RowsAffected()
-	return changed == 1, err
+	if err != nil {
+		return false, err
+	}
+	return changed == 1, tx.Commit()
 }
 
 func (r *ProblemRepository) GetProblemChallengePort(problemID string) (int, error) {

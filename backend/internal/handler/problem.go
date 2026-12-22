@@ -21,6 +21,7 @@ import (
 	"github.com/ctf_exec/backend/internal/service"
 	"github.com/ctf_exec/backend/internal/utils"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
 
 type ProblemHandler struct {
@@ -142,6 +143,10 @@ func (h *ProblemHandler) SaveProblemImageGin(c *gin.Context) {
 		writeBadRequest(c, "无效的题目ID")
 		return
 	}
+	if err := h.repo.RequireEditableProblemContent(id); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
 
 	cfg, cfgErr := config.LoadConfig()
 	if cfgErr != nil {
@@ -167,7 +172,7 @@ func (h *ProblemHandler) SaveProblemImageGin(c *gin.Context) {
 		return
 	}
 
-	buildDir := filepath.Join(cfg.Upload.StaticPath, "images", "problems", id)
+	buildDir := filepath.Join(cfg.Upload.StaticPath, "images", "problems", id, uuid.NewString())
 	if mkErr := os.MkdirAll(buildDir, 0o755); mkErr != nil {
 		writeError(c, mkErr, http.StatusInternalServerError)
 		return
@@ -191,6 +196,7 @@ func (h *ProblemHandler) SaveProblemImageGin(c *gin.Context) {
 
 	task, repoErr := h.repo.CreateImageBuildTask(id, dst, file.Size, imageRepo, imageTag)
 	if repoErr != nil {
+		_ = os.Remove(dst)
 		writeError(c, repoErr, http.StatusInternalServerError)
 		return
 	}
@@ -210,6 +216,10 @@ func (h *ProblemHandler) SaveProblemAttachmentGin(c *gin.Context) {
 	id := strings.TrimSpace(c.Param("id"))
 	if id == "" {
 		writeBadRequest(c, "无效的题目ID")
+		return
+	}
+	if err := h.repo.RequireEditableProblemContent(id); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
 
@@ -240,24 +250,8 @@ func (h *ProblemHandler) SaveProblemAttachmentGin(c *gin.Context) {
 		return
 	}
 
-	// 清理旧附件（双路：本地或 MinIO）
-	if existing, lookupErr := h.repo.GetProblemAttachment(id); lookupErr != nil {
-		writeError(c, lookupErr, http.StatusInternalServerError)
-		return
-	} else if existing != nil {
-		if existing.BucketName == "local" {
-			oldPath := resolveAttachmentFSPath(h.cfg.Upload.StaticPath, existing.ObjectKey)
-			if oldPath != "" {
-				_ = utils.DeleteFile(oldPath)
-			}
-		} else if h.cfg.MinIO.Enabled && h.minioClient != nil {
-			cat, objName := parseMinIOObjectKey(existing.ObjectKey)
-			_ = h.minioClient.Remove(c.Request.Context(), cat, objName)
-		}
-	}
-
 	category := normalizeAttachmentCategory(detail.Category)
-	fileName := fmt.Sprintf("%s%s", id, ext)
+	fileName := fmt.Sprintf("%s-%s%s", id, uuid.NewString(), ext)
 
 	var bucketName, objectKey string
 	var written int64
@@ -294,7 +288,7 @@ func (h *ProblemHandler) SaveProblemAttachmentGin(c *gin.Context) {
 		objectKey = storagePath
 	}
 
-	item, err := h.repo.ReplaceProblemAttachment(id, header.Filename, bucketName, objectKey, written, sha)
+	item, previous, err := h.repo.SwapProblemAttachment(id, header.Filename, bucketName, objectKey, written, sha)
 	if err != nil {
 		if bucketName == "local" {
 			_ = utils.DeleteFile(filepath.Join(h.cfg.Upload.StaticPath, "attachments", category, fileName))
@@ -303,6 +297,17 @@ func (h *ProblemHandler) SaveProblemAttachmentGin(c *gin.Context) {
 		}
 		writeError(c, err, http.StatusInternalServerError)
 		return
+	}
+	if previous != nil {
+		if previous.BucketName == "local" {
+			oldPath := resolveAttachmentFSPath(h.cfg.Upload.StaticPath, previous.ObjectKey)
+			if oldPath != "" {
+				_ = utils.DeleteFile(oldPath)
+			}
+		} else if h.cfg.MinIO.Enabled && h.minioClient != nil {
+			cat, objName := parseMinIOObjectKey(previous.ObjectKey)
+			_ = h.minioClient.Remove(c.Request.Context(), cat, objName)
+		}
 	}
 
 	c.JSON(http.StatusOK, gin.H{

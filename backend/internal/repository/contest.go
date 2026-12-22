@@ -212,11 +212,13 @@ func (r *ContestRepository) DeleteContest(ctx context.Context, contestID string)
 	if err := tx.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM contest_participants WHERE contest_id = ?) OR
 		EXISTS(SELECT 1 FROM submissions WHERE contest_id = ?) OR
-		EXISTS(SELECT 1 FROM contest_scores WHERE contest_id = ?)`, contestID, contestID, contestID).Scan(&hasHistory); err != nil {
+		EXISTS(SELECT 1 FROM contest_scores WHERE contest_id = ?) OR
+		EXISTS(SELECT 1 FROM contest_challenge_archive WHERE contest_id = ? AND source_type <> 'legacy')`,
+		contestID, contestID, contestID, contestID).Scan(&hasHistory); err != nil {
 		return fmt.Errorf("检查赛事历史失败: %w", err)
 	}
 	if hasHistory {
-		return apperr.New(apperr.ErrConflict, "赛事已有报名、提交或成绩记录，无法删除")
+		return apperr.New(apperr.ErrConflict, "赛事已有题目、报名、提交或成绩记录，无法删除")
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM contests WHERE id = ?`, contestID); err != nil {
 		return fmt.Errorf("删除赛事失败: %w", err)
@@ -226,6 +228,10 @@ func (r *ContestRepository) DeleteContest(ctx context.Context, contestID string)
 
 // AddChallengeToContest 编排题目入赛事，写入 contest_challenges 全部 5 个计分字段。
 func (r *ContestRepository) AddChallengeToContest(contestID, challengeID string, req *models.ContestChallengeBindRequest) error {
+	return saveContestChallenge(r.db.Exec, contestID, challengeID, req)
+}
+
+func saveContestChallenge(exec func(string, ...any) (sql.Result, error), contestID, challengeID string, req *models.ContestChallengeBindRequest) error {
 	if req == nil {
 		return apperr.New(apperr.ErrBadRequest, "绑定参数为空")
 	}
@@ -266,7 +272,7 @@ func (r *ContestRepository) AddChallengeToContest(contestID, challengeID string,
 			sort_order       = VALUES(sort_order)
 	`
 
-	if _, err := r.db.Exec(query, contestID, challengeID, contestScore, req.IsDynamicScore, initial, minScore, decay, sortOrder); err != nil {
+	if _, err := exec(query, contestID, challengeID, contestScore, req.IsDynamicScore, initial, minScore, decay, sortOrder); err != nil {
 		var mysqlErr *mysql.MySQLError
 		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1452 {
 			return apperr.New(apperr.ErrNotFound, "赛事或题目不存在")
@@ -346,6 +352,13 @@ func (r *ContestRepository) RemoveChallengeFromContest(ctx context.Context, cont
 	}
 	defer tx.Rollback()
 
+	var startAt sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT start_time FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&startAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return apperr.New(apperr.ErrNotFound, "赛事不存在")
+		}
+		return err
+	}
 	var lockedID string
 	if err := tx.QueryRowContext(ctx, `SELECT challenge_id FROM contest_challenges
 		WHERE contest_id = ? AND challenge_id = ? FOR UPDATE`, contestID, challengeID).Scan(&lockedID); err != nil {
@@ -361,6 +374,23 @@ func (r *ContestRepository) RemoveChallengeFromContest(ctx context.Context, cont
 	}
 	if solved {
 		return apperr.New(apperr.ErrConflict, "赛题已有正确提交，无法移除")
+	}
+	var reused bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM contest_challenge_archive
+		WHERE contest_id=? AND active_problem_id=? AND source_type='platform')`, contestID, challengeID).Scan(&reused); err != nil {
+		return err
+	}
+	if reused {
+		now, err := contestPublicationClock(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if startAt.Valid && !now.Before(startAt.Time) {
+			return apperr.New(apperr.ErrConflict, "赛事已开始，无法移除复用题")
+		}
+		if err := restoreReusedProblem(ctx, tx, contestID, challengeID, "removed"); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM contest_challenges WHERE contest_id = ? AND challenge_id = ?`, contestID, challengeID); err != nil {
 		return fmt.Errorf("移除赛事题目失败: %w", err)

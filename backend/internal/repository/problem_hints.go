@@ -141,28 +141,45 @@ func getContestHintParticipant(queryRow func(string, ...any) *sql.Row, contestID
 
 // CreateHint 创建提示。
 func (r *ProblemRepository) CreateHint(problemID string, req *models.CreateHintRequest) (*models.ProblemHint, error) {
+	tx, err := r.beginProblemContentEdit(problemID)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
 	id := uuid.New().String()
 	visible := true
 	if req.IsVisible != nil {
 		visible = *req.IsVisible
 	}
-	_, err := r.db.Exec(`
+	_, err = tx.Exec(`
 		INSERT INTO problem_hints (id, problem_id, content, cost, sort_order, is_visible)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, id, strings.TrimSpace(problemID), strings.TrimSpace(req.Content), req.Cost, req.SortOrder, visible)
 	if err != nil {
 		return nil, fmt.Errorf("创建提示失败: %w", err)
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return r.GetHint(id)
 }
 
 // UpdateHint 更新提示。
 func (r *ProblemRepository) UpdateHint(hintID string, req *models.UpdateHintRequest) error {
+	hint, err := r.GetHint(hintID)
+	if err != nil {
+		return err
+	}
+	tx, err := r.beginProblemContentEdit(hint.ProblemID)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	visible := true
 	if req.IsVisible != nil {
 		visible = *req.IsVisible
 	}
-	res, err := r.db.Exec(`
+	res, err := tx.Exec(`
 		UPDATE problem_hints
 		SET content = ?, cost = ?, sort_order = ?, is_visible = ?
 		WHERE id = ?
@@ -174,17 +191,21 @@ func (r *ProblemRepository) UpdateHint(hintID string, req *models.UpdateHintRequ
 	if rows == 0 {
 		return apperr.New(apperr.ErrNotFound, "提示不存在")
 	}
-	return nil
+	return tx.Commit()
 }
 
 // DeleteHint 删除提示。
 func (r *ProblemRepository) DeleteHint(hintID string) error {
-	tx, err := r.db.Begin()
+	hint, err := r.GetHint(hintID)
+	if err != nil {
+		return err
+	}
+	tx, err := r.beginProblemContentEdit(hint.ProblemID)
 	if err != nil {
 		return fmt.Errorf("开启提示删除事务失败: %w", err)
 	}
 	defer tx.Rollback()
-	hint, err := readProblemHint(tx.QueryRow(problemHintQuery+" FOR UPDATE", strings.TrimSpace(hintID)))
+	hint, err = readProblemHint(tx.QueryRow(problemHintQuery+" FOR UPDATE", strings.TrimSpace(hintID)))
 	if err != nil {
 		return err
 	}
@@ -384,7 +405,7 @@ func (r *ProblemRepository) SetProblemPrerequisites(problemID string, prerequisi
 		}
 	}
 
-	tx, err := r.db.Begin()
+	tx, err := r.beginProblemContentEdit(cleanID)
 	if err != nil {
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
@@ -463,7 +484,7 @@ func (r *ProblemRepository) AreAllPrerequisitesSolvedByUser(problemID, userID st
 // RequirePracticeProblemAccess 校验练习题发布状态及操作所需的前置题。
 func (r *ProblemRepository) RequirePracticeProblemAccess(problemID, userID string, requirePrerequisites bool) error {
 	var exists bool
-	if err := r.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM problems WHERE id = ? AND status = 'ready')`,
+	if err := r.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM problems p WHERE p.id = ? AND p.status = 'ready' AND `+practiceProblemPlacement+`)`,
 		problemID).Scan(&exists); err != nil {
 		return fmt.Errorf("查询练习题发布状态失败: %w", err)
 	}

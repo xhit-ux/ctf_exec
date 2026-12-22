@@ -219,7 +219,7 @@ func (h *ContestHandler) AddChallengeToContestGin(c *gin.Context) {
 		writeBadRequest(c, "无效的 challenge_id")
 		return
 	}
-	if err := h.repo.AddChallengeToContest(contestID, req.ChallengeID, &req); err != nil {
+	if err := h.repo.BindPlatformProblem(c.Request.Context(), contestID, strings.TrimSpace(req.ChallengeID), &req); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}

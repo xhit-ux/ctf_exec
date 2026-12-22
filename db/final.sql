@@ -740,6 +740,7 @@ CREATE TABLE problem_placements (
     platform_version_before_contest CHAR(36) NULL,
     revision BIGINT NOT NULL DEFAULT 1,
     legacy_review_required TINYINT(1) NOT NULL DEFAULT 0,
+    content_locked BOOLEAN NOT NULL DEFAULT FALSE,
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
     CONSTRAINT fk_placement_problem FOREIGN KEY (problem_id) REFERENCES problems(id) ON DELETE CASCADE,
     CONSTRAINT fk_placement_version FOREIGN KEY (problem_id, problem_version_id)

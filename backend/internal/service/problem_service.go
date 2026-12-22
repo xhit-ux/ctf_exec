@@ -57,6 +57,9 @@ func (s *ProblemService) GetPublishStatus(problemID string) (*models.ProblemPubl
 }
 
 func (s *ProblemService) PublishProblem(problemID string) (bool, error) {
+	if err := s.problemRepo.RequireEditableProblemContent(problemID); err != nil {
+		return false, err
+	}
 	detail, err := s.problemRepo.GetAdminProblemByID(problemID)
 	if err != nil {
 		return false, err

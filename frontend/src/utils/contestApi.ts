@@ -57,6 +57,12 @@ export type ContestPublicationPlan = {
   public_at: string | null
 }
 
+export type ContestPlatformProblem = {
+  id: string
+  title: string
+  category: string
+}
+
 // v3.0：管理端绑定/更新所用 5 字段计分配置。
 export type ContestChallengeBindPayload = {
   challenge_id: string
@@ -209,6 +215,13 @@ export async function fetchContestChallenges(contestID: string): Promise<Contest
   const response = await apiFetch(apiUrl(`/api/contests/${contestID}/challenges`))
   await mustOK(response, '获取赛事题目失败')
   return asArray<ContestChallenge>(await response.json())
+}
+
+export async function fetchContestPlatformProblems(keyword: string, category: string, page: number, pageSize: number, signal: AbortSignal): Promise<{ items: ContestPlatformProblem[]; total: number; page: number }> {
+  const params = new URLSearchParams({ q: keyword.trim(), category, page: String(page), page_size: String(pageSize) })
+  const response = await apiFetch(apiUrl(`/api/problems?${params}`), { signal }, { disableGlobalError: true })
+  await mustOK(response, '获取平台题目失败')
+  return await response.json()
 }
 
 export async function fetchContestScoreboard(contestID: string, type: 'user' | 'team'): Promise<ContestScoreboardEntry[]> {

@@ -147,6 +147,7 @@ func TestContestVisibility(t *testing.T) {
 	authenticated.POST("/:id/join", handler.JoinContestGin)
 	authenticated.POST("/:id/leave", handler.LeaveContestGin)
 	management := router.Group("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdmin(users, admins))
+	management.POST("/challenges", handler.AddChallengeToContestGin)
 	management.DELETE("/challenges/:challengeID", handler.RemoveChallengeFromContestGin)
 	management.PUT("/challenges/publication-plans", handler.SetContestPublicationPlansGin)
 	router.GET("/api/admin/contests/:id/challenges/publication-plans", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdminView(users, admins), handler.ListContestPublicationPlansGin)
@@ -159,12 +160,18 @@ func TestContestVisibility(t *testing.T) {
 	management.DELETE("/invitations/:inviteID", handler.RevokeContestInvitationGin)
 	problemHandler := NewProblemHandler(problems, service.NewProblemService(problems, nil, nil, ""), nil, problemConfig)
 	problemRoutes := router.Group("/api/problems", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions))
+	problemRoutes.GET("", problemHandler.GetProblemsGin)
 	problemRoutes.GET("/detail", problemHandler.GetProblemDetailGin)
 	problemRoutes.GET("/:id", problemHandler.GetProblemDetailGin)
 	problemRoutes.GET("/:id/attachment", problemHandler.GetProblemAttachmentDownloadGin)
+	adminProblems := router.Group("/api/admin/problems", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireSiteAdminOrRoot())
+	adminProblems.PATCH("/:id/basic", problemHandler.SaveProblemBasicGin)
+	adminProblems.POST("/:id/publish", problemHandler.PublishProblemGin)
+	adminProblems.POST("/:id/attachment", problemHandler.SaveProblemAttachmentGin)
+	adminProblems.DELETE("/:id", problemHandler.DeleteProblemGin)
 	perform := func(method, path, token, body string) *httptest.ResponseRecorder {
 		endpoint := "/api/contests" + path
-		if strings.HasPrefix(path, "/admin/") || strings.HasPrefix(path, "/problems/") {
+		if strings.HasPrefix(path, "/admin/") || strings.HasPrefix(path, "/problems/") || strings.HasPrefix(path, "/problems?") {
 			endpoint = "/api" + path
 		}
 		req := httptest.NewRequest(method, endpoint, strings.NewReader(body))
@@ -208,6 +215,77 @@ func TestContestVisibility(t *testing.T) {
 		var view models.ContestView
 		must(json.Unmarshal(response.Body.Bytes(), &view))
 		return view
+	}
+
+	{
+		left, right := uuid.NewString(), uuid.NewString()
+		for _, target := range []string{left, right} {
+			exec(`INSERT INTO contests (id, title, start_time, end_time) VALUES (?, '并行选题', ?, ?)`, target, start, end)
+		}
+		reused, oldDraft := uuid.NewString(), uuid.NewString()
+		title := "reuse-" + reused
+		exec(`INSERT INTO problems (id, title, category, difficulty, status, platform_score) VALUES (?, ?, 'misc', 'easy', 'ready', 110)`, reused, title)
+		exec(`INSERT INTO problems (id, title, category, difficulty, source_problem_id) VALUES (?, '编辑草稿', 'misc', 'easy', ?)`, oldDraft, reused)
+		platformPath := "/problems/" + reused
+		bindBody := fmt.Sprintf(`{"challenge_id":%q,"contest_score":250}`, reused)
+		bindPath := func(contest string) string { return "/admin/contests/" + contest + "/challenges" }
+		request(http.MethodPost, bindPath(left), observerToken, http.StatusForbidden, bindBody)
+		request(http.MethodGet, platformPath, "", http.StatusOK)
+		type bindResult struct {
+			contest  string
+			response *httptest.ResponseRecorder
+		}
+		results := make(chan bindResult, 2)
+		for _, target := range []string{left, right} {
+			go func() {
+				results <- bindResult{target, perform(http.MethodPost, bindPath(target), adminToken, bindBody)}
+			}()
+		}
+		winner, loser := <-results, <-results
+		if winner.response.Code != http.StatusOK {
+			winner, loser = loser, winner
+		}
+		if winner.response.Code != http.StatusOK || loser.response.Code != http.StatusConflict {
+			t.Fatalf("并行选题状态为 %d / %d，回执 %s / %s", winner.response.Code, loser.response.Code, winner.response.Body, loser.response.Body)
+		}
+		request(http.MethodPost, bindPath(winner.contest), adminToken, http.StatusOK, bindBody)
+		var version, snapshotTitle string
+		var savedScore, archivedScore, contestScore int
+		must(db.QueryRow(`SELECT placement.platform_version_before_contest, placement.platform_score_before_contest,
+			archive.title_at_binding, version.platform_score_at_publication, cc.contest_score
+			FROM problem_placements placement JOIN contest_challenge_archive archive ON archive.active_problem_id=placement.problem_id
+			JOIN problem_versions version ON version.id=archive.problem_version_id
+			JOIN contest_challenges cc ON cc.contest_id=archive.contest_id AND cc.challenge_id=archive.problem_id
+			WHERE placement.problem_id=? AND placement.contest_id=?`, reused, winner.contest).Scan(&version, &savedScore, &snapshotTitle, &archivedScore, &contestScore))
+		if version == "" || snapshotTitle != title || savedScore != 110 || archivedScore != 110 || contestScore != 250 {
+			t.Fatalf("选题版本或分值不符：%s，%s，%d，%d，%d", version, snapshotTitle, savedScore, archivedScore, contestScore)
+		}
+		request(http.MethodGet, platformPath, "", http.StatusNotFound)
+		catalog := request(http.MethodGet, "/problems?page=1&page_size=10&q="+title, "", http.StatusOK)
+		if strings.Contains(catalog.Body.String(), reused) {
+			t.Fatal("平台题目列表仍显示已转入赛事的题目")
+		}
+		request(http.MethodGet, platformPath+"?contest_id="+winner.contest, adminToken, http.StatusOK)
+		request(http.MethodGet, platformPath+"?contest_id="+loser.contest, adminToken, http.StatusNotFound)
+		adminPath := "/admin/problems/" + reused
+		basicEdit := `{"title":"修改标题","category":"misc","type":"static","difficulty":"easy","platform_score":120,"deploy_mode":"shared"}`
+		request(http.MethodPatch, adminPath+"/basic", adminToken, http.StatusConflict, basicEdit)
+		request(http.MethodPost, adminPath+"/attachment", adminToken, http.StatusConflict)
+		request(http.MethodPost, "/admin/problems/"+oldDraft+"/publish", adminToken, http.StatusConflict)
+		request(http.MethodDelete, adminPath, adminToken, http.StatusConflict)
+		request(http.MethodDelete, "/admin/contests/"+winner.contest, adminToken, http.StatusConflict)
+		request(http.MethodDelete, bindPath(winner.contest)+"/"+reused, adminToken, http.StatusOK)
+		request(http.MethodGet, platformPath, "", http.StatusOK)
+		request(http.MethodPatch, adminPath+"/basic", adminToken, http.StatusConflict, basicEdit)
+		var restoredVersion, archiveStatus string
+		var restoredScore int
+		must(db.QueryRow(`SELECT placement.problem_version_id, p.platform_score, archive.association_status
+			FROM problem_placements placement JOIN problems p ON p.id=placement.problem_id
+			JOIN contest_challenge_archive archive ON archive.problem_id=p.id AND archive.contest_id=?
+			WHERE p.id=? AND placement.scope='platform'`, winner.contest, reused).Scan(&restoredVersion, &restoredScore, &archiveStatus))
+		if restoredVersion != version || restoredScore != 110 || archiveStatus != "removed" {
+			t.Fatalf("撤下题目后版本、平台分或历史异常：%s，%d，%s", restoredVersion, restoredScore, archiveStatus)
+		}
 	}
 
 	anonymous, more := list("", prefix, "&status=upcoming&limit=1")

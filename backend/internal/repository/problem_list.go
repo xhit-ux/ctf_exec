@@ -24,6 +24,10 @@ const practiceLocked = `EXISTS (
 	)
 )`
 
+const practiceProblemPlacement = `NOT EXISTS (
+	SELECT 1 FROM problem_placements placement WHERE placement.problem_id=p.id AND placement.scope='contest'
+)`
+
 // ListPublicProblems 读取公开题目摘要及当前用户在练习范围内的进度。
 func (r *ProblemRepository) ListPublicProblems(ctx context.Context, query models.ProblemListQuery) (models.ProblemListPage, error) {
 	page := models.ProblemListPage{
@@ -31,7 +35,7 @@ func (r *ProblemRepository) ListPublicProblems(ctx context.Context, query models
 		Page:     max(1, query.Page),
 		PageSize: min(100, max(1, query.PageSize)),
 	}
-	where := []string{"p.status = 'ready'", "p.source_problem_id IS NULL"}
+	where := []string{"p.status = 'ready'", "p.source_problem_id IS NULL", practiceProblemPlacement}
 	var filterArgs []any
 	for _, filter := range []struct{ expression, value string }{
 		{"p.category = ?", query.Category},
