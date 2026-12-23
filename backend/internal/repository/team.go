@@ -126,12 +126,14 @@ func (r *TeamRepository) CreateTeam(userID string, name string) (*models.Team, e
 	}
 
 	return &models.Team{
-		ID:         teamID,
-		Name:       name,
-		InviteCode: inviteCode,
-		LeaderID:   userID,
-		CreatedAt:  now,
-		UpdatedAt:  now,
+		ID:                   teamID,
+		Name:                 name,
+		InviteCode:           inviteCode,
+		LeaderID:             userID,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+		Introduction:         models.DefaultTeamIntroduction,
+		IntroductionRevision: 1,
 	}, nil
 }
 
@@ -147,7 +149,7 @@ func getTeamByID(db teamQueryer, teamID string, viewerID string) (*models.Team, 
 		       IF(t.leader_id = ? AND t.dissolved_at IS NULL, t.invite_member_joined, FALSE), COALESCE(t.leader_id, ''),
 		       COALESCE(SUM(u.score), 0) as total_score, 
 		       COALESCE(SUM(u.solved_count), 0) as total_solved, 
-		       t.created_at, t.updated_at, t.dissolved_at
+		       t.created_at, t.updated_at, t.dissolved_at, t.introduction, t.introduction_revision
 		FROM teams t
 		LEFT JOIN team_members tm ON t.id = tm.team_id
 		LEFT JOIN users u ON tm.user_id = u.id
@@ -156,6 +158,7 @@ func getTeamByID(db teamQueryer, teamID string, viewerID string) (*models.Team, 
 	`, viewerID, viewerID, teamID).Scan(
 		&team.ID, &team.Name, &team.InviteCode, &team.InviteMemberJoined, &team.LeaderID,
 		&team.Score, &team.SolvedCount, &team.CreatedAt, &team.UpdatedAt, &team.DissolvedAt,
+		&team.Introduction, &team.IntroductionRevision,
 	)
 	if err != nil {
 		if err == sql.ErrNoRows {

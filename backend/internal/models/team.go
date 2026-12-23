@@ -2,21 +2,26 @@ package models
 
 import "time"
 
+const DefaultTeamIntroduction = "oh!flag!!"
+
 type Team struct {
-	ID                 string             `json:"id"`
-	Name               string             `json:"name"`
-	InviteCode         string             `json:"invite_code,omitempty"`
-	InviteMemberJoined bool               `json:"invite_member_joined,omitempty"`
-	LeaderID           string             `json:"leader_id"`
-	Score              int                `json:"score"`
-	SolvedCount        int                `json:"solved_count"`
-	CreatedAt          time.Time          `json:"created_at"`
-	UpdatedAt          time.Time          `json:"updated_at"`
-	DissolvedAt        *time.Time         `json:"dissolved_at,omitempty"`
-	CanReactivate      bool               `json:"can_reactivate,omitempty"`
-	Members            []*TeamMemberUser  `json:"members,omitempty"`
-	MembershipHistory  []TeamMemberPeriod `json:"membership_history,omitempty"`
-	ProfileLockedUntil *time.Time         `json:"profile_locked_until,omitempty"`
+	ID                   string             `json:"id"`
+	Name                 string             `json:"name"`
+	InviteCode           string             `json:"invite_code,omitempty"`
+	InviteMemberJoined   bool               `json:"invite_member_joined,omitempty"`
+	LeaderID             string             `json:"leader_id"`
+	Score                int                `json:"score"`
+	SolvedCount          int                `json:"solved_count"`
+	CreatedAt            time.Time          `json:"created_at"`
+	UpdatedAt            time.Time          `json:"updated_at"`
+	DissolvedAt          *time.Time         `json:"dissolved_at,omitempty"`
+	CanReactivate        bool               `json:"can_reactivate,omitempty"`
+	Introduction         string             `json:"introduction"`
+	IntroductionRevision int                `json:"introduction_revision"`
+	CanEditIntroduction  bool               `json:"can_edit_introduction,omitempty"`
+	Members              []*TeamMemberUser  `json:"members,omitempty"`
+	MembershipHistory    []TeamMemberPeriod `json:"membership_history,omitempty"`
+	ProfileLockedUntil   *time.Time         `json:"profile_locked_until,omitempty"`
 }
 
 type TeamMemberPeriod struct {
@@ -59,6 +64,11 @@ type TransferTeamCaptainRequest struct {
 
 type ReactivateTeamRequest struct {
 	Name string `json:"name"`
+}
+
+type UpdateTeamIntroductionRequest struct {
+	Introduction *string `json:"introduction" binding:"required"`
+	Revision     int     `json:"revision" binding:"required,min=1"`
 }
 
 type TeamCreationEligibility struct {

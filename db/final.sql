@@ -194,6 +194,9 @@ CREATE TABLE teams (
     leader_id    CHAR(36)     NULL,
     creator_id   CHAR(36)     NULL,
     last_dissolved_leader_id CHAR(36) NULL,
+    introduction TEXT NOT NULL DEFAULT ('oh!flag!!'),
+    introduction_revision INT UNSIGNED NOT NULL DEFAULT 1,
+    leader_introduction_edit_date DATE NULL,
 
     score        INT          NOT NULL DEFAULT 0,
     solved_count INT          NOT NULL DEFAULT 0,
@@ -739,6 +742,7 @@ CREATE TABLE problem_versions (
     platform_score_at_publication INT NOT NULL,
     problem_status_at_publication VARCHAR(16) NOT NULL,
     content_state VARCHAR(16) NOT NULL DEFAULT 'reference',
+    content_snapshot JSON NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     UNIQUE KEY uniq_problem_version_revision (problem_id, revision),
     UNIQUE KEY uniq_problem_version_identity (problem_id, id),

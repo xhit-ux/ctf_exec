@@ -350,6 +350,15 @@ func (r *ProblemRepository) DeleteProblem(problemID string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	logger.Info("开始删除题目", "problem_id", cleanID)
+	var lockedPrerequisite bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM problem_prerequisites prerequisite
+		JOIN problem_placements placement ON placement.problem_id=prerequisite.problem_id AND placement.content_locked
+		WHERE prerequisite.prerequisite_id=?)`, cleanID).Scan(&lockedPrerequisite); err != nil {
+		return err
+	}
+	if lockedPrerequisite {
+		return apperr.New(apperr.ErrConflict, "该题是复用赛题的前置题，无法删除")
+	}
 
 	r.cleanupProblemK8sResources(cleanID)
 	r.cleanupRegistryImages(cleanID)
@@ -378,8 +387,10 @@ func (r *ProblemRepository) DeleteProblem(problemID string) error {
 
 func (r *ProblemRepository) cleanupRegistryImages(problemID string) {
 	rows, err := r.db.Query(`
-		SELECT image_repo, image_tag FROM image_build_tasks
-		WHERE problem_id = ? AND status = 'success' AND image_repo IS NOT NULL
+		SELECT task.image_repo, task.image_tag FROM image_build_tasks task
+		WHERE task.problem_id = ? AND task.status = 'success' AND task.image_repo IS NOT NULL
+		AND NOT EXISTS(SELECT 1 FROM image_build_tasks other WHERE other.problem_id<>task.problem_id
+			AND other.status='success' AND other.image_repo=task.image_repo AND other.image_tag=task.image_tag)
 	`, strings.TrimSpace(problemID))
 	if err != nil {
 		logger.Warn("查询镜像构建记录失败", "problem_id", problemID, "err", err)
@@ -483,7 +494,9 @@ func (r *ProblemRepository) deleteRegistryManifest(httpClient *http.Client, repo
 
 func (r *ProblemRepository) cleanupAttachments(problemID string) {
 	rows, err := r.db.Query(`
-		SELECT bucket_name, object_key FROM attachments WHERE problem_id = ?
+		SELECT attachment.bucket_name, attachment.object_key FROM attachments attachment WHERE attachment.problem_id = ?
+		AND NOT EXISTS(SELECT 1 FROM attachments other WHERE other.problem_id<>attachment.problem_id
+			AND other.bucket_name=attachment.bucket_name AND other.object_key=attachment.object_key)
 	`, strings.TrimSpace(problemID))
 	if err != nil {
 		logger.Warn("查询附件失败", "problem_id", problemID, "err", err)
@@ -1593,7 +1606,7 @@ func (r *ProblemRepository) SetProblemStatus(problemID, status string) error {
 	if cleanStatus != "ready" && cleanStatus != "hidden" {
 		return apperr.New(apperr.ErrBadRequest, "status 只能为 ready 或 hidden")
 	}
-	res, err := r.db.Exec(`UPDATE problems SET status = ?, updated_at = NOW() WHERE id = ?`, cleanStatus, cleanID)
+	res, err := r.db.Exec(`UPDATE problems SET status = ?, updated_at = NOW() WHERE id = ? AND status IN ('ready', 'hidden')`, cleanStatus, cleanID)
 	if err != nil {
 		logger.Error("更新题目状态失败", "problem_id", cleanID, "status", cleanStatus, "err", err)
 		return fmt.Errorf("更新题目状态失败: %w", err)
