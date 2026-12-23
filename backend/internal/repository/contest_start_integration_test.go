@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"runtime"
 	"testing"
 	"time"
 
@@ -115,16 +116,55 @@ func TestContestStartsAndScheduleUpdates(t *testing.T) {
 		ContestSubmissionGraceSeconds: models.OptionalSiteConfigInteger{Present: true, Value: int64((expected.SubmissionGraceSeconds + 1) % 61)},
 	}, "127.0.0.1"))
 	contestID := newContest(&start, &end)
+	beforeConcurrentUpdate, err := settings.GetSiteConfig()
+	must(err)
+	concurrentGrace := (expected.SubmissionGraceSeconds + 2) % 61
+	writerDB, err := sql.Open("mysql", cfg.FormatDSN())
+	must(err)
+	defer func() { _ = writerDB.Close() }()
+	configGate, err := database.BeginTx(t.Context(), nil)
+	must(err)
+	defer func() { _ = configGate.Rollback() }()
+	_, err = settings.GetContestRulesForUpdate(configGate)
+	must(err)
+
 	type outcome struct {
 		round *ContestRound
 		err   error
 	}
+	startTogether := make(chan struct{})
+	updateResult := make(chan error, 1)
+	go func() {
+		<-startTogether
+		updateResult <- NewSiteConfigRepository(writerDB).UpdateSiteConfig(adminID, *beforeConcurrentUpdate, models.UpdateSiteConfigRequest{
+			ContestSubmissionGraceSeconds: models.OptionalSiteConfigInteger{Present: true, Value: int64(concurrentGrace)},
+		}, "127.0.0.1")
+	}()
 	results := make(chan outcome, 8)
 	for range 8 {
 		go func() {
+			<-startTogether
 			round, err := repo.EnsureContestRound(t.Context(), contestID)
 			results <- outcome{round, err}
 		}()
+	}
+	close(startTogether)
+	waitForRace, cancelRace := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelRace()
+	// 配置锁在两个路径都取得连接后才释放，两个连接池可分别观察建轮和修改。
+	for writerDB.Stats().InUse == 0 || database.Stats().InUse < 2 {
+		if err := waitForRace.Err(); err != nil {
+			t.Fatalf("建轮和修改配置未同时取得数据库连接: %v", err)
+		}
+		runtime.Gosched()
+	}
+	must(configGate.Rollback())
+	must(<-updateResult)
+	afterConcurrentUpdate, err := settings.GetSiteConfig()
+	must(err)
+	if afterConcurrentUpdate.ConfigVersion != beforeConcurrentUpdate.ConfigVersion+1 ||
+		afterConcurrentUpdate.ContestSubmissionGraceSeconds != concurrentGrace {
+		t.Fatalf("并发配置修改未生效: 版本 %d，缓冲 %d 秒", afterConcurrentUpdate.ConfigVersion, afterConcurrentUpdate.ContestSubmissionGraceSeconds)
 	}
 	var first *ContestRound
 	for range 8 {
