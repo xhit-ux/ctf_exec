@@ -23,7 +23,7 @@ func (r *TeamRepository) ReactivateTeam(teamID, userID, name string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var active bool
 	err = tx.QueryRow("SELECT is_active FROM users WHERE id = ? FOR UPDATE", userID).Scan(&active)
@@ -53,6 +53,13 @@ func (r *TeamRepository) ReactivateTeam(teamID, userID, name string) error {
 		}
 		return apperr.New(apperr.ErrConflict, "队伍已重新激活")
 	}
+	if err := r.restoreDissolvedTeam(tx, teamID, userID, name, originalName); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (r *TeamRepository) restoreDissolvedTeam(tx *sql.Tx, teamID, userID, name, originalName string) error {
 	var hasTeam bool
 	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM team_members WHERE user_id = ?)", userID).Scan(&hasTeam); err != nil {
 		return err
@@ -71,8 +78,5 @@ func (r *TeamRepository) ReactivateTeam(teamID, userID, name string) error {
 	if err := addTeamMember(tx, teamID, userID, "leader", time.Now(), nil); err != nil {
 		return err
 	}
-	if err := r.rotateTeamInviteCode(tx, teamID, false); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return r.rotateTeamInviteCode(tx, teamID, false)
 }

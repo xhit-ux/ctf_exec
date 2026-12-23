@@ -20,7 +20,7 @@ func (r *UserRepository) GetTeamMemberships(ctx context.Context, userID string) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var memberships []models.UserTeamMembership
 	for rows.Next() {
@@ -60,7 +60,7 @@ func (r *TeamRepository) GetTeamMembershipHistory(teamID string) ([]models.TeamM
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var history []models.TeamMemberPeriod
 	for rows.Next() {
@@ -79,7 +79,7 @@ func (r *TeamRepository) TransferTeamCaptain(teamID, actorID, targetID, ipAddres
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	previous, err := lockActiveTeamLeader(tx, teamID)
 	if err != nil {
@@ -107,21 +107,7 @@ func (r *TeamRepository) TransferTeamCaptain(teamID, actorID, targetID, ipAddres
 		return apperr.New(apperr.ErrBadRequest, "被封禁的成员无法担任队长")
 	}
 
-	now := time.Now()
-	if _, err := tx.Exec(`UPDATE team_members SET role_in_team = IF(user_id = ?, 'leader', 'member')
-		WHERE team_id = ? AND user_id IN (?, ?)`, targetID, teamID, previous.String, targetID); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE team_membership_history SET ended_at = ?
-		WHERE team_id = ? AND user_id IN (?, ?) AND ended_at IS NULL`, now, teamID, previous.String, targetID); err != nil {
-		return err
-	}
-	if previous.Valid {
-		if err := startTeamMembershipPeriod(tx, teamID, previous.String, "member", now, nil); err != nil {
-			return err
-		}
-	}
-	if err := startTeamMembershipPeriod(tx, teamID, targetID, "leader", now, nil); err != nil {
+	if err := changeTeamCaptainMemberships(tx, teamID, previous, targetID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec("UPDATE teams SET leader_id = ? WHERE id = ?", targetID, teamID); err != nil {
@@ -136,6 +122,24 @@ func (r *TeamRepository) TransferTeamCaptain(teamID, actorID, targetID, ipAddres
 		return err
 	}
 	return tx.Commit()
+}
+
+func changeTeamCaptainMemberships(tx *sql.Tx, teamID string, previous sql.NullString, targetID string) error {
+	now := time.Now()
+	if _, err := tx.Exec(`UPDATE team_members SET role_in_team = IF(user_id = ?, 'leader', 'member')
+		WHERE team_id = ? AND user_id IN (?, ?)`, targetID, teamID, previous.String, targetID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE team_membership_history SET ended_at = ?
+		WHERE team_id = ? AND user_id IN (?, ?) AND ended_at IS NULL`, now, teamID, previous.String, targetID); err != nil {
+		return err
+	}
+	if previous.Valid {
+		if err := startTeamMembershipPeriod(tx, teamID, previous.String, "member", now, nil); err != nil {
+			return err
+		}
+	}
+	return startTeamMembershipPeriod(tx, teamID, targetID, "leader", now, nil)
 }
 
 func lockActiveTeamLeader(tx *sql.Tx, teamID string) (sql.NullString, error) {
