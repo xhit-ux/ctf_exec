@@ -94,15 +94,18 @@ func contestPrerequisitesSatisfiedTx(ctx context.Context, tx *sql.Tx, contestID,
 	var satisfied bool
 	err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
 		SELECT 1 FROM (
-			SELECT pr.prerequisite_id FROM problem_prerequisites pr JOIN problem_versions v
+			SELECT CONVERT(pr.prerequisite_id USING utf8mb4) COLLATE utf8mb4_unicode_ci AS prerequisite_id
+				FROM problem_prerequisites pr JOIN problem_versions v
 				ON v.id=? AND v.problem_id=pr.problem_id
 				WHERE pr.problem_id=? AND v.content_snapshot IS NULL
 			UNION ALL
-			SELECT saved.prerequisite_id FROM problem_versions v CROSS JOIN JSON_TABLE(
+			SELECT CONVERT(saved.prerequisite_id USING utf8mb4) COLLATE utf8mb4_unicode_ci
+				FROM problem_versions v CROSS JOIN JSON_TABLE(
 				v.content_snapshot, '$.prerequisites[*]' COLUMNS(prerequisite_id CHAR(36) PATH '$')) saved
 				WHERE v.id=? AND v.problem_id=?
 		) pr WHERE NOT EXISTS (
-			SELECT 1 FROM submissions s WHERE s.contest_id=? AND s.problem_id=pr.prerequisite_id AND s.is_correct=1
+			SELECT 1 FROM submissions s WHERE s.contest_id=?
+			AND s.problem_id COLLATE utf8mb4_unicode_ci=pr.prerequisite_id AND s.is_correct=1
 			AND (s.team_id=? OR (s.team_id IS NULL AND ? IS NULL AND s.user_id=?))
 		))`, versionID, problemID, versionID, problemID, contestID, teamID, teamID, userID).Scan(&satisfied)
 	return satisfied, err
