@@ -313,7 +313,7 @@ func main() {
 			submissions.Use(middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore))
 			submissions.POST("", subHandler.SubmitFlagGin)
 			submissions.GET("/me", subHandler.GetMySubmissionsGin)
-		submissions.GET("/requests/:requestID", subHandler.GetContestSubmissionReceiptGin)
+			submissions.GET("/requests/:requestID", subHandler.GetContestSubmissionReceiptGin)
 		}
 		upload := api.Group("/upload")
 		{
