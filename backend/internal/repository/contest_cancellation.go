@@ -28,7 +28,7 @@ func (r *ContestRepository) CancelContest(ctx context.Context, contestID, operat
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var cancelled bool
 	if err := tx.QueryRowContext(ctx, `SELECT cancelled_at IS NOT NULL FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&cancelled); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -42,13 +42,30 @@ func (r *ContestRepository) CancelContest(ctx context.Context, contestID, operat
 	if cancelled {
 		return nil
 	}
+	if err := restoreCancelledContestProblems(ctx, tx, contestID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE contests SET cancelled_at=UTC_TIMESTAMP(6), cancellation_reason=? WHERE id=?`, reason, contestID); err != nil {
+		return err
+	}
+	details, err := json.Marshal(map[string]string{"reason": reason})
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO user_activity_logs (id, user_id, action_type, target_id, details, ip_address)
+		VALUES (UUID(), ?, 'contest_cancelled', ?, ?, ?)`, operatorID, contestID, details, normalizeIPAddress(ip)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
+func restoreCancelledContestProblems(ctx context.Context, tx *sql.Tx, contestID string) error {
 	rows, err := tx.QueryContext(ctx, `SELECT active_problem_id FROM contest_challenge_archive
 		WHERE contest_id=? AND association_status='active' AND source_type='platform' ORDER BY active_problem_id FOR UPDATE`, contestID)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var reused []string
 	for rows.Next() {
 		var problemID string
@@ -65,20 +82,7 @@ func (r *ContestRepository) CancelContest(ctx context.Context, contestID, operat
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE contest_challenge_archive SET association_status='removed'
-		WHERE contest_id=? AND association_status='active' AND source_type='original'`, contestID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE contests SET cancelled_at=UTC_TIMESTAMP(6), cancellation_reason=? WHERE id=?`, reason, contestID); err != nil {
-		return err
-	}
-	details, err := json.Marshal(map[string]string{"reason": reason})
-	if err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO user_activity_logs (id, user_id, action_type, target_id, details, ip_address)
-		VALUES (UUID(), ?, 'contest_cancelled', ?, ?, ?)`, operatorID, contestID, details, normalizeIPAddress(ip)); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err = tx.ExecContext(ctx, `UPDATE contest_challenge_archive SET association_status='removed'
+		WHERE contest_id=? AND association_status='active' AND source_type='original'`, contestID)
+	return err
 }

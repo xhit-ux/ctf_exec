@@ -11,6 +11,13 @@ import (
 	"github.com/google/uuid"
 )
 
+type platformProblemBinding struct {
+	title, status, problemType                string
+	platformScore                             int
+	sourceID, scope, placedContest, versionID sql.NullString
+	contentLocked                             bool
+}
+
 func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, problemID string, req *models.ContestChallengeBindRequest) error {
 	scoring, err := contestChallengeBindingScore(req)
 	if err != nil {
@@ -20,7 +27,7 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var startAt, endAt sql.NullTime
 	var cancelled bool
 	if err := tx.QueryRowContext(ctx, `SELECT start_time, end_time, cancelled_at IS NOT NULL FROM contests WHERE id=? FOR UPDATE`, contestID).
@@ -34,42 +41,60 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 		return apperr.New(apperr.ErrConflict, "赛事已取消，无法选择平台题目")
 	}
 
-	var title, status, problemType string
-	var platformScore int
-	var sourceID, scope, placedContest, versionID sql.NullString
-	var contentLocked bool
-	if err := tx.QueryRowContext(ctx, `SELECT p.title, p.status, p.type, p.platform_score, p.source_problem_id,
-		placement.scope, placement.contest_id, placement.problem_version_id, COALESCE(placement.content_locked, FALSE)
-		FROM problems p LEFT JOIN problem_placements placement ON placement.problem_id=p.id WHERE p.id=? FOR UPDATE`, problemID).Scan(
-		&title, &status, &problemType, &platformScore, &sourceID, &scope, &placedContest, &versionID, &contentLocked); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return apperr.New(apperr.ErrNotFound, "题目不存在")
-		}
+	problem, err := lockPlatformProblemForBinding(ctx, tx, problemID)
+	if err != nil {
 		return err
 	}
-	if scope.String == "contest" {
-		var bound bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM contest_challenge_archive
-			WHERE contest_id=? AND active_problem_id=? AND source_type='platform')`, contestID, problemID).Scan(&bound); err != nil {
-			return err
-		}
-		if placedContest.String == contestID && bound {
-			current, err := readContestChallengeScoringConfig(contestID, problemID,
-				tx.QueryRowContext(ctx, contestChallengeScoringQuery+" FOR UPDATE", contestID, problemID))
-			if err != nil {
-				return err
-			}
-			if current.ContestScore == scoring.ContestScore && current.IsDynamicScore == scoring.IsDynamicScore &&
-				current.SortOrder == scoring.SortOrder && (!scoring.IsDynamicScore ||
-				(*current.InitialScore == *scoring.InitialScore && *current.MinScore == *scoring.MinScore &&
-					*current.DecayConstant == *scoring.DecayConstant)) {
-				return nil
-			}
-			return apperr.New(apperr.ErrConflict, "题目已加入本场赛事，请通过计分配置修改分值或排序")
-		}
+	if problem.scope.String == "contest" {
+		return checkExistingPlatformProblemBinding(ctx, tx, contestID, problemID, problem.placedContest.String, scoring)
+	}
+	if err := validatePlatformProblemBinding(ctx, tx, problemID, problem, startAt, endAt); err != nil {
+		return err
+	}
+	if err := savePlatformProblemBinding(ctx, tx, contestID, problemID, problem, scoring); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func lockPlatformProblemForBinding(ctx context.Context, tx *sql.Tx, problemID string) (platformProblemBinding, error) {
+	var problem platformProblemBinding
+	err := tx.QueryRowContext(ctx, `SELECT p.title, p.status, p.type, p.platform_score, p.source_problem_id,
+		placement.scope, placement.contest_id, placement.problem_version_id, COALESCE(placement.content_locked, FALSE)
+		FROM problems p LEFT JOIN problem_placements placement ON placement.problem_id=p.id WHERE p.id=? FOR UPDATE`, problemID).Scan(
+		&problem.title, &problem.status, &problem.problemType, &problem.platformScore, &problem.sourceID,
+		&problem.scope, &problem.placedContest, &problem.versionID, &problem.contentLocked)
+	if errors.Is(err, sql.ErrNoRows) {
+		return problem, apperr.New(apperr.ErrNotFound, "题目不存在")
+	}
+	return problem, err
+}
+
+func checkExistingPlatformProblemBinding(ctx context.Context, tx *sql.Tx, contestID, problemID, placedContest string, scoring models.ContestChallenge) error {
+	var bound bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM contest_challenge_archive
+		WHERE contest_id=? AND active_problem_id=? AND source_type='platform')`, contestID, problemID).Scan(&bound); err != nil {
+		return err
+	}
+	if placedContest != contestID || !bound {
 		return apperr.New(apperr.ErrConflict, "题目已被赛事占用")
 	}
-	if status != "ready" || sourceID.Valid {
+	current, err := readContestChallengeScoringConfig(contestID, problemID,
+		tx.QueryRowContext(ctx, contestChallengeScoringQuery+" FOR UPDATE", contestID, problemID))
+	if err != nil {
+		return err
+	}
+	if current.ContestScore == scoring.ContestScore && current.IsDynamicScore == scoring.IsDynamicScore &&
+		current.SortOrder == scoring.SortOrder && (!scoring.IsDynamicScore ||
+		(*current.InitialScore == *scoring.InitialScore && *current.MinScore == *scoring.MinScore &&
+			*current.DecayConstant == *scoring.DecayConstant)) {
+		return nil
+	}
+	return apperr.New(apperr.ErrConflict, "题目已加入本场赛事，请通过计分配置修改分值或排序")
+}
+
+func validatePlatformProblemBinding(ctx context.Context, tx *sql.Tx, problemID string, problem platformProblemBinding, startAt, endAt sql.NullTime) error {
+	if problem.status != "ready" || problem.sourceID.Valid {
 		return apperr.New(apperr.ErrConflict, "只能选择已发布且可用的平台题目")
 	}
 	now, err := contestPublicationClock(ctx, tx)
@@ -82,7 +107,7 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 	if err := requireNoLiveLegacyProblemBinding(ctx, tx, problemID, now); err != nil {
 		return err
 	}
-	if problemType != "static" {
+	if problem.problemType != "static" {
 		var buildStatus string
 		err := tx.QueryRowContext(ctx, `SELECT status FROM image_build_tasks WHERE problem_id=?
 			ORDER BY started_at DESC, id DESC LIMIT 1 FOR UPDATE`, problemID).Scan(&buildStatus)
@@ -93,16 +118,20 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 			return apperr.New(apperr.ErrConflict, "题目的容器镜像尚未完成构建")
 		}
 	}
+	return nil
+}
 
-	if !contentLocked {
+func savePlatformProblemBinding(ctx context.Context, tx *sql.Tx, contestID, problemID string, problem platformProblemBinding, scoring models.ContestChallenge) error {
+	versionID := problem.versionID.String
+	if !problem.contentLocked {
 		id := uuid.NewString()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO problem_versions
 			(id, problem_id, revision, title_at_publication, platform_score_at_publication, problem_status_at_publication)
 			SELECT ?, ?, COALESCE(MAX(revision), 0) + 1, ?, ?, ? FROM problem_versions WHERE problem_id=?`,
-			id, problemID, title, platformScore, status, problemID); err != nil {
+			id, problemID, problem.title, problem.platformScore, problem.status, problemID); err != nil {
 			return err
 		}
-		versionID = sql.NullString{String: id, Valid: true}
+		versionID = id
 	}
 	if err := saveContestChallenge(tx.Exec, contestID, problemID, scoring); err != nil {
 		return err
@@ -110,19 +139,17 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO contest_challenge_archive
 		(id, contest_id, problem_id, problem_version_id, title_at_binding, sort_order, source_type, association_status, review_required)
 		SELECT ?, contest_id, challenge_id, ?, ?, sort_order, 'platform', 'active', FALSE
-		FROM contest_challenges WHERE contest_id=? AND challenge_id=?`, uuid.NewString(), versionID.String, title, contestID, problemID); err != nil {
+		FROM contest_challenges WHERE contest_id=? AND challenge_id=?`, uuid.NewString(), versionID, problem.title, contestID, problemID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO problem_placements
+	_, err := tx.ExecContext(ctx, `INSERT INTO problem_placements
 		(problem_id, problem_version_id, scope, contest_id, platform_status_before_contest, platform_score_before_contest, platform_version_before_contest, content_locked)
 		VALUES (?, ?, 'contest', ?, ?, ?, ?, TRUE) AS selected
 		ON DUPLICATE KEY UPDATE problem_version_id=selected.problem_version_id, scope='contest', contest_id=selected.contest_id,
 			platform_status_before_contest=selected.platform_status_before_contest, platform_score_before_contest=selected.platform_score_before_contest,
 			platform_version_before_contest=selected.platform_version_before_contest, content_locked=TRUE, revision=revision + 1`,
-		problemID, versionID.String, contestID, status, platformScore, versionID.String); err != nil {
-		return err
-	}
-	return tx.Commit()
+		problemID, versionID, contestID, problem.status, problem.platformScore, versionID)
+	return err
 }
 
 func requireNoLiveLegacyProblemBinding(ctx context.Context, tx *sql.Tx, problemID string, now time.Time) error {
@@ -132,7 +159,7 @@ func requireNoLiveLegacyProblemBinding(ctx context.Context, tx *sql.Tx, problemI
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var endAt sql.NullTime
 		if err := rows.Scan(&endAt); err != nil {

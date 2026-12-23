@@ -128,7 +128,7 @@ func (r *ContestRepository) UpdateContest(ctx context.Context, contestID string,
 	if err != nil {
 		return fmt.Errorf("开启赛事更新事务失败: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if existingRound == nil {
 		if _, err := NewSiteConfigRepository(r.db).GetContestRulesForUpdate(tx); err != nil {
 			return err
@@ -138,20 +138,8 @@ func (r *ContestRepository) UpdateContest(ctx context.Context, contestID string,
 	if err != nil {
 		return err
 	}
-	if schedule.cancelled {
-		return apperr.New(apperr.ErrConflict, "赛事已取消，无法修改赛事信息")
-	}
-	previousEnd := schedule.endsAt
-	if previousEnd != nil && !schedule.now.Before(*previousEnd) {
-		return apperr.New(apperr.ErrForbidden, "赛事已结束，无法修改赛事信息")
-	}
-	if schedule.startsAt != nil && !schedule.now.Before(*schedule.startsAt) {
-		if req.StartTime == nil || !req.StartTime.Truncate(time.Second).Equal(*schedule.startsAt) {
-			return apperr.New(apperr.ErrForbidden, "赛事已开赛，无法修改开始时间")
-		}
-		if previousEnd != nil && req.EndTime == nil {
-			return apperr.New(apperr.ErrForbidden, "赛事已开赛，无法移除结束时间")
-		}
+	if err := validateContestScheduleUpdate(schedule, req); err != nil {
+		return err
 	}
 	round, err := r.EnsureContestRoundTx(ctx, tx, contestID)
 	if err != nil {
@@ -183,22 +171,46 @@ func (r *ContestRepository) UpdateContest(ctx context.Context, contestID string,
 		return fmt.Errorf("更新赛事失败: %w", err)
 	}
 
-	if previousEnd != nil && req.EndTime != nil && !req.EndTime.Truncate(time.Second).Equal(*previousEnd) {
-		updated, err := lockContestScheduleTx(ctx, tx, contestID)
-		if err != nil {
-			return err
-		}
-		if round != nil {
-			if err := r.updateContestRoundEndTx(ctx, tx, round, *updated.endsAt, updated.now, operatorID); err != nil {
-				return err
-			}
-		}
-		if err := rescheduleContestPublication(ctx, tx, contestID, operatorID, ip, *previousEnd, *updated.endsAt); err != nil {
-			return err
-		}
+	if err := r.syncContestEndTimeTx(ctx, tx, round, contestID, operatorID, ip, schedule.endsAt, req.EndTime); err != nil {
+		return err
 	}
 
 	return tx.Commit()
+}
+
+func validateContestScheduleUpdate(schedule *contestSchedule, req *models.UpdateContestRequest) error {
+	if schedule.cancelled {
+		return apperr.New(apperr.ErrConflict, "赛事已取消，无法修改赛事信息")
+	}
+	if schedule.endsAt != nil && !schedule.now.Before(*schedule.endsAt) {
+		return apperr.New(apperr.ErrForbidden, "赛事已结束，无法修改赛事信息")
+	}
+	if schedule.startsAt == nil || schedule.now.Before(*schedule.startsAt) {
+		return nil
+	}
+	if req.StartTime == nil || !req.StartTime.Truncate(time.Second).Equal(*schedule.startsAt) {
+		return apperr.New(apperr.ErrForbidden, "赛事已开赛，无法修改开始时间")
+	}
+	if schedule.endsAt != nil && req.EndTime == nil {
+		return apperr.New(apperr.ErrForbidden, "赛事已开赛，无法移除结束时间")
+	}
+	return nil
+}
+
+func (r *ContestRepository) syncContestEndTimeTx(ctx context.Context, tx *sql.Tx, round *ContestRound, contestID, operatorID, ip string, previousEnd, requestedEnd *time.Time) error {
+	if previousEnd == nil || requestedEnd == nil || requestedEnd.Truncate(time.Second).Equal(*previousEnd) {
+		return nil
+	}
+	updated, err := lockContestScheduleTx(ctx, tx, contestID)
+	if err != nil {
+		return err
+	}
+	if round != nil {
+		if err := r.updateContestRoundEndTx(ctx, tx, round, *updated.endsAt, updated.now, operatorID); err != nil {
+			return err
+		}
+	}
+	return rescheduleContestPublication(ctx, tx, contestID, operatorID, ip, *previousEnd, *updated.endsAt)
 }
 
 func (r *ContestRepository) DeleteContest(ctx context.Context, contestID string) error {
@@ -206,7 +218,7 @@ func (r *ContestRepository) DeleteContest(ctx context.Context, contestID string)
 	if err != nil {
 		return fmt.Errorf("开启赛事删除事务失败: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var lockedID string
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM contests WHERE id = ? FOR UPDATE`, contestID).Scan(&lockedID); err != nil {
@@ -303,7 +315,7 @@ func (r *ContestRepository) UpdateContestChallenge(contestID, challengeID string
 	if err != nil {
 		return fmt.Errorf("开启赛事题目计分更新失败: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var cancelled, activePlacement bool
 	var startAt sql.NullTime
@@ -383,7 +395,7 @@ func (r *ContestRepository) RemoveChallengeFromContest(ctx context.Context, cont
 	if err != nil {
 		return fmt.Errorf("开启赛题移除事务失败: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var startAt sql.NullTime
 	var cancelled bool
@@ -469,7 +481,7 @@ func (r *ContestRepository) listContestChallengesForUser(contestID, userID, prob
 	if err != nil {
 		return nil, fmt.Errorf("查询赛事题目失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	list := make([]*models.ContestChallengeView, 0)
 	for rows.Next() {
@@ -641,7 +653,7 @@ func (r *ContestRepository) GetContestScoreboardFromDB(contestID string, teamBoa
 	if err != nil {
 		return nil, fmt.Errorf("查询赛事榜单失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	result := make([]*models.ContestScoreboardEntry, 0)
 	entries := make(map[string]*models.ContestScoreboardEntry)
@@ -745,7 +757,7 @@ func (r *ContestRepository) ListAdminContests(offset, limit int, keyword, visibi
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询赛事列表失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	items := make([]*models.Contest, 0, limit)
 	for rows.Next() {
@@ -810,7 +822,7 @@ func (r *ContestRepository) ListContestParticipants(contestID string, includeUna
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询参赛者列表失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	items := make([]*models.ContestParticipantItem, 0, limit)
 	for rows.Next() {
@@ -900,7 +912,7 @@ func (r *ContestRepository) ListContestMySubmissions(contestID, userID, result s
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询赛事提交失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	items := make([]*models.ContestSubmissionItem, 0, limit)
 	for rows.Next() {
@@ -1037,7 +1049,7 @@ func (r *ContestRepository) ListContestSubmissions(contestID string, offset, lim
 	if err != nil {
 		return nil, 0, fmt.Errorf("查询赛事提交审计失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	items := make([]*models.ContestSubmissionItem, 0, limit)
 	for rows.Next() {

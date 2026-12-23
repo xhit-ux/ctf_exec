@@ -28,7 +28,7 @@ func (r *ContestRepository) ListContestPublicationPlans(ctx context.Context, con
 	if err != nil {
 		return nil, fmt.Errorf("查询赛事题目公开时间失败: %w", err)
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	plans := make([]ContestPublicationPlan, 0)
 	for rows.Next() {
 		var plan ContestPublicationPlan
@@ -50,32 +50,14 @@ func (r *ContestRepository) ListContestPublicationPlans(ctx context.Context, con
 }
 
 func (r *ContestRepository) SetContestPublicationPlans(ctx context.Context, contestID, operatorID, ip string, plans []ContestPublicationPlan) error {
-	if len(plans) == 0 {
-		return apperr.New(apperr.ErrBadRequest, "请提供赛事题目公开时间")
+	if err := normalizeContestPublicationPlans(plans); err != nil {
+		return err
 	}
-	seen := make(map[string]bool, len(plans))
-	for i, plan := range plans {
-		id, err := uuid.Parse(plan.ProblemID)
-		if err != nil {
-			return apperr.New(apperr.ErrBadRequest, "题目 ID 无效："+plan.ProblemID)
-		}
-		if plan.PublicAt == nil || plan.PublicAt.UTC().Year() < 1000 || plan.PublicAt.UTC().Year() > 9999 {
-			return apperr.New(apperr.ErrBadRequest, "题目 "+plan.ProblemID+" 的公开时间无效")
-		}
-		problemID := id.String()
-		if seen[problemID] {
-			return apperr.New(apperr.ErrBadRequest, "题目 "+problemID+" 重复")
-		}
-		seen[problemID] = true
-		plans[i].ProblemID = problemID
-	}
-	sort.Slice(plans, func(i, j int) bool { return plans[i].ProblemID < plans[j].ProblemID })
-
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	var endAt sql.NullTime
 	var cancelled bool
 	if err := tx.QueryRowContext(ctx, `SELECT end_time, cancelled_at IS NOT NULL FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&endAt, &cancelled); err != nil {
@@ -98,41 +80,69 @@ func (r *ContestRepository) SetContestPublicationPlans(ctx context.Context, cont
 		return apperr.New(apperr.ErrConflict, "赛事已结束或未设置结束时间")
 	}
 	for _, plan := range plans {
-		var previous sql.NullString
-		var problemStatus string
-		var placementScope, placementContest sql.NullString
-		err := tx.QueryRowContext(ctx, `SELECT CAST(cc.public_at AS CHAR), p.status, placement.scope, placement.contest_id
-			FROM contest_challenges cc JOIN problems p ON p.id=cc.challenge_id
-			LEFT JOIN problem_placements placement ON placement.problem_id=p.id
-			WHERE cc.contest_id=? AND cc.challenge_id=? FOR UPDATE`, contestID, plan.ProblemID).Scan(
-			&previous, &problemStatus, &placementScope, &placementContest)
-		if errors.Is(err, sql.ErrNoRows) {
-			return apperr.New(apperr.ErrBadRequest, "题目 "+plan.ProblemID+" 不属于本场赛事")
-		}
-		if err != nil {
-			return err
-		}
-		if problemStatus != "ready" || (placementScope.Valid && placementScope.String == "contest" &&
-			(!placementContest.Valid || placementContest.String != contestID)) {
-			return apperr.New(apperr.ErrConflict, "题目 "+plan.ProblemID+" 的范围或发布状态无效")
-		}
-		publicAt := plan.PublicAt.UTC().Truncate(time.Microsecond)
-		if publicAt.Before(endAt.Time) {
-			return apperr.New(apperr.ErrBadRequest, "题目 "+plan.ProblemID+" 的公开时间早于赛事结束时间")
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE contest_challenges SET public_at=?
-			WHERE contest_id=? AND challenge_id=?`, publicAt.Format(contestPublicationTimeLayout), contestID, plan.ProblemID); err != nil {
-			return err
-		}
-		before, err := effectiveContestPublicationTime(previous, endAt.Time)
-		if err != nil {
-			return err
-		}
-		if err := auditContestPublication(ctx, tx, "contest_publication_plan", contestID, plan.ProblemID, operatorID, ip, before, publicAt); err != nil {
+		if err := setContestPublicationPlan(ctx, tx, contestID, operatorID, ip, plan, endAt.Time); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
+}
+
+func normalizeContestPublicationPlans(plans []ContestPublicationPlan) error {
+	if len(plans) == 0 {
+		return apperr.New(apperr.ErrBadRequest, "请提供赛事题目公开时间")
+	}
+	seen := make(map[string]bool, len(plans))
+	for i, plan := range plans {
+		id, err := uuid.Parse(plan.ProblemID)
+		if err != nil {
+			return apperr.New(apperr.ErrBadRequest, "题目 ID 无效："+plan.ProblemID)
+		}
+		if plan.PublicAt == nil || plan.PublicAt.UTC().Year() < 1000 || plan.PublicAt.UTC().Year() > 9999 {
+			return apperr.New(apperr.ErrBadRequest, "题目 "+plan.ProblemID+" 的公开时间无效")
+		}
+		problemID := id.String()
+		if seen[problemID] {
+			return apperr.New(apperr.ErrBadRequest, "题目 "+problemID+" 重复")
+		}
+		seen[problemID] = true
+		plans[i].ProblemID = problemID
+	}
+	sort.Slice(plans, func(i, j int) bool { return plans[i].ProblemID < plans[j].ProblemID })
+	return nil
+}
+
+func setContestPublicationPlan(ctx context.Context, tx *sql.Tx, contestID, operatorID, ip string, plan ContestPublicationPlan, endAt time.Time) error {
+	var previous sql.NullString
+	var problemStatus string
+	var placementScope, placementContest sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT CAST(cc.public_at AS CHAR), p.status, placement.scope, placement.contest_id
+		FROM contest_challenges cc JOIN problems p ON p.id=cc.challenge_id
+		LEFT JOIN problem_placements placement ON placement.problem_id=p.id
+		WHERE cc.contest_id=? AND cc.challenge_id=? FOR UPDATE`, contestID, plan.ProblemID).Scan(
+		&previous, &problemStatus, &placementScope, &placementContest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return apperr.New(apperr.ErrBadRequest, "题目 "+plan.ProblemID+" 不属于本场赛事")
+	}
+	if err != nil {
+		return err
+	}
+	if problemStatus != "ready" || (placementScope.Valid && placementScope.String == "contest" &&
+		(!placementContest.Valid || placementContest.String != contestID)) {
+		return apperr.New(apperr.ErrConflict, "题目 "+plan.ProblemID+" 的范围或发布状态无效")
+	}
+	publicAt := plan.PublicAt.UTC().Truncate(time.Microsecond)
+	if publicAt.Before(endAt) {
+		return apperr.New(apperr.ErrBadRequest, "题目 "+plan.ProblemID+" 的公开时间早于赛事结束时间")
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE contest_challenges SET public_at=?
+		WHERE contest_id=? AND challenge_id=?`, publicAt.Format(contestPublicationTimeLayout), contestID, plan.ProblemID); err != nil {
+		return err
+	}
+	before, err := effectiveContestPublicationTime(previous, endAt)
+	if err != nil {
+		return err
+	}
+	return auditContestPublication(ctx, tx, "contest_publication_plan", contestID, plan.ProblemID, operatorID, ip, before, publicAt)
 }
 
 func lockContestAdministrator(ctx context.Context, tx *sql.Tx, contestID, operatorID string) error {
@@ -180,7 +190,7 @@ func rescheduleContestPublication(ctx context.Context, tx *sql.Tx, contestID, op
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var affected []ContestPublicationPlan
 	for rows.Next() {
 		var problemID string
