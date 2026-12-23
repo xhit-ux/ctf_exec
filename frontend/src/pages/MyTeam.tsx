@@ -388,7 +388,7 @@ export default function MyTeam() {
                         <div className="p-8 bg-white/30 text-rose-950 relative border-b border-amber-100/70">
                         <div className="flex justify-between items-start">
                             <div>
-                                <h2 className="text-3xl font-black mb-1">{team.name}</h2>
+                                <h2 className="text-3xl font-black mb-1"><Link to={`/team/${team.id}`} className="hover:underline">{team.name}</Link></h2>
                                 {team.profile_locked_until && (
                                     <p className="mt-2 text-sm text-rose-900">
                                         战队公开资料已锁定，预计于 {new Date(team.profile_locked_until).toLocaleString('zh-CN')} 解锁。

@@ -3,6 +3,7 @@ import { useParams, Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import ContestHistory from '../components/profile/ContestHistory'
 import TeamCaptainTransferButton from '../components/TeamCaptainTransferButton'
+import ProblemMarkdown from '../components/problem/ProblemMarkdown'
 import { apiUrl, staticUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
 import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
@@ -26,6 +27,10 @@ interface Team {
     created_at: string
     dissolved_at?: string
     can_reactivate?: boolean
+    introduction: string
+    introduction_revision: number
+    can_edit_introduction?: boolean
+    profile_locked_until?: string
     members?: TeamMember[]
     membership_history?: TeamMemberPeriod[]
 }
@@ -50,6 +55,7 @@ export default function TeamProfile() {
     const [editName, setEditName] = useState('')
     const [activationOpen, setActivationOpen] = useState(false)
     const [activationName, setActivationName] = useState('')
+    const [introductionDraft, setIntroductionDraft] = useState<{ teamID: string; revision: number; text: string } | null>(null)
     const [isProcessing, setIsProcessing] = useState(false)
     const [message, setMessage] = useState({ type: '', text: '' })
 
@@ -76,6 +82,31 @@ export default function TeamProfile() {
     useEffect(() => {
         fetchTeam()
     }, [teamId, user?.id])
+
+    const handleUpdateIntroduction = async (event: React.FormEvent) => {
+        event.preventDefault()
+        if (!team || introductionDraft?.teamID !== team.id) return
+        setIsProcessing(true)
+        setMessage({ type: '', text: '' })
+        try {
+            const response = await apiFetch(apiUrl(`/api/teams/${team.id}/introduction`), {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ introduction: introductionDraft.text, revision: introductionDraft.revision }),
+            })
+            if (response.ok) {
+                setIntroductionDraft(null)
+                setMessage({ type: 'success', text: '队伍介绍已更新' })
+                await fetchTeam()
+            } else {
+                setMessage({ type: 'error', text: await readSafeErrorMessage(response, '保存队伍介绍失败') })
+            }
+        } catch (error) {
+            setMessage({ type: 'error', text: fromUnknownError(error, '保存队伍介绍失败') })
+        } finally {
+            setIsProcessing(false)
+        }
+    }
 
     const handleReactivateTeam = async (event: React.FormEvent) => {
         event.preventDefault()
@@ -172,6 +203,7 @@ export default function TeamProfile() {
     const isLeader = !team.dissolved_at && user?.id === team.leader_id
     const canChangeLeader = !team.dissolved_at && (isLeader || user?.role === 'site_admin' || user?.role === 'root')
     const members = team.members ?? []
+    const currentDraft = introductionDraft?.teamID === team.id ? introductionDraft : null
 
     return (
         <div className="max-w-6xl mx-auto space-y-8 p-4 lg:p-8">
@@ -207,7 +239,7 @@ export default function TeamProfile() {
                                 <div className="flex flex-col sm:flex-row items-center gap-3">
                                     <h1 className="text-3xl sm:text-4xl font-black tracking-tight">{team.name}</h1>
                                     {team.dissolved_at && <span className="glass-soft px-3 py-1 text-sm font-semibold">已解散</span>}
-                                    {isLeader && (
+                                    {isLeader && !team.profile_locked_until && (
                                         <button
                                             onClick={() => setIsEditing(true)}
                                             className="px-2 py-1 glass-soft rounded text-xs font-bold transition flex items-center gap-1 mt-2 sm:mt-0"
@@ -256,6 +288,37 @@ export default function TeamProfile() {
                     ) : (
                         <button type="button" onClick={() => setActivationOpen(true)} className="btn-primary mb-8">重新激活队伍</button>
                     ))}
+
+                    {team.profile_locked_until && (
+                        <p className="mb-6 text-sm text-gray-600">
+                            参赛资料锁定至 {new Date(team.profile_locked_until).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai' })}（北京时间）。
+                        </p>
+                    )}
+
+                    <section className="mb-8 space-y-4">
+                        <div className="flex items-center justify-between gap-3">
+                            <h2 className="font-bold text-gray-900">队伍介绍</h2>
+                            {team.can_edit_introduction && !currentDraft && (
+                                <button type="button" className="btn-secondary" disabled={isProcessing} onClick={() => {
+                                    setIntroductionDraft({ teamID: team.id, revision: team.introduction_revision, text: team.introduction })
+                                }}>编辑介绍</button>
+                            )}
+                        </div>
+                        {team.can_edit_introduction && currentDraft ? (
+                            <form onSubmit={handleUpdateIntroduction} className="space-y-3">
+                                <label className="block text-sm">
+                                    队伍介绍（Markdown）
+                                    <textarea rows={6} className="glass-input mt-1 w-full" value={currentDraft.text} onChange={event => setIntroductionDraft({ ...currentDraft, text: event.target.value })} />
+                                </label>
+                                <div className="flex gap-2">
+                                    <button type="submit" className="btn-primary" disabled={isProcessing || currentDraft.text === team.introduction}>保存</button>
+                                    <button type="button" className="btn-secondary" disabled={isProcessing} onClick={() => setIntroductionDraft(null)}>取消</button>
+                                </div>
+                            </form>
+                        ) : (
+                            <ProblemMarkdown source={team.introduction ?? ''} emptyText="暂无队伍介绍" skipHtml />
+                        )}
+                    </section>
 
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
                         <div className="md:col-span-2">

@@ -194,6 +194,9 @@ CREATE TABLE teams (
     leader_id    CHAR(36)     NULL,
     creator_id   CHAR(36)     NULL,
     last_dissolved_leader_id CHAR(36) NULL,
+    introduction TEXT NOT NULL DEFAULT ('oh!flag!!'),
+    introduction_revision INT UNSIGNED NOT NULL DEFAULT 1,
+    leader_introduction_edit_date DATE NULL,
 
     score        INT          NOT NULL DEFAULT 0,
     solved_count INT          NOT NULL DEFAULT 0,

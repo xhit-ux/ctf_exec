@@ -167,7 +167,8 @@ func TestTeamCreationEligibility(t *testing.T) {
 			exec(ddl)
 		}
 		exec(`ALTER TABLE teams DROP COLUMN creator_id, DROP COLUMN last_dissolved_leader_id,
-			DROP COLUMN invite_member_joined, MODIFY invite_code VARCHAR(32) NOT NULL`)
+			DROP COLUMN invite_member_joined, DROP COLUMN introduction, DROP COLUMN introduction_revision,
+			DROP COLUMN leader_introduction_edit_date, MODIFY invite_code VARCHAR(32) NOT NULL`)
 		exec("INSERT INTO site_settings SELECT * FROM ctf_exec.site_settings")
 		legacy, teamRosterUser, individual, historicalCaptain := uuid.NewString(), uuid.NewString(), uuid.NewString(), uuid.NewString()
 		for _, user := range []string{legacy, teamRosterUser, individual, historicalCaptain} {
@@ -217,10 +218,18 @@ func TestTeamCreationEligibility(t *testing.T) {
 		reactivationMigration, err := os.ReadFile("../../../db/migrations/20261213_31_03_team_reactivation.sql")
 		must(err)
 		files["20261213_31_03_team_reactivation.sql"] = &fstest.MapFile{Data: reactivationMigration}
+		introductionMigration, err := os.ReadFile("../../../db/migrations/20261213_31_04_team_introduction.sql")
+		must(err)
+		files["20261213_31_04_team_introduction.sql"] = &fstest.MapFile{Data: introductionMigration}
 		for range 2 {
 			must(migrationdb.ApplyMigrations(t.Context(), oldDB, files))
 		}
 		oldTeams := NewTeamRepository(oldDB)
+		archive, err := oldTeams.GetTeamByID(dissolvedID)
+		must(err)
+		if archive.Introduction != models.DefaultTeamIntroduction || archive.IntroductionRevision != 1 {
+			t.Fatal("旧队伍未迁移默认介绍和初始修订号")
+		}
 		var periods int
 		must(oldDB.QueryRow(`SELECT COUNT(*) FROM team_membership_history h
 			JOIN team_members tm ON tm.team_id = h.team_id AND tm.user_id = h.user_id

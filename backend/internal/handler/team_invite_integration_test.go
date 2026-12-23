@@ -89,6 +89,7 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 	api.DELETE("/leave", handler.LeaveTeamGin)
 	api.DELETE("/dissolve", handler.DissolveTeamGin)
 	api.POST("/:id/reactivate", handler.ReactivateTeamGin)
+	api.PUT("/:id/introduction", handler.UpdateTeamIntroductionGin)
 	router.GET("/api/teams/public", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions), handler.GetTeamPublicGin)
 	userHandler := NewUserHandler(users, nil, cache, sessions)
 	router.GET("/api/users/profile/:username", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions), userHandler.GetProfileGin)
@@ -283,4 +284,112 @@ func TestTeamInviteManagementAPI(t *testing.T) {
 	}
 	request(http.MethodPost, "/join", memberToken, joinBody(beforeDissolving.InviteCode), http.StatusBadRequest)
 	request(http.MethodPost, "/join", memberToken, joinBody(activated.InviteCode), http.StatusOK)
+
+	t.Run("队伍介绍", func(t *testing.T) {
+		introPath := "/" + created.ID + "/introduction"
+		publicPath := "/public?id=" + created.ID
+		body := func(body string, revision int) string {
+			encoded, err := json.Marshal(map[string]any{"introduction": body, "revision": revision})
+			must(err)
+			return string(encoded)
+		}
+		exec := func(query string, args ...any) {
+			t.Helper()
+			_, err := db.Exec(query, args...)
+			must(err)
+		}
+		initial := readTeam(request(http.MethodGet, publicPath, winnerToken, "", http.StatusOK))
+		if initial.Introduction != "oh!flag!!" || initial.IntroductionRevision != 1 || !initial.CanEditIntroduction {
+			t.Fatal("队伍默认介绍或首日编辑权限不正确")
+		}
+		ordinary := readTeam(request(http.MethodGet, publicPath, memberToken, "", http.StatusOK))
+		if ordinary.CanEditIntroduction {
+			t.Fatal("普通成员可编辑队伍介绍")
+		}
+		request(http.MethodPut, introPath, memberToken, body("普通成员", 1), http.StatusForbidden)
+		request(http.MethodPut, introPath, winnerToken, `{"revision":1}`, http.StatusBadRequest)
+		request(http.MethodPut, introPath, winnerToken, body(initial.Introduction, 1), http.StatusNoContent)
+
+		updates := make(chan int, 2)
+		for _, text := range []string{"# 第一项介绍", "# 第二项介绍"} {
+			go func() { updates <- request(http.MethodPut, introPath, winnerToken, body(text, 1), 0).Code }()
+		}
+		first, second := <-updates, <-updates
+		if !((first == http.StatusNoContent && second == http.StatusConflict) ||
+			(first == http.StatusConflict && second == http.StatusNoContent)) {
+			t.Fatalf("同日并发保存返回 %d 和 %d", first, second)
+		}
+		afterLeader := readTeam(request(http.MethodGet, publicPath, winnerToken, "", http.StatusOK))
+		if afterLeader.IntroductionRevision != 2 || afterLeader.CanEditIntroduction {
+			t.Fatal("成功保存后未更新修订号或队长仍有当日额度")
+		}
+		request(http.MethodPut, introPath, winnerToken, body("超过当日额度", 2), http.StatusConflict)
+
+		rootCreated, err := users.EnsureRootUser(uuid.NewString())
+		must(err)
+		var rootID, rootName string
+		must(db.QueryRow("SELECT id, username FROM users WHERE role = 'root'").Scan(&rootID, &rootName))
+		if rootCreated {
+			t.Cleanup(func() {
+				if _, err := db.Exec("DELETE FROM users WHERE id = ?", rootID); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		rootToken, claims, err := utils.GenerateAccessToken(rootID, rootName, models.RoleRoot)
+		must(err)
+		must(sessions.CreateSession(t.Context(), claims))
+		request(http.MethodPut, introPath, adminToken, body("站点管理员修改", 2), http.StatusNoContent)
+		request(http.MethodPut, introPath, rootToken, body("Root 修改", 3), http.StatusNoContent)
+		request(http.MethodPut, leaderPath, winnerToken, leaderBody(memberID), http.StatusOK)
+		sameDay := readTeam(request(http.MethodGet, publicPath, memberToken, "", http.StatusOK))
+		if sameDay.IntroductionRevision != 4 || sameDay.CanEditIntroduction {
+			t.Fatal("站点级编辑或队长交接改变了队伍当天的额度")
+		}
+		request(http.MethodPut, introPath, memberToken, body("交接后的同日保存", 4), http.StatusConflict)
+		exec("UPDATE teams SET leader_introduction_edit_date = DATE_SUB(leader_introduction_edit_date, INTERVAL 1 DAY) WHERE id = ?", created.ID)
+		if next := readTeam(request(http.MethodGet, publicPath, memberToken, "", http.StatusOK)); !next.CanEditIntroduction {
+			t.Fatal("旧日期的额度限制影响到今天")
+		}
+		request(http.MethodPut, introPath, memberToken, body("下一个自然日", 4), http.StatusNoContent)
+
+		contest := uuid.NewString()
+		exec(`INSERT INTO contests (id, title, start_time, end_time)
+			VALUES (?, '队伍资料锁测试', UTC_TIMESTAMP() - INTERVAL 2 HOUR, UTC_TIMESTAMP() - INTERVAL 29 MINUTE)`, contest)
+		t.Cleanup(func() {
+			if _, err := db.Exec("DELETE FROM contests WHERE id = ?", contest); err != nil {
+				t.Error(err)
+			}
+		})
+		exec("INSERT INTO contest_participants (id, contest_id, team_id) VALUES (?, ?, ?)", uuid.NewString(), contest, created.ID)
+		locked := readTeam(request(http.MethodGet, publicPath, adminToken, "", http.StatusOK))
+		if locked.ProfileLockedUntil == nil || locked.CanEditIntroduction {
+			t.Fatal("赛后 29 分钟未返回解锁时间或仍可编辑")
+		}
+		lockResult := request(http.MethodPut, introPath, memberToken, body("锁定中", 5), http.StatusConflict)
+		if !strings.Contains(lockResult.Body.String(), "参赛资料已锁定") {
+			t.Fatal("队长保存未通过统一资料锁检查")
+		}
+		request(http.MethodDelete, "/dissolve", memberToken, "", http.StatusOK)
+		request(http.MethodPut, introPath, rootToken, body("解散后的锁期", 5), http.StatusConflict)
+		exec("UPDATE contests SET end_time = UTC_TIMESTAMP() - INTERVAL 30 MINUTE WHERE id = ?", contest)
+		afterUnlock := readTeam(request(http.MethodGet, publicPath, adminToken, "", http.StatusOK))
+		if afterUnlock.ProfileLockedUntil != nil || !afterUnlock.CanEditIntroduction || afterUnlock.DissolvedAt == nil {
+			t.Fatal("期满后站点管理员无法编辑解散队伍")
+		}
+		request(http.MethodPut, introPath, memberToken, body("解散后的队长编辑", 5), http.StatusForbidden)
+		request(http.MethodPut, introPath, adminToken, body("解散队伍当前介绍", 5), http.StatusNoContent)
+		archive := request(http.MethodGet, publicPath, "", "", http.StatusOK)
+		public := readTeam(archive)
+		if public.Introduction != "解散队伍当前介绍" || public.IntroductionRevision != 6 ||
+			public.InviteCode != "" || strings.Contains(archive.Body.String(), "下一个自然日") {
+			t.Fatal("公开档案未按最新修订读取介绍，或暴露旧正文、邀请码")
+		}
+		var notes, bodies int
+		must(db.QueryRow(`SELECT COUNT(*), COUNT(details) FROM user_activity_logs
+			WHERE action_type = 'team_introduction_update' AND target_id = ?`, created.ID).Scan(&notes, &bodies))
+		if notes != 5 || bodies != 0 {
+			t.Fatalf("介绍审计有 %d 条记录、%d 条含正文详情", notes, bodies)
+		}
+	})
 }

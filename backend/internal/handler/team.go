@@ -246,8 +246,21 @@ func (h *TeamHandler) GetTeamPublicGin(c *gin.Context) {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
-	if viewerID := viewerUserID(c); viewerID != "" && team.DissolvedAt != nil {
-		team.CanReactivate, err = h.teamRepo.CanReactivateTeam(teamID, viewerID)
+	if claims, authErr := middleware.GetClaims(c); authErr == nil {
+		if team.DissolvedAt != nil {
+			team.CanReactivate, err = h.teamRepo.CanReactivateTeam(teamID, claims.UserID)
+			if err != nil {
+				writeError(c, err, http.StatusInternalServerError)
+				return
+			}
+		}
+		siteAdmin := authz.CanAccessRole(claims.Role, models.RoleSiteAdmin, models.RoleRoot)
+		if siteAdmin || team.DissolvedAt == nil && claims.UserID == team.LeaderID {
+			team.ProfileLockedUntil, err = h.teamRepo.ProfileLockedUntil(teamID)
+			if err == nil && team.ProfileLockedUntil == nil {
+				team.CanEditIntroduction, err = h.teamRepo.CanEditTeamIntroduction(teamID, claims.UserID, siteAdmin)
+			}
+		}
 		if err != nil {
 			writeError(c, err, http.StatusInternalServerError)
 			return
@@ -255,6 +268,24 @@ func (h *TeamHandler) GetTeamPublicGin(c *gin.Context) {
 	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, team)
+}
+
+func (h *TeamHandler) UpdateTeamIntroductionGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req models.UpdateTeamIntroductionRequest
+	if err := c.ShouldBindJSON(&req); err != nil || len(*req.Introduction) > 65535 {
+		writeBadRequest(c, "请提交有效的队伍介绍和修订号")
+		return
+	}
+	siteAdmin := authz.CanAccessRole(claims.Role, models.RoleSiteAdmin, models.RoleRoot)
+	if err := h.teamRepo.UpdateTeamIntroduction(c.Param("id"), claims.UserID, realClientIP(c), *req.Introduction, req.Revision, siteAdmin); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.Status(http.StatusNoContent)
 }
 
 func (h *TeamHandler) ReactivateTeamGin(c *gin.Context) {

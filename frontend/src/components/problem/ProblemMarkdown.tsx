@@ -1,7 +1,7 @@
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
-export default function ProblemMarkdown({ source, emptyText }: { source: string; emptyText: string }) {
+export default function ProblemMarkdown({ source, emptyText, skipHtml = false }: { source: string; emptyText: string; skipHtml?: boolean }) {
   if (!source.trim()) return <p className="text-gray-500">{emptyText}</p>
 
   return (
@@ -13,7 +13,7 @@ export default function ProblemMarkdown({ source, emptyText }: { source: string;
       [&_pre]:bg-gray-100 [&_pre]:p-3 [&_pre_code]:p-0
       [&_table]:block [&_table]:overflow-x-auto [&_td]:border [&_td]:px-2 [&_td]:py-1
       [&_th]:border [&_th]:bg-gray-100 [&_th]:px-2 [&_th]:py-1 [&_ul]:list-disc [&_ul]:pl-6">
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{source}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml={skipHtml}>{source}</ReactMarkdown>
     </div>
   )
 }
