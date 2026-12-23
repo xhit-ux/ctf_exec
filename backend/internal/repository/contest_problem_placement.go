@@ -15,7 +15,7 @@ type platformProblemBinding struct {
 	title, status, problemType                string
 	platformScore                             int
 	sourceID, scope, placedContest, versionID sql.NullString
-	contentLocked                             bool
+	contentLocked, hasFlag                    bool
 }
 
 func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, problemID string, req *models.ContestChallengeBindRequest) error {
@@ -60,10 +60,11 @@ func (r *ContestRepository) BindPlatformProblem(ctx context.Context, contestID, 
 func lockPlatformProblemForBinding(ctx context.Context, tx *sql.Tx, problemID string) (platformProblemBinding, error) {
 	var problem platformProblemBinding
 	err := tx.QueryRowContext(ctx, `SELECT p.title, p.status, p.type, p.platform_score, p.source_problem_id,
-		placement.scope, placement.contest_id, placement.problem_version_id, COALESCE(placement.content_locked, FALSE)
+		placement.scope, placement.contest_id, placement.problem_version_id, COALESCE(placement.content_locked, FALSE),
+		EXISTS(SELECT 1 FROM problem_flags flag WHERE flag.problem_id=p.id)
 		FROM problems p LEFT JOIN problem_placements placement ON placement.problem_id=p.id WHERE p.id=? FOR UPDATE`, problemID).Scan(
 		&problem.title, &problem.status, &problem.problemType, &problem.platformScore, &problem.sourceID,
-		&problem.scope, &problem.placedContest, &problem.versionID, &problem.contentLocked)
+		&problem.scope, &problem.placedContest, &problem.versionID, &problem.contentLocked, &problem.hasFlag)
 	if errors.Is(err, sql.ErrNoRows) {
 		return problem, apperr.New(apperr.ErrNotFound, "题目不存在")
 	}
@@ -94,7 +95,7 @@ func checkExistingPlatformProblemBinding(ctx context.Context, tx *sql.Tx, contes
 }
 
 func validatePlatformProblemBinding(ctx context.Context, tx *sql.Tx, problemID string, problem platformProblemBinding, startAt, endAt sql.NullTime) error {
-	if problem.status != "ready" || problem.sourceID.Valid {
+	if problem.status != "ready" || problem.sourceID.Valid || !problem.hasFlag {
 		return apperr.New(apperr.ErrConflict, "只能选择已发布且可用的平台题目")
 	}
 	now, err := contestPublicationClock(ctx, tx)
@@ -124,11 +125,8 @@ func validatePlatformProblemBinding(ctx context.Context, tx *sql.Tx, problemID s
 func savePlatformProblemBinding(ctx context.Context, tx *sql.Tx, contestID, problemID string, problem platformProblemBinding, scoring models.ContestChallenge) error {
 	versionID := problem.versionID.String
 	if !problem.contentLocked {
-		id := uuid.NewString()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO problem_versions
-			(id, problem_id, revision, title_at_publication, platform_score_at_publication, problem_status_at_publication)
-			SELECT ?, ?, COALESCE(MAX(revision), 0) + 1, ?, ?, ? FROM problem_versions WHERE problem_id=?`,
-			id, problemID, problem.title, problem.platformScore, problem.status, problemID); err != nil {
+		id, err := preserveProblemVersion(ctx, tx, problemID)
+		if err != nil {
 			return err
 		}
 		versionID = id

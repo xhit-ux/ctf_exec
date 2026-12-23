@@ -739,6 +739,7 @@ CREATE TABLE problem_versions (
     platform_score_at_publication INT NOT NULL,
     problem_status_at_publication VARCHAR(16) NOT NULL,
     content_state VARCHAR(16) NOT NULL DEFAULT 'reference',
+    content_snapshot JSON NULL,
     created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     UNIQUE KEY uniq_problem_version_revision (problem_id, revision),
     UNIQUE KEY uniq_problem_version_identity (problem_id, id),

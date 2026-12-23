@@ -169,6 +169,7 @@ func TestContestVisibility(t *testing.T) {
 	problemRoutes.GET("/:id/attachment", problemHandler.GetProblemAttachmentDownloadGin)
 	adminProblems := router.Group("/api/admin/problems", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireSiteAdminOrRoot())
 	adminProblems.PATCH("/:id/basic", problemHandler.SaveProblemBasicGin)
+	adminProblems.PATCH("/:id/visibility", problemHandler.ToggleProblemVisibilityGin)
 	adminProblems.POST("/:id/publish", problemHandler.PublishProblemGin)
 	adminProblems.POST("/:id/attachment", problemHandler.SaveProblemAttachmentGin)
 	adminProblems.DELETE("/:id", problemHandler.DeleteProblemGin)
@@ -227,12 +228,20 @@ func TestContestVisibility(t *testing.T) {
 		}
 		reused, oldDraft := uuid.NewString(), uuid.NewString()
 		title := "reuse-" + reused
-		exec(`INSERT INTO problems (id, title, category, difficulty, status, platform_score) VALUES (?, ?, 'misc', 'easy', 'ready', 110)`, reused, title)
+		exec(`INSERT INTO problems (id, title, description, category, difficulty, status, platform_score)
+			VALUES (?, ?, '冻结的题面', 'misc', 'easy', 'ready', 110)`, reused, title)
 		exec(`INSERT INTO problems (id, title, category, difficulty, source_problem_id) VALUES (?, '编辑草稿', 'misc', 'easy', ?)`, oldDraft, reused)
+		exec(`INSERT INTO problem_flags (problem_id, flag_type, flag_rule, flag_pattern) VALUES (?, 'static', 'contains', 'fixture-flag')`, reused)
+		exec(`INSERT INTO problem_hints (id, problem_id, content, cost) VALUES (?, ?, '冻结的提示', 10)`, uuid.NewString(), reused)
+		exec(`INSERT INTO problem_tags (problem_id, tag) VALUES (?, 'misc')`, reused)
+		exec(`INSERT INTO problem_prerequisites (problem_id, prerequisite_id) VALUES (?, ?)`, reused, prerequisiteID)
+		_, err := problems.ReplaceProblemAttachment(reused, fileName, "local", fileName, int64(len(file)), fmt.Sprintf("%x", sha256.Sum256(file)))
+		must(err)
 		platformPath := "/problems/" + reused
 		bindBody := fmt.Sprintf(`{"challenge_id":%q,"contest_score":250}`, reused)
 		bindPath := func(contest string) string { return "/admin/contests/" + contest + "/challenges" }
 		request(http.MethodPost, bindPath(left), observerToken, http.StatusForbidden, bindBody)
+		request(http.MethodPatch, "/admin/problems/"+oldDraft+"/visibility", adminToken, http.StatusNotFound, `{"status":"ready"}`)
 		request(http.MethodGet, platformPath, "", http.StatusOK)
 		type bindResult struct {
 			contest  string
@@ -267,12 +276,23 @@ func TestContestVisibility(t *testing.T) {
 		if version == "" || snapshotTitle != title || savedScore != 110 || archivedScore != 110 || contestScore != 250 {
 			t.Fatalf("选题版本或分值不符：%s，%s，%d，%d，%d", version, snapshotTitle, savedScore, archivedScore, contestScore)
 		}
+		var snapshotState, snapshotBody, snapshotHint, snapshotFlag, snapshotAttachment, snapshotPrerequisite string
+		must(db.QueryRow(`SELECT content_state, content_snapshot->>'$.description', content_snapshot->>'$.hints[0].content',
+			content_snapshot->>'$.flag.pattern', content_snapshot->>'$.attachments[0].file_name', content_snapshot->>'$.prerequisites[0]'
+			FROM problem_versions WHERE id=?`, version).Scan(&snapshotState, &snapshotBody, &snapshotHint, &snapshotFlag, &snapshotAttachment, &snapshotPrerequisite))
+		if snapshotState != "preserved" || snapshotBody != "冻结的题面" || snapshotHint != "冻结的提示" ||
+			snapshotFlag != "fixture-flag" || snapshotAttachment != fileName || snapshotPrerequisite != prerequisiteID {
+			t.Fatal("发布版本没有完整保存赛题与素材引用")
+		}
 		request(http.MethodGet, platformPath, "", http.StatusNotFound)
 		catalog := request(http.MethodGet, "/problems?page=1&page_size=10&q="+title, "", http.StatusOK)
 		if strings.Contains(catalog.Body.String(), reused) {
 			t.Fatal("平台题目列表仍显示已转入赛事的题目")
 		}
-		request(http.MethodGet, platformPath+"?contest_id="+winner.contest, adminToken, http.StatusOK)
+		preview := request(http.MethodGet, platformPath+"?contest_id="+winner.contest, adminToken, http.StatusOK)
+		if strings.Contains(preview.Body.String(), "fixture-flag") || strings.Contains(preview.Body.String(), "content_snapshot") {
+			t.Fatal("赛题预览返回了版本快照或内部判题依据")
+		}
 		request(http.MethodGet, platformPath+"?contest_id="+loser.contest, adminToken, http.StatusNotFound)
 		adminPath := "/admin/problems/" + reused
 		basicEdit := `{"title":"修改标题","category":"misc","type":"static","difficulty":"easy","platform_score":120,"deploy_mode":"shared"}`
@@ -280,6 +300,7 @@ func TestContestVisibility(t *testing.T) {
 		request(http.MethodPost, adminPath+"/attachment", adminToken, http.StatusConflict)
 		request(http.MethodPost, "/admin/problems/"+oldDraft+"/publish", adminToken, http.StatusConflict)
 		request(http.MethodDelete, adminPath, adminToken, http.StatusConflict)
+		request(http.MethodDelete, "/admin/problems/"+prerequisiteID, adminToken, http.StatusConflict)
 		request(http.MethodDelete, "/admin/contests/"+winner.contest, adminToken, http.StatusConflict)
 		request(http.MethodDelete, bindPath(winner.contest)+"/"+reused, adminToken, http.StatusOK)
 		request(http.MethodGet, platformPath, "", http.StatusOK)

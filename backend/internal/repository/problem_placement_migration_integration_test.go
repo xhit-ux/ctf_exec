@@ -146,3 +146,48 @@ func TestProblemPlacementMigrationPreservesLegacyAssociations(t *testing.T) {
 		}
 	}
 }
+
+func TestProblemVersionPreservesContainerConfig(t *testing.T) {
+	dsn := os.Getenv("CTF_TEST_MYSQL")
+	if dsn == "" {
+		t.Fatal("请为独立测试数据库配置 CTF_TEST_MYSQL")
+	}
+	database, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = database.Close() }()
+	tx, err := database.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	problemID := uuid.NewString()
+	if _, err := tx.ExecContext(t.Context(), `INSERT INTO problems (id, title, category, type, difficulty, status)
+		VALUES (?, '容器题版本', 'web', 'container_web', 'easy', 'ready')`, problemID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(t.Context(), `INSERT INTO problem_containers
+		(problem_id, image_name, image_tag, challenge_port, sidecar_image, sidecar_port, env)
+		VALUES (?, 'registry.example.invalid/ctf/version', 'contest-test', 8080, 'registry.example.invalid/ctf/sidecar:tag', 9000,
+			JSON_OBJECT('TEST_MODE', 'snapshot'))`, problemID); err != nil {
+		t.Fatal(err)
+	}
+	versionID, err := preserveProblemVersion(t.Context(), tx, problemID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var image, tag, sidecar, mode string
+	var port, sidecarPort int
+	if err := tx.QueryRowContext(t.Context(), `SELECT
+		content_snapshot->>'$.container.image_name', content_snapshot->>'$.container.image_tag',
+		content_snapshot->>'$.container.sidecar_image', content_snapshot->>'$.container.env.TEST_MODE',
+		content_snapshot->>'$.container.challenge_port', content_snapshot->>'$.container.sidecar_port'
+		FROM problem_versions WHERE id=?`, versionID).Scan(&image, &tag, &sidecar, &mode, &port, &sidecarPort); err != nil {
+		t.Fatal(err)
+	}
+	if image != "registry.example.invalid/ctf/version" || tag != "contest-test" || sidecar != "registry.example.invalid/ctf/sidecar:tag" ||
+		mode != "snapshot" || port != 8080 || sidecarPort != 9000 {
+		t.Fatal("归档版本中的运行配置与绑定时的配置不一致")
+	}
+}
