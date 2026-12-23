@@ -99,9 +99,13 @@ func (h *ContestHandler) GetContestDetailGin(c *gin.Context) {
 		writeForbidden(c, "无权访问该私有赛事")
 		return
 	}
-	if _, err := h.repo.EnsureContestRound(c.Request.Context(), contest.ID); err != nil {
+	round, err := h.repo.EnsureContestRound(c.Request.Context(), contest.ID)
+	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
+	}
+	if round != nil {
+		contest.RoundID, contest.ScheduleVersion = round.ID, round.ScheduleVersion
 	}
 	serverTime, err := h.repo.GetServerTime()
 	if err != nil {

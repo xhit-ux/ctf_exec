@@ -1,0 +1,253 @@
+//go:build integration
+
+package handler
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ctf_exec/backend/internal/authsession"
+	"github.com/ctf_exec/backend/internal/config"
+	"github.com/ctf_exec/backend/internal/middleware"
+	"github.com/ctf_exec/backend/internal/models"
+	"github.com/ctf_exec/backend/internal/repository"
+	"github.com/ctf_exec/backend/internal/service"
+	"github.com/ctf_exec/backend/internal/utils"
+	"github.com/gin-gonic/gin"
+	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
+	"github.com/redis/go-redis/v9"
+)
+
+func TestContestAdmissionAndReceipts(t *testing.T) {
+	cfg, err := mysql.ParseDSN(os.Getenv("CTF_TEST_MYSQL"))
+	if err != nil || cfg.DBName != "ctf_exec" || cfg.Net != "tcp" || !cfg.ParseTime || os.Getenv("CTF_TEST_REDIS") == "" {
+		t.Fatal("需要独立 MySQL 和 Redis 测试服务")
+	}
+	host, _, err := net.SplitHostPort(cfg.Addr)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		t.Fatal("测试数据库必须绑定本机回环地址")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	shared, err := sql.Open("mysql", cfg.FormatDSN())
+	must(err)
+	defer shared.Close()
+	schema := "contest_admission_" + uuid.NewString()[:8]
+	_, err = shared.Exec("CREATE DATABASE " + schema + " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
+	must(err)
+	defer func() {
+		_, err := shared.Exec("DROP DATABASE " + schema)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	cfg.DBName = schema
+	database, err := sql.Open("mysql", cfg.FormatDSN())
+	must(err)
+	defer database.Close()
+	database.SetMaxOpenConns(1)
+	_, err = database.Exec("SET FOREIGN_KEY_CHECKS=0")
+	must(err)
+	rows, err := shared.Query("SHOW TABLES")
+	must(err)
+	var tables []string
+	for rows.Next() {
+		var table string
+		must(rows.Scan(&table))
+		tables = append(tables, table)
+	}
+	must(rows.Err())
+	must(rows.Close())
+	for _, table := range tables {
+		var name, ddl string
+		must(shared.QueryRow("SHOW CREATE TABLE `"+table+"`").Scan(&name, &ddl))
+		_, err = database.Exec(ddl)
+		must(err)
+	}
+	_, err = database.Exec("SET FOREIGN_KEY_CHECKS=1")
+	must(err)
+	database.SetMaxOpenConns(10)
+	exec := func(query string, args ...any) {
+		t.Helper()
+		_, err := database.ExecContext(t.Context(), query, args...)
+		must(err)
+	}
+	exec("INSERT INTO site_settings(config_key,config_value) SELECT config_key,config_value FROM ctf_exec.site_settings")
+	exec("INSERT INTO contest_rule_history SELECT * FROM ctf_exec.contest_rule_history")
+	cache := redis.NewClient(&redis.Options{Addr: os.Getenv("CTF_TEST_REDIS")})
+	defer cache.Close()
+	users := repository.NewUserRepository(database)
+	sessions := authsession.NewStore(cache, database)
+	utils.InitJWTConfig(config.JWTConfig{Secret: uuid.NewString() + uuid.NewString(), AccessExpiration: time.Hour})
+	account := func() (string, string) {
+		t.Helper()
+		name := "admit_" + uuid.NewString()[:8]
+		user, err := users.CreateUser(&models.RegisterRequest{Username: name, Email: name + "@example.invalid"}, "test-only", "127.0.0.1")
+		must(err)
+		token, claims, err := utils.GenerateAccessToken(user.ID, user.Username, user.Role)
+		must(err)
+		must(sessions.CreateSession(t.Context(), claims))
+		return user.ID, token
+	}
+	player, token := account()
+	_, outsiderToken := account()
+	contests := repository.NewContestRepository(database)
+	start, end := time.Now().UTC().Add(-time.Hour).Truncate(time.Second), time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	contest, err := contests.CreateContest(&models.CreateContestRequest{Title: "Admission", Visibility: "public", StartTime: &start, EndTime: &end}, player)
+	must(err)
+	participant := uuid.NewString()
+	exec("INSERT INTO contest_participants(id,contest_id,user_id,status) VALUES(?,?,?,'approved')", participant, contest.ID, player)
+	exec("INSERT INTO contest_roster_members(contest_id,user_id,participant_id) VALUES(?,?,?)", contest.ID, player, participant)
+	const answer = "FLAG{durable-admission-test}"
+	problemID, versionID := uuid.NewString(), uuid.NewString()
+	hash, err := utils.PrepareStaticFlagHash(utils.FlagRuleExact, answer)
+	must(err)
+	exec("INSERT INTO problems(id,title,category,difficulty,status) VALUES(?,'Admission','misc','easy','ready')", problemID)
+	exec("INSERT INTO problem_flags(problem_id,flag_type,flag_rule,flag_hash) VALUES(?,'static','exact',?)", problemID, hash)
+	exec(`INSERT INTO problem_versions(id,problem_id,revision,title_at_publication,platform_score_at_publication,problem_status_at_publication)
+		VALUES(?,?,1,'Admission',100,'ready')`, versionID, problemID)
+	exec(`INSERT INTO problem_placements(problem_id,problem_version_id,scope,contest_id)
+		VALUES(?,?,'contest',?)`, problemID, versionID, contest.ID)
+	exec("INSERT INTO contest_challenges(contest_id,challenge_id,contest_score) VALUES(?,?,100)", contest.ID, problemID)
+	exec(`INSERT INTO contest_challenge_archive(id,contest_id,problem_id,problem_version_id,title_at_binding,sort_order,source_type,association_status,review_required)
+		VALUES(?,?,?,?,'Admission',0,'original','active',0)`, uuid.NewString(), contest.ID, problemID, versionID)
+	round, err := contests.EnsureContestRound(t.Context(), contest.ID)
+	must(err)
+	if round == nil || round.SubmissionGraceSeconds == 0 {
+		t.Fatal("测试轮次需要非零缓冲")
+	}
+	problems := repository.NewProblemRepository(database, nil, &config.Config{}, nil, nil)
+	subs := repository.NewSubmissionRepository(database)
+	svc := service.NewSubmissionService(subs, problems, service.NewContestService(contests, nil), cache, 20, 1)
+	handler := NewSubmissionHandler(subs, problems, svc)
+	router := gin.New()
+	router.Use(middleware.GinAuthMiddlewareWithRepo(users, sessions))
+	router.POST("/api/submissions", handler.SubmitFlagGin)
+	router.GET("/api/submissions/me", handler.GetMySubmissionsGin)
+	router.GET("/api/submissions/requests/:requestID", handler.GetContestSubmissionReceiptGin)
+	call := func(method, path, token string, body any, expected int) *httptest.ResponseRecorder {
+		t.Helper()
+		encoded, err := json.Marshal(body)
+		must(err)
+		req := httptest.NewRequest(method, path, bytes.NewReader(encoded))
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(&http.Cookie{Name: "ctf_access_token", Value: token})
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, req)
+		if response.Code != expected {
+			t.Fatalf("%s %s: %d expected %d: %s", method, path, response.Code, expected, response.Body)
+		}
+		return response
+	}
+	request := models.CreateSubmissionRequest{RequestID: uuid.NewString(), RoundID: round.ID, ProblemID: problemID, ContestID: &contest.ID, Flag: answer}
+	call(http.MethodPost, "/api/submissions", token, models.CreateSubmissionRequest{ProblemID: problemID, ContestID: &contest.ID, Flag: answer}, http.StatusBadRequest)
+	var accepted models.ContestSubmissionReceipt
+	must(json.Unmarshal(call(http.MethodPost, "/api/submissions", token, request, http.StatusAccepted).Body.Bytes(), &accepted))
+	if accepted.Status != "pending" || accepted.SubmissionID == nil {
+		t.Fatalf("没有持久化待处理回执: %+v", accepted)
+	}
+	call(http.MethodPost, "/api/submissions", token, request, http.StatusAccepted)
+	changed := request
+	changed.Flag = "FLAG{changed}"
+	call(http.MethodPost, "/api/submissions", token, changed, http.StatusConflict)
+	path := "/api/submissions/requests/" + request.RequestID + "?contest_id=" + contest.ID
+	call(http.MethodGet, path, outsiderToken, nil, http.StatusNotFound)
+	exec("UPDATE contest_participants SET status='rejected' WHERE id=?", participant)
+	exec("UPDATE contest_rounds SET ends_at=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 60 SECOND) WHERE id=?", round.ID)
+	restarted := repository.NewSubmissionRepository(database)
+	processed, err := restarted.ProcessNextContestSubmission(t.Context())
+	must(err)
+	if !processed {
+		t.Fatal("重启后没有处理持久任务")
+	}
+	processed, err = restarted.ProcessNextContestSubmission(t.Context())
+	must(err)
+	if processed {
+		t.Fatal("同一任务被重复处理")
+	}
+	var completed models.ContestSubmissionReceipt
+	response := call(http.MethodGet, path, token, nil, http.StatusOK)
+	must(json.Unmarshal(response.Body.Bytes(), &completed))
+	if completed.Status != "completed" || completed.Submission == nil || !completed.Submission.IsCorrect || completed.Submission.ScoreAwarded != 100 || *completed.SubmissionID != *accepted.SubmissionID {
+		t.Fatalf("原编号没有恢复同一结果或稳定参赛主体: %+v", completed)
+	}
+	if strings.Contains(response.Body.String(), answer) || strings.Contains(response.Body.String(), "grace") {
+		t.Fatal("回执泄露答案或内部缓冲")
+	}
+	call(http.MethodPost, "/api/submissions", token, request, http.StatusOK)
+	call(http.MethodGet, "/api/submissions/me", token, nil, http.StatusOK)
+	var submissionCount, rawAnswers, eventAnswers int
+	must(database.QueryRow("SELECT COUNT(*),COUNT(flag) FROM submissions WHERE contest_id=?", contest.ID).Scan(&submissionCount, &rawAnswers))
+	must(database.QueryRow("SELECT COUNT(*) FROM contest_events WHERE contest_id=? AND CAST(event_data AS CHAR) LIKE ?", contest.ID, "%"+answer+"%").Scan(&eventAnswers))
+	if submissionCount != 1 || rawAnswers != 0 || eventAnswers != 0 {
+		t.Fatalf("重复提交或答案被持久化: count=%d answers=%d events=%d", submissionCount, rawAnswers, eventAnswers)
+	}
+	expired := request
+	expired.RequestID = uuid.NewString()
+	call(http.MethodPost, "/api/submissions", token, expired, http.StatusForbidden)
+	var refused models.ContestSubmissionReceipt
+	refusedPath := "/api/submissions/requests/" + expired.RequestID + "?contest_id=" + contest.ID
+	must(json.Unmarshal(call(http.MethodGet, refusedPath, token, nil, http.StatusOK).Body.Bytes(), &refused))
+	if refused.Decision != "rejected" || refused.SubmissionID != nil {
+		t.Fatalf("超时请求没有独立拒绝记录: %+v", refused)
+	}
+	exec("UPDATE contest_participants SET status='approved' WHERE id=?", participant)
+	graceTx, err := database.BeginTx(t.Context(), nil)
+	must(err)
+	defer graceTx.Rollback()
+	_, err = repository.NewSiteConfigRepository(database).GetContestRulesForUpdate(graceTx)
+	must(err)
+	graceRound, err := contests.CreateContestRoundTx(t.Context(), graceTx, repository.ContestRound{
+		ID: uuid.NewString(), ContestID: contest.ID, ScheduleVersion: 2, StartsAt: start,
+		EndsAt: time.Now().UTC().Add(-time.Second), SubmissionGraceSeconds: 30, SiteConfigVersion: round.SiteConfigVersion,
+	})
+	must(err)
+	must(graceTx.Commit())
+	withinGrace := request
+	withinGrace.RequestID = uuid.NewString()
+	withinGrace.Flag = "FLAG{incorrect}"
+	withinGrace.RoundID = graceRound.ID
+	call(http.MethodPost, "/api/submissions", token, withinGrace, http.StatusAccepted)
+	unknown := request
+	unknown.RequestID = uuid.NewString()
+	unknown.ProblemID = uuid.NewString()
+	unknown.RoundID = graceRound.ID
+	call(http.MethodPost, "/api/submissions", token, unknown, http.StatusForbidden)
+	var version sql.NullString
+	must(database.QueryRow("SELECT problem_version_id FROM contest_submission_requests WHERE request_key=?", unknown.RequestID).Scan(&version))
+	if version.Valid {
+		t.Fatal("无版本的拒绝请求编造了题目版本")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	workerDone := make(chan struct{})
+	go func() { svc.ProcessPendingContestSubmissions(ctx); close(workerDone) }()
+	for {
+		var done int
+		must(database.QueryRow("SELECT COUNT(*) FROM contest_pending_submissions WHERE request_key=? AND processed_at IS NOT NULL", withinGrace.RequestID).Scan(&done))
+		if done == 1 {
+			break
+		}
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			t.Fatal("持久处理器没有完成任务")
+		}
+	}
+	cancel()
+	<-workerDone
+}

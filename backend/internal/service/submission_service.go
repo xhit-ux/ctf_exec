@@ -19,6 +19,8 @@ import (
 // SubmissionService 提交服务接口
 type SubmissionService interface {
 	SubmitFlag(userID string, problemID string, flag string, contestID *string, clientIP string) (*models.Submission, error)
+	SubmitContestFlag(ctx context.Context, userID string, req *models.CreateSubmissionRequest, receivedAt time.Time, clientIP string) (*models.ContestSubmissionReceipt, error)
+	GetContestSubmissionReceipt(ctx context.Context, contestID, userID, requestID string) (*models.ContestSubmissionReceipt, error)
 	GetMySubmissions(userID string) ([]*models.Submission, error)
 }
 

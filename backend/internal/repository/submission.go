@@ -155,7 +155,11 @@ func awardContestSubmission(tx *sql.Tx, userID string, req *models.CreateSubmiss
 		(!team.Valid && (req.TeamID != nil || !user.Valid || user.String != userID)) {
 		return 0, apperr.New(apperr.ErrForbidden, "当前参赛主体已变更")
 	}
+	return awardContestSolveTx(tx, req, now, cfg, user, team)
+}
 
+func awardContestSolveTx(tx *sql.Tx, req *models.CreateSubmissionRequest, now time.Time, cfg *models.ContestChallenge, user, team sql.NullString) (int, error) {
+	contestID := *req.ContestID
 	var solved bool
 	if err := tx.QueryRow(`
 		SELECT EXISTS(SELECT 1 FROM submissions
@@ -194,7 +198,7 @@ func awardContestSubmission(tx *sql.Tx, userID string, req *models.CreateSubmiss
 func (r *SubmissionRepository) GetSubmissionsByUserID(userID string) ([]*models.Submission, error) {
 	submissions := make([]*models.Submission, 0)
 	query := `
-		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, s.flag, s.is_correct, s.score_awarded,
+		SELECT s.id, s.user_id, s.team_id, s.problem_id, s.contest_id, COALESCE(s.flag, ''), s.is_correct, s.score_awarded,
 		       s.ip_address, s.created_at, p.title
 		FROM submissions s
 		LEFT JOIN problems p ON s.problem_id = p.id

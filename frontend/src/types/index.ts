@@ -19,6 +19,7 @@ export type {
 export type Problem = ProblemView
 
 export type Submission = {
+  id?: string
   problemId: string
   problemTitle?: string
   flag: string

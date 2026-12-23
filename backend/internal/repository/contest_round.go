@@ -248,6 +248,7 @@ func (r *ContestRepository) AppendContestEventTx(ctx context.Context, tx *sql.Tx
 
 func existingContestRequest(ctx context.Context, tx *sql.Tx, request ContestSubmissionRequest) (*ContestSubmissionRequest, error) {
 	var previous ContestSubmissionRequest
+	var previousVersionID sql.NullString
 	var previousDigest []byte
 	var receivedAtRaw, checkedAtRaw string
 	err := tx.QueryRowContext(ctx, `SELECT round_id, team_id, problem_id, problem_version_id, content_digest,
@@ -256,10 +257,11 @@ func existingContestRequest(ctx context.Context, tx *sql.Tx, request ContestSubm
 		decision, reason, accepted_event_sequence, pending_task_id, submission_id
 		FROM contest_submission_requests WHERE contest_id = ? AND user_id = ? AND request_key = ? FOR UPDATE`,
 		request.ContestID, request.UserID, request.RequestKey).Scan(&previous.RoundID, &previous.TeamID,
-		&previous.ProblemID, &previous.ProblemVersionID, &previousDigest, &receivedAtRaw,
+		&previous.ProblemID, &previousVersionID, &previousDigest, &receivedAtRaw,
 		&checkedAtRaw, &previous.Decision, &previous.Reason, &previous.AcceptedEventSequence,
 		&previous.PendingTaskID, &previous.SubmissionID)
 	if err == nil {
+		previous.ProblemVersionID = previousVersionID.String
 		previous.ReceivedAt, err = parseDatabaseUTC(receivedAtRaw)
 		if err != nil {
 			return nil, err
@@ -289,7 +291,7 @@ func existingContestRequest(ctx context.Context, tx *sql.Tx, request ContestSubm
 func (request ContestSubmissionRequest) validateDecision(round ContestRound) error {
 	if request.Decision == "accepted" {
 		limit := round.EndsAt.Add(time.Duration(round.SubmissionGraceSeconds) * time.Second)
-		if request.CheckedAt.Before(round.StartsAt) || !request.CheckedAt.Before(limit) ||
+		if request.ProblemVersionID == "" || request.CheckedAt.Before(round.StartsAt) || !request.CheckedAt.Before(limit) ||
 			request.AcceptedEventSequence == nil || request.PendingTaskID == nil || request.SubmissionID == nil || request.Reason != nil {
 			return errors.New("请求不符合本轮受理窗口或缺少待判依据")
 		}
@@ -305,7 +307,7 @@ func (r *ContestRepository) RecordContestSubmissionRequestTx(ctx context.Context
 	check ContestRoundCheck, request ContestSubmissionRequest) (*ContestSubmissionRequest, error) {
 	if check.Round.ID != request.RoundID || check.Round.ContestID != request.ContestID ||
 		!sameDatabaseInstant(check.CheckedAt, request.CheckedAt) || request.UserID == "" || request.RequestKey == "" ||
-		request.ProblemID == "" || request.ProblemVersionID == "" || request.ReceivedAt.IsZero() {
+		request.ProblemID == "" || request.ReceivedAt.IsZero() {
 		return nil, errors.New("提交请求与轮次检查不一致")
 	}
 	previous, err := existingContestRequest(ctx, tx, request)
@@ -320,7 +322,7 @@ func (r *ContestRepository) RecordContestSubmissionRequestTx(ctx context.Context
 		 content_digest, received_at, checked_at, decision, reason, accepted_event_sequence,
 		 pending_task_id, submission_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		request.ContestID, request.UserID, request.RequestKey, request.RoundID, request.TeamID,
-		request.ProblemID, request.ProblemVersionID, request.ContentDigest[:],
+		request.ProblemID, nullIfEmpty(request.ProblemVersionID), request.ContentDigest[:],
 		request.ReceivedAt.UTC().Format("2006-01-02 15:04:05.999999"),
 		request.CheckedAt.UTC().Format("2006-01-02 15:04:05.999999"), request.Decision,
 		request.Reason, request.AcceptedEventSequence,
