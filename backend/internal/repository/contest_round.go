@@ -24,6 +24,7 @@ type ContestRound struct {
 type ContestRoundCheck struct {
 	Round     ContestRound
 	CheckedAt time.Time
+	Cancelled bool
 }
 
 type ContestEvent struct {
@@ -124,7 +125,8 @@ func loadContestRoundForUpdate(ctx context.Context, tx *sql.Tx, contestID, round
 
 // LockContestRoundTx 在赛事行之后锁轮次，再读取数据库时间。
 func (r *ContestRepository) LockContestRoundTx(ctx context.Context, tx *sql.Tx, contestID, roundID string) (*ContestRoundCheck, error) {
-	if err := lockContestForRound(ctx, tx, contestID); err != nil {
+	cancelled, err := lockContestStatusForRound(ctx, tx, contestID)
+	if err != nil {
 		return nil, err
 	}
 	round, err := loadContestRoundForUpdate(ctx, tx, contestID, roundID)
@@ -139,15 +141,20 @@ func (r *ContestRepository) LockContestRoundTx(ctx context.Context, tx *sql.Tx, 
 	if err != nil {
 		return nil, err
 	}
-	return &ContestRoundCheck{Round: *round, CheckedAt: checkedAt}, nil
+	return &ContestRoundCheck{Round: *round, CheckedAt: checkedAt, Cancelled: cancelled}, nil
 }
 
 func lockContestForRound(ctx context.Context, tx *sql.Tx, contestID string) error {
-	var id string
-	if err := tx.QueryRowContext(ctx, `SELECT id FROM contests WHERE id = ? FOR UPDATE`, contestID).Scan(&id); err != nil {
-		return fmt.Errorf("锁定赛事失败: %w", err)
+	_, err := lockContestStatusForRound(ctx, tx, contestID)
+	return err
+}
+
+func lockContestStatusForRound(ctx context.Context, tx *sql.Tx, contestID string) (bool, error) {
+	var cancelled bool
+	if err := tx.QueryRowContext(ctx, `SELECT cancelled_at IS NOT NULL FROM contests WHERE id=? FOR UPDATE`, contestID).Scan(&cancelled); err != nil {
+		return false, fmt.Errorf("锁定赛事失败: %w", err)
 	}
-	return nil
+	return cancelled, nil
 }
 
 func sameDatabaseInstant(a, b time.Time) bool {
@@ -290,14 +297,20 @@ func existingContestRequest(ctx context.Context, tx *sql.Tx, request ContestSubm
 
 func (request ContestSubmissionRequest) validateDecision(round ContestRound) error {
 	if request.Decision == "accepted" {
-		limit := round.EndsAt.Add(time.Duration(round.SubmissionGraceSeconds) * time.Second)
-		if request.ProblemVersionID == "" || request.CheckedAt.Before(round.StartsAt) || !request.CheckedAt.Before(limit) ||
-			request.AcceptedEventSequence == nil || request.PendingTaskID == nil || request.SubmissionID == nil || request.Reason != nil {
-			return errors.New("请求不符合本轮受理窗口或缺少待判依据")
-		}
-	} else if request.Decision != "rejected" || request.Reason == nil || *request.Reason == "" ||
+		return request.validateAcceptedDecision(round)
+	}
+	if request.Decision != "rejected" || request.Reason == nil || *request.Reason == "" ||
 		request.AcceptedEventSequence != nil || request.PendingTaskID != nil || request.SubmissionID != nil {
 		return errors.New("请求拒绝记录参数无效")
+	}
+	return nil
+}
+
+func (request ContestSubmissionRequest) validateAcceptedDecision(round ContestRound) error {
+	limit := round.EndsAt.Add(time.Duration(round.SubmissionGraceSeconds) * time.Second)
+	if request.ProblemVersionID == "" || request.CheckedAt.Before(round.StartsAt) || !request.CheckedAt.Before(limit) ||
+		request.AcceptedEventSequence == nil || request.PendingTaskID == nil || request.SubmissionID == nil || request.Reason != nil {
+		return errors.New("请求不符合本轮受理窗口或缺少待判依据")
 	}
 	return nil
 }
@@ -313,6 +326,9 @@ func (r *ContestRepository) RecordContestSubmissionRequestTx(ctx context.Context
 	previous, err := existingContestRequest(ctx, tx, request)
 	if err != nil || previous != nil {
 		return previous, err
+	}
+	if check.Cancelled && request.Decision == "accepted" {
+		return nil, errors.New("赛事已取消，不能受理新的提交")
 	}
 	if err := request.validateDecision(check.Round); err != nil {
 		return nil, err

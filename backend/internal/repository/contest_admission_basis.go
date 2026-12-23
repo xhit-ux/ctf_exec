@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -35,31 +36,74 @@ func readContestAdmissionScopeTx(ctx context.Context, tx *sql.Tx, contestID, use
 func readContestAdmissionProblemTx(ctx context.Context, tx *sql.Tx, contestID, problemID string) (*models.ProblemSubmissionMeta, string, error) {
 	meta := &models.ProblemSubmissionMeta{}
 	var versionID string
-	var hash, pattern sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT p.id, a.title_at_binding, p.platform_score, p.status, p.deploy_mode,
-		pf.flag_type, pf.flag_rule, pf.flag_hash, pf.flag_pattern, a.problem_version_id
+	var flagType, flagRule, hash, pattern sql.NullString
+	var snapshot []byte
+	err := tx.QueryRowContext(ctx, `SELECT p.id, a.title_at_binding, v.platform_score_at_publication, p.status, p.deploy_mode,
+		pf.flag_type, pf.flag_rule, pf.flag_hash, pf.flag_pattern, v.id, v.content_snapshot
 		FROM contest_challenges cc JOIN contest_challenge_archive a
 		ON a.contest_id=cc.contest_id AND a.problem_id=cc.challenge_id AND a.association_status='active'
-		JOIN problems p ON p.id=cc.challenge_id JOIN problem_flags pf ON pf.problem_id=p.id
+		JOIN problems p ON p.id=cc.challenge_id
+		JOIN problem_versions v ON v.problem_id=p.id AND v.id=a.problem_version_id
+		JOIN problem_placements placement ON placement.problem_id=p.id AND placement.scope='contest'
+			AND placement.contest_id=cc.contest_id AND placement.problem_version_id=v.id
+		LEFT JOIN problem_flags pf ON pf.problem_id=p.id
 		WHERE cc.contest_id=? AND cc.challenge_id=? FOR SHARE`, contestID, problemID).Scan(
 		&meta.ID, &meta.Title, &meta.PlatformScore, &meta.Status, &meta.DeployMode,
-		&meta.FlagType, &meta.FlagRule, &hash, &pattern, &versionID)
+		&flagType, &flagRule, &hash, &pattern, &versionID, &snapshot)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", nil
 	}
 	if err != nil {
 		return nil, "", err
 	}
+	meta.FlagType, meta.FlagRule = flagType.String, flagRule.String
 	meta.FlagHash, meta.FlagPattern = strings.TrimSpace(hash.String), strings.TrimSpace(pattern.String)
+	valid, err := applyContestProblemSnapshot(meta, snapshot)
+	if err != nil || !valid {
+		return nil, versionID, err
+	}
 	return meta, versionID, nil
 }
 
-func contestPrerequisitesSatisfiedTx(ctx context.Context, tx *sql.Tx, contestID, userID, problemID string, teamID *string) (bool, error) {
+func applyContestProblemSnapshot(meta *models.ProblemSubmissionMeta, data []byte) (bool, error) {
+	if len(data) == 0 {
+		return meta.FlagType != "" && meta.FlagRule != "", nil
+	}
+	var snapshot struct {
+		DeployMode string `json:"deploy_mode"`
+		Flag       *struct {
+			Type    string `json:"type"`
+			Rule    string `json:"rule"`
+			Hash    string `json:"hash"`
+			Pattern string `json:"pattern"`
+		} `json:"flag"`
+	}
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return false, err
+	}
+	if snapshot.Flag == nil {
+		return false, nil
+	}
+	meta.DeployMode = snapshot.DeployMode
+	meta.FlagType, meta.FlagRule = snapshot.Flag.Type, snapshot.Flag.Rule
+	meta.FlagHash, meta.FlagPattern = snapshot.Flag.Hash, snapshot.Flag.Pattern
+	return meta.FlagType != "" && meta.FlagRule != "", nil
+}
+
+func contestPrerequisitesSatisfiedTx(ctx context.Context, tx *sql.Tx, contestID, userID, problemID, versionID string, teamID *string) (bool, error) {
 	var satisfied bool
 	err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
-		SELECT 1 FROM problem_prerequisites pr WHERE pr.problem_id=? AND NOT EXISTS (
+		SELECT 1 FROM (
+			SELECT pr.prerequisite_id FROM problem_prerequisites pr JOIN problem_versions v
+				ON v.id=? AND v.problem_id=pr.problem_id
+				WHERE pr.problem_id=? AND v.content_snapshot IS NULL
+			UNION ALL
+			SELECT saved.prerequisite_id FROM problem_versions v CROSS JOIN JSON_TABLE(
+				v.content_snapshot, '$.prerequisites[*]' COLUMNS(prerequisite_id CHAR(36) PATH '$')) saved
+				WHERE v.id=? AND v.problem_id=?
+		) pr WHERE NOT EXISTS (
 			SELECT 1 FROM submissions s WHERE s.contest_id=? AND s.problem_id=pr.prerequisite_id AND s.is_correct=1
 			AND (s.team_id=? OR (s.team_id IS NULL AND ? IS NULL AND s.user_id=?))
-		))`, problemID, contestID, teamID, teamID, userID).Scan(&satisfied)
+		))`, versionID, problemID, versionID, problemID, contestID, teamID, teamID, userID).Scan(&satisfied)
 	return satisfied, err
 }

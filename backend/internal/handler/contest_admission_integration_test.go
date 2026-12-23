@@ -45,7 +45,7 @@ func TestContestAdmissionAndReceipts(t *testing.T) {
 	}
 	shared, err := sql.Open("mysql", cfg.FormatDSN())
 	must(err)
-	defer shared.Close()
+	defer func() { _ = shared.Close() }()
 	schema := "contest_admission_" + uuid.NewString()[:8]
 	_, err = shared.Exec("CREATE DATABASE " + schema + " CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci")
 	must(err)
@@ -58,7 +58,7 @@ func TestContestAdmissionAndReceipts(t *testing.T) {
 	cfg.DBName = schema
 	database, err := sql.Open("mysql", cfg.FormatDSN())
 	must(err)
-	defer database.Close()
+	defer func() { _ = database.Close() }()
 	database.SetMaxOpenConns(1)
 	_, err = database.Exec("SET FOREIGN_KEY_CHECKS=0")
 	must(err)
@@ -89,7 +89,7 @@ func TestContestAdmissionAndReceipts(t *testing.T) {
 	exec("INSERT INTO site_settings(config_key,config_value) SELECT config_key,config_value FROM ctf_exec.site_settings")
 	exec("INSERT INTO contest_rule_history SELECT * FROM ctf_exec.contest_rule_history")
 	cache := redis.NewClient(&redis.Options{Addr: os.Getenv("CTF_TEST_REDIS")})
-	defer cache.Close()
+	defer func() { _ = cache.Close() }()
 	users := repository.NewUserRepository(database)
 	sessions := authsession.NewStore(cache, database)
 	utils.InitJWTConfig(config.JWTConfig{Secret: uuid.NewString() + uuid.NewString(), AccessExpiration: time.Hour})
@@ -208,7 +208,7 @@ func TestContestAdmissionAndReceipts(t *testing.T) {
 	exec("UPDATE contest_participants SET status='approved' WHERE id=?", participant)
 	graceTx, err := database.BeginTx(t.Context(), nil)
 	must(err)
-	defer graceTx.Rollback()
+	defer func() { _ = graceTx.Rollback() }()
 	_, err = repository.NewSiteConfigRepository(database).GetContestRulesForUpdate(graceTx)
 	must(err)
 	graceRound, err := contests.CreateContestRoundTx(t.Context(), graceTx, repository.ContestRound{
@@ -250,4 +250,155 @@ func TestContestAdmissionAndReceipts(t *testing.T) {
 	}
 	cancel()
 	<-workerDone
+
+	newRoundTx, err := database.BeginTx(t.Context(), nil)
+	must(err)
+	defer func() { _ = newRoundTx.Rollback() }()
+	_, err = repository.NewSiteConfigRepository(database).GetContestRulesForUpdate(newRoundTx)
+	must(err)
+	freshRound, err := contests.CreateContestRoundTx(t.Context(), newRoundTx, repository.ContestRound{
+		ID: uuid.NewString(), ContestID: contest.ID, ScheduleVersion: 3, StartsAt: start,
+		EndsAt: time.Now().UTC().Add(time.Hour), SubmissionGraceSeconds: 30, SiteConfigVersion: round.SiteConfigVersion,
+	})
+	must(err)
+	must(newRoundTx.Commit())
+	boundProblem, legacyVersion := addContestAdmissionProblem(t, database, contest.ID, hash)
+	legacyRequest := request
+	legacyRequest.RequestID, legacyRequest.RoundID, legacyRequest.ProblemID = uuid.NewString(), freshRound.ID, boundProblem
+	call(http.MethodPost, "/api/submissions", token, legacyRequest, http.StatusAccepted)
+	var legacyCorrect bool
+	must(database.QueryRow("SELECT is_correct FROM contest_pending_submissions WHERE request_key=?", legacyRequest.RequestID).Scan(&legacyCorrect))
+	if !legacyCorrect {
+		t.Fatal("无内容快照的有效旧版本没有沿用原判定")
+	}
+	snapshotVersion := uuid.NewString()
+	snapshot, err := json.Marshal(map[string]any{
+		"deploy_mode": "per_user", "prerequisites": []string{},
+		"flag": map[string]any{"type": "static", "rule": "exact", "hash": hash, "pattern": nil},
+	})
+	must(err)
+	exec(`INSERT INTO problem_versions(id,problem_id,revision,title_at_publication,platform_score_at_publication,
+		problem_status_at_publication,content_state,content_snapshot) VALUES(?,?,2,'Bound snapshot',100,'ready','preserved',?)`, snapshotVersion, boundProblem, snapshot)
+	exec("UPDATE contest_challenge_archive SET problem_version_id=? WHERE contest_id=? AND problem_id=?", snapshotVersion, contest.ID, boundProblem)
+	exec("UPDATE problem_placements SET problem_version_id=? WHERE problem_id=?", snapshotVersion, boundProblem)
+	liveAnswer := "FLAG{current-content-must-not-override-bound-version}"
+	liveHash, err := utils.PrepareStaticFlagHash(utils.FlagRuleExact, liveAnswer)
+	must(err)
+	exec("UPDATE problem_flags SET flag_hash=? WHERE problem_id=?", liveHash, boundProblem)
+	unsolvedPrerequisite := uuid.NewString()
+	exec("INSERT INTO problems(id,title,category,difficulty) VALUES(?,'Unsolved prerequisite','misc','easy')", unsolvedPrerequisite)
+	exec("INSERT INTO problem_prerequisites(problem_id,prerequisite_id) VALUES(?,?)", boundProblem, unsolvedPrerequisite)
+	snapshotRequest := legacyRequest
+	snapshotRequest.RequestID = uuid.NewString()
+	call(http.MethodPost, "/api/submissions", token, snapshotRequest, http.StatusAccepted)
+	var snapshotCorrect bool
+	var acceptedVersion string
+	must(database.QueryRow(`SELECT t.is_correct,r.problem_version_id FROM contest_pending_submissions t
+		JOIN contest_submission_requests r ON r.pending_task_id=t.id WHERE r.request_key=?`, snapshotRequest.RequestID).Scan(&snapshotCorrect, &acceptedVersion))
+	if !snapshotCorrect || acceptedVersion != snapshotVersion {
+		t.Fatal("判定没有沿用本场绑定版本的答案及前置关系")
+	}
+	liveRequest := snapshotRequest
+	liveRequest.RequestID, liveRequest.Flag = uuid.NewString(), liveAnswer
+	call(http.MethodPost, "/api/submissions", token, liveRequest, http.StatusAccepted)
+	var liveCorrect bool
+	must(database.QueryRow("SELECT is_correct FROM contest_pending_submissions WHERE request_key=?", liveRequest.RequestID).Scan(&liveCorrect))
+	if liveCorrect {
+		t.Fatal("判定借用了当前题目版本的答案")
+	}
+	otherContest, err := contests.CreateContest(&models.CreateContestRequest{Title: "Other placement", Visibility: "public"}, player)
+	must(err)
+	exec("UPDATE problem_placements SET contest_id=? WHERE problem_id=?", otherContest.ID, boundProblem)
+	foreignRequest := snapshotRequest
+	foreignRequest.RequestID = uuid.NewString()
+	call(http.MethodPost, "/api/submissions", token, foreignRequest, http.StatusForbidden)
+	exec("UPDATE problem_placements SET contest_id=?,problem_version_id=? WHERE problem_id=?", contest.ID, legacyVersion, boundProblem)
+	mismatchedRequest := snapshotRequest
+	mismatchedRequest.RequestID = uuid.NewString()
+	call(http.MethodPost, "/api/submissions", token, mismatchedRequest, http.StatusForbidden)
+	exec("UPDATE problem_placements SET problem_version_id=? WHERE problem_id=?", snapshotVersion, boundProblem)
+	exec(`UPDATE contest_challenge_archive SET source_type='legacy',association_status='legacy',problem_version_id=NULL,title_at_binding=NULL
+		WHERE contest_id=? AND problem_id=?`, contest.ID, boundProblem)
+	missingVersionRequest := snapshotRequest
+	missingVersionRequest.RequestID = uuid.NewString()
+	call(http.MethodPost, "/api/submissions", token, missingVersionRequest, http.StatusForbidden)
+	exec(`UPDATE contest_challenge_archive SET source_type='original',association_status='active',problem_version_id=?,title_at_binding='Bound snapshot'
+		WHERE contest_id=? AND problem_id=?`, snapshotVersion, contest.ID, boundProblem)
+
+	tieProblem, _ := addContestAdmissionProblem(t, database, contest.ID, hash)
+	firstTie, secondTie := request, request
+	firstTie.RequestID, firstTie.RoundID, firstTie.ProblemID = uuid.NewString(), freshRound.ID, tieProblem
+	secondTie.RequestID, secondTie.RoundID, secondTie.ProblemID = uuid.NewString(), freshRound.ID, tieProblem
+	call(http.MethodPost, "/api/submissions", token, firstTie, http.StatusAccepted)
+	call(http.MethodPost, "/api/submissions", token, secondTie, http.StatusAccepted)
+	tieAt := time.Now().UTC().Truncate(time.Second).Format("2006-01-02 15:04:05.000000")
+	for i, item := range []models.CreateSubmissionRequest{firstTie, secondTie} {
+		taskID := []string{"00000000-0000-0000-0000-000000000002", "00000000-0000-0000-0000-000000000001"}[i]
+		exec("UPDATE contest_pending_submissions SET id=? WHERE request_key=?", taskID, item.RequestID)
+		exec("UPDATE contest_submission_requests SET checked_at=?,pending_task_id=? WHERE request_key=?", tieAt, taskID, item.RequestID)
+	}
+	for range 20 {
+		processed, err := subs.ProcessNextContestSubmission(t.Context())
+		must(err)
+		if !processed {
+			break
+		}
+	}
+	firstReceipt, err := subs.GetContestSubmissionReceipt(t.Context(), contest.ID, player, firstTie.RequestID)
+	must(err)
+	secondReceipt, err := subs.GetContestSubmissionReceipt(t.Context(), contest.ID, player, secondTie.RequestID)
+	must(err)
+	if firstReceipt.Submission == nil || secondReceipt.Submission == nil || firstReceipt.Submission.ScoreAwarded != 100 || secondReceipt.Submission.ScoreAwarded != 0 {
+		t.Fatal("同微秒受理没有按受理事件顺序判定首解")
+	}
+
+	cancelProblem, _ := addContestAdmissionProblem(t, database, contest.ID, hash)
+	cancelRequest := request
+	cancelRequest.RequestID, cancelRequest.RoundID, cancelRequest.ProblemID = uuid.NewString(), freshRound.ID, cancelProblem
+	call(http.MethodPost, "/api/submissions", token, cancelRequest, http.StatusAccepted)
+	var scoreBefore int
+	must(database.QueryRow("SELECT score FROM contest_scores WHERE contest_id=? AND user_id=?", contest.ID, player).Scan(&scoreBefore))
+	exec("INSERT INTO contest_admins(id,contest_id,user_id,role) VALUES(?,?,?,'admin')", uuid.NewString(), contest.ID, player)
+	must(contests.CancelContest(t.Context(), contest.ID, player, "127.0.0.1", "Admission cancellation regression"))
+	call(http.MethodPost, "/api/submissions", token, cancelRequest, http.StatusAccepted)
+	newAfterCancel := cancelRequest
+	newAfterCancel.RequestID = uuid.NewString()
+	call(http.MethodPost, "/api/submissions", token, newAfterCancel, http.StatusForbidden)
+	processed, err = subs.ProcessNextContestSubmission(t.Context())
+	must(err)
+	if !processed {
+		t.Fatal("取消后没有保留已受理提交的终态")
+	}
+	cancelReceipt, err := subs.GetContestSubmissionReceipt(t.Context(), contest.ID, player, cancelRequest.RequestID)
+	must(err)
+	if cancelReceipt.Status != "cancelled" || cancelReceipt.Submission != nil || cancelReceipt.Reason == nil {
+		t.Fatalf("取消后的原受理回执不正确: %+v", cancelReceipt)
+	}
+	var scoreAfter, cancelledSolves int
+	must(database.QueryRow("SELECT score FROM contest_scores WHERE contest_id=? AND user_id=?", contest.ID, player).Scan(&scoreAfter))
+	must(database.QueryRow("SELECT COUNT(*) FROM submissions WHERE contest_id=? AND problem_id=?", contest.ID, cancelProblem).Scan(&cancelledSolves))
+	if scoreAfter != scoreBefore || cancelledSolves != 0 {
+		t.Fatal("取消后新增了赛事分数或正式解题记录")
+	}
+	call(http.MethodPost, "/api/submissions", token, request, http.StatusOK)
+}
+
+func addContestAdmissionProblem(t *testing.T, database *sql.DB, contestID, hash string) (string, string) {
+	t.Helper()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := database.ExecContext(t.Context(), query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	problemID, versionID := uuid.NewString(), uuid.NewString()
+	exec("INSERT INTO problems(id,title,category,difficulty,status) VALUES(?,'Admission binding','misc','easy','ready')", problemID)
+	exec("INSERT INTO problem_flags(problem_id,flag_type,flag_rule,flag_hash) VALUES(?,'static','exact',?)", problemID, hash)
+	exec(`INSERT INTO problem_versions(id,problem_id,revision,title_at_publication,platform_score_at_publication,problem_status_at_publication)
+		VALUES(?,?,1,'Admission binding',100,'ready')`, versionID, problemID)
+	exec("INSERT INTO problem_placements(problem_id,problem_version_id,scope,contest_id) VALUES(?,?,'contest',?)", problemID, versionID, contestID)
+	exec("INSERT INTO contest_challenges(contest_id,challenge_id,contest_score) VALUES(?,?,100)", contestID, problemID)
+	exec(`INSERT INTO contest_challenge_archive(id,contest_id,problem_id,problem_version_id,title_at_binding,sort_order,source_type,association_status,review_required)
+		VALUES(?,?,?,?,'Admission binding',0,'original','active',0)`, uuid.NewString(), contestID, problemID, versionID)
+	return problemID, versionID
 }

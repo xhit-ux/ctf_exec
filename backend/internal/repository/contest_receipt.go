@@ -13,20 +13,21 @@ import (
 func (r *SubmissionRepository) GetContestSubmissionReceipt(ctx context.Context, contestID, userID, requestID string) (*models.ContestSubmissionReceipt, error) {
 	receipt := &models.ContestSubmissionReceipt{RequestID: requestID}
 	var processed sql.NullTime
-	var submissionID, teamID, title sql.NullString
+	var submissionID, teamID, title, eventType sql.NullString
 	var correct sql.NullBool
 	var score sql.NullInt64
 	var createdAt sql.NullTime
 	var problemID string
 	err := r.db.QueryRowContext(ctx, `SELECT r.round_id, r.decision, r.reason, r.submission_id,
 		t.processed_at, r.problem_id, r.team_id, t.problem_title,
-		s.is_correct, s.score_awarded, s.created_at
+		s.is_correct, s.score_awarded, s.created_at, e.event_type
 		FROM contest_submission_requests r
 		LEFT JOIN contest_pending_submissions t ON t.id=r.pending_task_id
 		LEFT JOIN submissions s ON s.id=r.submission_id
+		LEFT JOIN contest_events e ON e.contest_id=r.contest_id AND e.event_sequence=t.completed_event_sequence
 		WHERE r.contest_id=? AND r.user_id=? AND r.request_key=?`, contestID, userID, requestID).Scan(
 		&receipt.RoundID, &receipt.Decision, &receipt.Reason, &submissionID, &processed, &problemID,
-		&teamID, &title, &correct, &score, &createdAt)
+		&teamID, &title, &correct, &score, &createdAt, &eventType)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, apperr.New(apperr.ErrNotFound, "未查到该提交请求")
 	}
@@ -39,6 +40,12 @@ func (r *SubmissionRepository) GetContestSubmissionReceipt(ctx context.Context, 
 	}
 	if receipt.Decision == "accepted" {
 		receipt.Status = "pending"
+		if processed.Valid && eventType.String == "submission_cancelled" {
+			receipt.Status = "cancelled"
+			reason := "赛事已取消，本次已受理提交不计分"
+			receipt.Reason = &reason
+			return receipt, nil
+		}
 		if processed.Valid && correct.Valid && createdAt.Valid {
 			receipt.Status = "completed"
 			receipt.Submission = &models.Submission{

@@ -47,7 +47,7 @@ func (r *SubmissionRepository) AdmitContestSubmission(ctx context.Context, input
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	contests := NewContestRepository(r.db)
 	check, err := contests.LockContestRoundTx(ctx, tx, input.ContestID, input.RoundID)
 	if err != nil {
@@ -95,6 +95,10 @@ func (r *SubmissionRepository) recordContestAdmissionTx(ctx context.Context, tx 
 	}
 	reason := "赛事未开始或已停止受理新的提交"
 	request.Reason = &reason
+	if check.Cancelled {
+		reason = "赛事已取消，不能受理新的提交"
+		return r.recordOutsideContestWindowTx(ctx, tx, check, request)
+	}
 	limit := check.Round.EndsAt.Add(time.Duration(check.Round.SubmissionGraceSeconds) * time.Second)
 	if check.CheckedAt.Before(check.Round.StartsAt) || !check.CheckedAt.Before(limit) {
 		return r.recordOutsideContestWindowTx(ctx, tx, check, request)
@@ -162,7 +166,7 @@ func contestAdmissionBasisTx(ctx context.Context, tx *sql.Tx, input ContestAdmis
 	if meta.FlagType == "dynamic" {
 		return meta, scope, contestAdmissionRejection{versionID: versionID, reason: "未找到本轮赛事范围内的有效实例依据"}, nil
 	}
-	satisfied, err := contestPrerequisitesSatisfiedTx(ctx, tx, input.ContestID, input.UserID, input.ProblemID, scope.TeamID)
+	satisfied, err := contestPrerequisitesSatisfiedTx(ctx, tx, input.ContestID, input.UserID, input.ProblemID, versionID, scope.TeamID)
 	if err != nil || !satisfied {
 		return meta, scope, contestAdmissionRejection{versionID: versionID, reason: "前置题目尚未全部解出"}, err
 	}

@@ -37,7 +37,7 @@ func (r *ContestRepository) CloseDueContestRounds(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var rounds []struct{ contestID, roundID string }
 	for rows.Next() {
 		var round struct{ contestID, roundID string }
@@ -62,7 +62,7 @@ func (r *ContestRepository) closeContestRound(ctx context.Context, contestID, ro
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	check, err := r.LockContestRoundTx(ctx, tx, contestID, roundID)
 	if err != nil {
 		return err

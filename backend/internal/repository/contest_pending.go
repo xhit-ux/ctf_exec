@@ -32,7 +32,7 @@ func (r *SubmissionRepository) ProcessNextContestSubmission(ctx context.Context)
 	var id, contestID, roundID string
 	err := r.db.QueryRowContext(ctx, `SELECT t.id,r.contest_id,r.round_id FROM contest_pending_submissions t
 		JOIN contest_submission_requests r ON r.pending_task_id=t.id WHERE t.processed_at IS NULL
-		ORDER BY r.checked_at,t.id LIMIT 1`).Scan(&id, &contestID, &roundID)
+		ORDER BY r.checked_at,r.contest_id,r.accepted_event_sequence LIMIT 1`).Scan(&id, &contestID, &roundID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -43,7 +43,7 @@ func (r *SubmissionRepository) ProcessNextContestSubmission(ctx context.Context)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	contests := NewContestRepository(r.db)
 	check, err := contests.LockContestRoundTx(ctx, tx, contestID, roundID)
 	if err != nil {
@@ -85,6 +85,11 @@ func readPendingContestSubmissionTx(ctx context.Context, tx *sql.Tx, id string) 
 }
 
 func (r *SubmissionRepository) completeContestSubmissionTx(ctx context.Context, tx *sql.Tx, check ContestRoundCheck, p *pendingContestSubmission) error {
+	if check.Cancelled {
+		return r.finishContestSubmissionTx(ctx, tx, check, p, "submission_cancelled", map[string]any{
+			"submission_id": p.submissionID, "contest_cancelled": true,
+		})
+	}
 	req := &models.CreateSubmissionRequest{ContestID: &p.contestID, ProblemID: p.problemID, IsCorrect: p.correct}
 	user := sql.NullString{String: p.userID, Valid: !p.teamID.Valid}
 	if p.teamID.Valid {
@@ -104,13 +109,18 @@ func (r *SubmissionRepository) completeContestSubmissionTx(ctx context.Context, 
 	if err != nil {
 		return err
 	}
-	data, err := json.Marshal(map[string]any{"submission_id": p.submissionID, "is_correct": p.correct, "score_awarded": awarded})
+	eventData := map[string]any{"submission_id": p.submissionID, "is_correct": p.correct, "score_awarded": awarded}
+	return r.finishContestSubmissionTx(ctx, tx, check, p, "submission_judged", eventData)
+}
+
+func (r *SubmissionRepository) finishContestSubmissionTx(ctx context.Context, tx *sql.Tx, check ContestRoundCheck, p *pendingContestSubmission, eventType string, eventData map[string]any) error {
+	data, err := json.Marshal(eventData)
 	if err != nil {
 		return err
 	}
 	sequence, err := NewContestRepository(r.db).AppendContestEventTx(ctx, tx, ContestEvent{
 		ContestID: p.contestID, EventKey: "submission-judged:" + p.submissionID, RoundID: &p.roundID,
-		EventType: "submission_judged", Visibility: "participant", EventAt: check.CheckedAt, Data: data,
+		EventType: eventType, Visibility: "participant", EventAt: check.CheckedAt, Data: data,
 	})
 	if err != nil {
 		return err

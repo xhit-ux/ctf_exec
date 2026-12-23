@@ -52,7 +52,7 @@ type SubmissionBody = {
 
 type ContestReceipt = {
   request_id: string
-  status: 'pending' | 'completed' | 'rejected'
+  status: 'pending' | 'completed' | 'rejected' | 'cancelled'
   reason?: string
   submission?: { id: string; problem_id: string; is_correct: boolean; created_at: string }
 }
@@ -260,7 +260,8 @@ export default function ProblemDetail() {
   const [submitting, setSubmitting] = useState(false)
   const [awaitingSubmission, setAwaitingSubmission] = useState(false)
   const requestStorageKey = user?.id && contestID ? `contest-request:${user.id}:${contestID}:${problemID}` : null
-  const [contestRequest, setContestRequest] = useState<{ key: string; id: string; status: 'pending' | 'unknown' } | null>(null)
+  const [contestRequest, setContestRequest] = useState<{ key: string; id: string; status: 'pending' | 'unknown'; notFound?: boolean } | null>(null)
+  const [unconfirmedRequestIDs, setUnconfirmedRequestIDs] = useState<string[]>([])
   const [sentContestRequest, setSentContestRequest] = useState<{ key: string; body: SubmissionBody } | null>(null)
 
   useEffect(() => {
@@ -268,6 +269,8 @@ export default function ProblemDetail() {
     setAwaitingSubmission(false)
     setSentContestRequest(null)
     const requestID = requestStorageKey ? window.sessionStorage.getItem(requestStorageKey) : null
+    const unconfirmed = requestStorageKey ? window.sessionStorage.getItem(`${requestStorageKey}:unconfirmed`) : null
+    setUnconfirmedRequestIDs(unconfirmed ? JSON.parse(unconfirmed) : [])
     setContestRequest(requestStorageKey && requestID ? { key: requestStorageKey, id: requestID, status: 'pending' } : null)
   }, [problemID, contestID, user?.id, requestStorageKey])
 
@@ -281,8 +284,8 @@ export default function ProblemDetail() {
     window.sessionStorage.removeItem(requestStorageKey)
     setSentContestRequest(null)
     setContestRequest(null)
-    if (receipt.status === 'rejected') {
-      setMsg(`提交未受理：${receipt.reason || '请查看提交记录。'}`)
+    if (receipt.status === 'rejected' || receipt.status === 'cancelled') {
+      setMsg(receipt.status === 'cancelled' ? receipt.reason || '赛事已取消，本次已受理提交不计分。' : `提交未受理：${receipt.reason || '请查看提交记录。'}`)
       return
     }
     const result = receipt.submission
@@ -302,12 +305,20 @@ export default function ProblemDetail() {
       reading = true
       try {
         const response = await apiFetch(apiUrl(`/api/submissions/requests/${encodeURIComponent(contestRequest.id)}?${new URLSearchParams({ contest_id: contestID })}`))
+        if (response.status === 404) {
+          const message = await readSafeErrorMessage(response, '未查到该提交请求')
+          if (active) {
+            setContestRequest({ ...contestRequest, status: 'unknown', notFound: true })
+            setMsg(message)
+          }
+          return
+        }
         if (!response.ok) throw new Error(await readSafeErrorMessage(response, '回执查询失败'))
         const receipt: ContestReceipt = await response.json()
         if (active) applyContestReceipt(receipt)
       } catch (error) {
         if (active) {
-          setContestRequest({ ...contestRequest, status: 'unknown' })
+          setContestRequest({ ...contestRequest, status: 'unknown', notFound: false })
           setMsg(fromUnknownError(error, '提交结果未确认，请查询原请求。'))
         }
       } finally {
@@ -560,6 +571,7 @@ export default function ProblemDetail() {
       <p>请求编号：{contestRequest.id}</p>
       {contestRequest.status === 'pending' ? <p>正在查询已发送的提交</p> : <button className="text-blue-700 underline" onClick={() => setContestRequest({ ...contestRequest, status: 'pending' })}>查询提交结果</button>}
     </>}
+    {unconfirmedRequestIDs.length > 0 && <p>未查到记录的请求编号：{unconfirmedRequestIDs.join('，')}</p>}
     {msg && <p>{msg}</p>}
   </div>
 
@@ -571,6 +583,17 @@ export default function ProblemDetail() {
   const contestEnded = contestSeconds === 0
   const currentRequest = contestRequest?.key === requestStorageKey ? contestRequest : null
   const waitingForContest = awaitingSubmission || currentRequest?.status === 'pending'
+  const canEndMissingQuery = Boolean(currentRequest?.notFound && sentContestRequest?.key !== requestStorageKey && activeDeadline && remainingContestSeconds(activeDeadline) !== 0)
+
+  const endMissingQuery = () => {
+    if (!canEndMissingQuery || !currentRequest || !requestStorageKey || !activeDeadline || remainingContestSeconds(activeDeadline) === 0) return
+    const retained = [...unconfirmedRequestIDs, currentRequest.id]
+    window.sessionStorage.setItem(`${requestStorageKey}:unconfirmed`, JSON.stringify(retained))
+    window.sessionStorage.removeItem(requestStorageKey)
+    setUnconfirmedRequestIDs(retained)
+    setContestRequest(null)
+    setMsg('已结束此次查询并保留原请求编号，可继续作答。')
+  }
 
   const sendSubmission = async (body: SubmissionBody) => {
     const context = submissionContext.current
@@ -848,9 +871,11 @@ export default function ProblemDetail() {
                   <p>请在比赛倒计时结束前提交。倒计时结束后，页面不再接受新作答；已发送的请求可继续等待结果。遇到网络异常或回执丢失，以服务端受理记录为准。</p>
                   {contestEnded && waitingForContest && <p>比赛已结束，正在处理已发送的提交</p>}
                   {currentRequest && <p>请求编号：{currentRequest.id}</p>}
+                  {unconfirmedRequestIDs.length > 0 && <p>未查到记录的请求编号：{unconfirmedRequestIDs.join('，')}</p>}
                   {currentRequest?.status === 'unknown' && <div className="flex gap-3">
                     <button disabled={submitting} className="text-blue-700 underline disabled:opacity-60" onClick={() => setContestRequest({ ...currentRequest, status: 'pending' })}>查询提交结果</button>
                     {sentContestRequest?.key === requestStorageKey && <button disabled={submitting} className="text-blue-700 underline disabled:opacity-60" onClick={() => { if (sentContestRequest?.key === requestStorageKey) void sendSubmission(sentContestRequest.body) }}>重试原提交</button>}
+                    {canEndMissingQuery && <button disabled={submitting} className="text-blue-700 underline disabled:opacity-60" onClick={endMissingQuery}>结束此次查询，继续作答</button>}
                   </div>}
                   {deadlineError && <p role="alert">{deadlineError}</p>}
                 </div>
