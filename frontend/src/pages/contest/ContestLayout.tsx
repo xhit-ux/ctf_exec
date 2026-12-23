@@ -90,10 +90,11 @@ export default function ContestLayout() {
   const isParticipant = contest?.is_participant === true
   const adminRole = contest?.admin_role ?? null
   const isAdmin = adminRole !== null
-  const canEditAdminModules = adminRole === 'admin'
+  const canEditAdminModules = adminRole === 'admin' && !contest?.cancelled_at
 
   const contestStatus = useMemo(() => {
     if (!contest) return 'unknown'
+    if (contest.cancelled_at) return 'cancelled'
     const now = Date.now()
     const start = contest.start_time ? new Date(contest.start_time).getTime() : 0
     const end = contest.end_time ? new Date(contest.end_time).getTime() : Number.MAX_SAFE_INTEGER
@@ -102,7 +103,7 @@ export default function ContestLayout() {
     return 'running'
   }, [contest])
 
-  const statusText = contestStatus === 'running' ? '进行中' : contestStatus === 'upcoming' ? '未开始' : contestStatus === 'ended' ? '已结束' : '-'
+  const statusText = { running: '进行中', upcoming: '未开始', ended: '已结束', cancelled: '已取消', unknown: '-' }[contestStatus]
 
   if (loading) {
     return <div className="p-10 text-center text-gray-500">赛事页面加载中...</div>
@@ -152,6 +153,12 @@ export default function ContestLayout() {
               </div>
               <span className="inline-flex w-fit rounded-full border border-amber-200 bg-amber-50 px-3 py-1 text-sm text-amber-800">{statusText}</span>
             </div>
+            {contest.cancelled_at && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                <div>赛事已于 {formatTime(contest.cancelled_at)} 取消</div>
+                {contest.cancellation_reason && <p className="mt-1 whitespace-pre-wrap">{contest.cancellation_reason}</p>}
+              </div>
+            )}
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
               <div className="rounded-lg border border-gray-100 bg-gray-50 p-3 text-sm">

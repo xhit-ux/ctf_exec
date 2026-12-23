@@ -162,6 +162,7 @@ export type ApiFetchOptions = {
   accessTokenOverride?: string
   disableGlobalError?: boolean
   suppressRefreshFailedEvent?: boolean
+  disableNetworkRetry?: boolean
 }
 
 function broadcastRefreshFailed(url: string) {
@@ -197,8 +198,9 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit, opt
   const executeWithNetworkFallback = async (accessToken?: string, suppressGlobalError = false) => {
     try {
       return await execute(accessToken)
-    } catch {
+    } catch (err) {
       try {
+        if (options?.disableNetworkRetry) throw err
         return await execute(accessToken)
       } catch (err) {
         if (!options?.disableGlobalError && !suppressGlobalError) {

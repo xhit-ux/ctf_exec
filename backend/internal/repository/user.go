@@ -191,7 +191,13 @@ func (r *UserRepository) CreateUser(req *models.RegisterRequest, passwordHash, r
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 
-	_, err := r.db.Exec(
+	tx, err := r.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("开启用户注册事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	_, err = tx.Exec(
 		query,
 		userID,
 		req.Username,
@@ -224,6 +230,12 @@ func (r *UserRepository) CreateUser(req *models.RegisterRequest, passwordHash, r
 		}
 		return nil, fmt.Errorf("创建用户失败: %w", err)
 	}
+	if err := initializeTeamCreationEligibility(tx, userID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("提交用户注册事务失败: %w", err)
+	}
 
 	return &models.User{
 		ID:          userID,
@@ -242,6 +254,13 @@ func (r *UserRepository) CreateUser(req *models.RegisterRequest, passwordHash, r
 
 // EnsureRootUser 若数据库中不存在 root 角色用户，则创建默认 root 用户。
 func (r *UserRepository) EnsureRootUser(passwordHash string) (bool, error) {
+	tx, err := r.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("开启默认 root 创建事务失败: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	userID := uuid.NewString()
 	now := time.Now()
 	query := `
 		INSERT INTO users (
@@ -255,7 +274,7 @@ func (r *UserRepository) EnsureRootUser(passwordHash string) (bool, error) {
 		)
 	`
 
-	result, err := r.db.Exec(query, uuid.New().String(), passwordHash, now, now)
+	result, err := tx.Exec(query, userID, passwordHash, now, now)
 	if err != nil {
 		return false, fmt.Errorf("创建默认 root 用户失败: %w", err)
 	}
@@ -265,7 +284,24 @@ func (r *UserRepository) EnsureRootUser(passwordHash string) (bool, error) {
 		return false, fmt.Errorf("获取默认 root 创建结果失败: %w", err)
 	}
 
-	return rows > 0, nil
+	if rows == 0 {
+		return false, nil
+	}
+	if err := initializeTeamCreationEligibility(tx, userID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("提交默认 root 创建事务失败: %w", err)
+	}
+	return true, nil
+}
+
+func initializeTeamCreationEligibility(tx *sql.Tx, userID string) error {
+	if _, err := tx.Exec(`INSERT INTO team_creation_eligibility (user_id, first_membership_status, created_count_verified)
+		VALUES (?, 'available', 1)`, userID); err != nil {
+		return fmt.Errorf("初始化建队资格失败: %w", err)
+	}
+	return nil
 }
 
 // GetUserByUsername 通过用户名获取用户
@@ -633,8 +669,13 @@ func (r *UserRepository) UserExistsByEmail(email string) (bool, error) {
 
 // UpdateAvatarURL 更新用户头像 URL
 func (r *UserRepository) UpdateAvatarURL(userID, avatarURL string) error {
+	tx, err := r.beginUserProfileUpdate(userID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
 	query := `UPDATE users SET avatar_url = ?, updated_at = NOW() WHERE id = ?`
-	result, err := r.db.Exec(query, avatarURL, userID)
+	result, err := tx.Exec(query, avatarURL, userID)
 	if err != nil {
 		return fmt.Errorf("更新头像失败: %w", err)
 	}
@@ -648,7 +689,7 @@ func (r *UserRepository) UpdateAvatarURL(userID, avatarURL string) error {
 		return apperr.New(apperr.ErrNotFound, "用户不存在")
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 func validProfileLink(value string) bool {
@@ -744,7 +785,12 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 		userID,
 	}
 
-	result, err := r.db.Exec(query, params...)
+	tx, err := r.beginUserProfileUpdate(userID)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.Exec(query, params...)
 	if err != nil {
 		return fmt.Errorf("更新用户信息失败: %w", err)
 	}
@@ -758,7 +804,7 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 		return apperr.New(apperr.ErrNotFound, "用户不存在或无权更新")
 	}
 
-	return nil
+	return tx.Commit()
 }
 
 // FollowUser 创建关注关系。

@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/models"
@@ -71,8 +72,16 @@ func TestContestRosterFreeze(t *testing.T) {
 	team, err := teams.CreateTeam(captain, uuid.NewString()[:16])
 	must(err)
 	cleanup("DELETE FROM teams WHERE id = ?", team.ID)
-	must(teams.JoinTeam(member, team.InviteCode))
-	must(teams.JoinTeam(departing, team.InviteCode))
+	currentInvite := func() string {
+		t.Helper()
+		current, err := teams.GetTeamByUserID(captain)
+		must(err)
+		return current.InviteCode
+	}
+	_, err = teams.JoinTeam(member, team.InviteCode)
+	must(err)
+	_, err = teams.JoinTeam(departing, currentInvite())
+	must(err)
 
 	contest := uuid.NewString()
 	exec(`INSERT INTO contests (id, title, start_time, end_time)
@@ -99,19 +108,31 @@ func TestContestRosterFreeze(t *testing.T) {
 	checkRoster(member, &team.ID)
 	expect(contests.JoinContest(contest, member, nil), apperr.ErrConflict)
 	must(contests.JoinContest(contest, individual, nil))
-	expect(teams.JoinTeam(individual, team.InviteCode), apperr.ErrConflict)
+	_, err = teams.JoinTeam(individual, currentInvite())
+	expect(err, apperr.ErrConflict)
 	_, err = teams.GetTeamByUserID(individual)
 	expect(err, apperr.ErrNotFound)
 	must(teams.LeaveTeam(departing))
 	checkRoster(departing, nil)
 	expect(teams.LeaveTeam(member), apperr.ErrConflict)
-	must(teams.JoinTeam(newcomer, team.InviteCode))
+	_, err = teams.JoinTeam(newcomer, currentInvite())
+	must(err)
 	checkRoster(newcomer, &team.ID)
 
+	rename := &models.UpdateProfileRequest{DisplayName: "赛前名称"}
+	must(users.UpdateProfile(member, rename))
 	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 1 MINUTE WHERE id = ?", contest)
-	expect(teams.JoinTeam(departing, team.InviteCode), apperr.ErrConflict)
+	rename.DisplayName = "新名称"
+	expect(users.UpdateProfile(member, rename), apperr.ErrConflict)
+	expect(users.UpdateProfile(individual, rename), apperr.ErrConflict)
+	expect(users.UpdateAvatarURL(newcomer, "/static/avatars/blocked.png"), apperr.ErrConflict)
+	expect(teams.UpdateTeam(team.ID, captain, "赛中改名"), apperr.ErrConflict)
+	must(users.UpdateProfile(departing, rename))
+	_, err = teams.JoinTeam(departing, currentInvite())
+	expect(err, apperr.ErrConflict)
 	expect(teams.LeaveTeam(member), apperr.ErrConflict)
-	expect(teams.KickMember(team.ID, member), apperr.ErrConflict)
+	expect(teams.KickMember(team.ID, captain, member), apperr.ErrConflict)
+	expect(teams.TransferTeamCaptain(team.ID, captain, member, "127.0.0.1", false), apperr.ErrConflict)
 	expect(teams.DissolveTeam(captain), apperr.ErrConflict)
 	expect(contests.LeaveContest(contest, captain, &team.ID), apperr.ErrConflict)
 	expect(contests.JoinContest(contest, departing, nil), apperr.ErrConflict)
@@ -137,17 +158,45 @@ func TestContestRosterFreeze(t *testing.T) {
 	}
 
 	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP WHERE id = ?", contest)
+	expect(teams.UpdateTeam(team.ID, captain, "赛后改名"), apperr.ErrConflict)
+	must(teams.DissolveTeam(captain))
+	expect(teams.ReactivateTeam(team.ID, captain, "激活改名"), apperr.ErrConflict)
+	must(teams.ReactivateTeam(team.ID, captain, ""))
 	must(teams.DissolveTeam(captain))
 	_, err = teams.GetTeamByUserID(member)
 	expect(err, apperr.ErrNotFound)
-	_, err = teams.GetTeamByID(team.ID)
-	expect(err, apperr.ErrNotFound)
+	archived, err := teams.GetTeamByID(team.ID)
+	must(err)
+	if archived.DissolvedAt == nil || archived.ID != team.ID || archived.InviteCode != "" {
+		t.Fatal("解散后的原队伍详情缺失，或仍显示邀请码")
+	}
 	checkRoster(member, &team.ID)
 	count, err := users.GetContestsParticipatedCount(member)
 	must(err)
 	if count != 1 {
 		t.Fatalf("解散后保留 %d 条参赛记录，期望 1 条", count)
 	}
+	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 2 HOUR, end_time = CURRENT_TIMESTAMP - INTERVAL 29 MINUTE WHERE id = ?", contest)
+	expect(users.UpdateProfile(member, rename), apperr.ErrConflict)
+	other := uuid.NewString()
+	exec("INSERT INTO contests (id, title, start_time, end_time) VALUES (?, '重叠赛事', CURRENT_TIMESTAMP + INTERVAL 1 HOUR, CURRENT_TIMESTAMP + INTERVAL 2 HOUR)", other)
+	cleanup("DELETE FROM contests WHERE id = ?", other)
+	must(contests.JoinContest(other, member, nil))
+	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 10 MINUTE WHERE id = ?", other)
+	var latestEnd time.Time
+	must(db.QueryRow("SELECT end_time FROM contests WHERE id = ?", other).Scan(&latestEnd))
+	unlock, err := users.ProfileLockedUntil(member)
+	must(err)
+	if unlock == nil || !unlock.Equal(latestEnd.Add(30*time.Minute)) {
+		t.Fatalf("多场赛事解锁时间为 %v，预期 %v", unlock, latestEnd.Add(30*time.Minute))
+	}
+	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP - INTERVAL 30 MINUTE WHERE id = ?", contest)
+	expect(users.UpdateProfile(member, rename), apperr.ErrConflict)
+	must(users.UpdateProfile(individual, rename))
+	must(users.UpdateAvatarURL(newcomer, "/static/avatars/updated.png"))
+	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 2 HOUR, end_time = CURRENT_TIMESTAMP - INTERVAL 30 MINUTE WHERE id = ?", other)
+	must(users.UpdateProfile(member, rename))
+	exec("UPDATE users SET score = 1000 WHERE id = ?", captain)
 	replacement, err := teams.CreateTeam(captain, team.Name)
 	must(err)
 	cleanup("DELETE FROM teams WHERE id = ?", replacement.ID)

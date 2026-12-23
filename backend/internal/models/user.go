@@ -141,6 +141,17 @@ type UserProfileResponse struct {
 	LastActiveAt       *time.Time                 `json:"last_active_at"`
 	OnlineStatusHidden bool                       `json:"online_status_hidden,omitempty"`
 	SubmissionActivity *ProfileSubmissionActivity `json:"submission_activity,omitempty"`
+	TeamMemberships    []UserTeamMembership       `json:"team_memberships,omitempty"`
+	ProfileLockedUntil *time.Time                 `json:"profile_locked_until,omitempty"`
+}
+
+type UserTeamMembership struct {
+	ID         string     `json:"id"`
+	TeamID     string     `json:"team_id"`
+	TeamName   string     `json:"team_name"`
+	RoleInTeam string     `json:"role_in_team"`
+	StartedAt  time.Time  `json:"started_at"`
+	EndedAt    *time.Time `json:"ended_at"`
 }
 
 type ProfileSubmissionActivity struct {

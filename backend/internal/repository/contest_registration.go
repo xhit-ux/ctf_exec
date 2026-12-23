@@ -17,7 +17,8 @@ func lockOpenContestRegistration(tx *sql.Tx, contestID string) (string, error) {
 	var closed bool
 	var visibility string
 	err := tx.QueryRow(`
-		SELECT (start_time IS NOT NULL AND start_time <= CURRENT_TIMESTAMP)
+		SELECT cancelled_at IS NOT NULL
+		    OR (start_time IS NOT NULL AND start_time <= CURRENT_TIMESTAMP)
 		    OR (end_time IS NOT NULL AND end_time <= CURRENT_TIMESTAMP),
 		    visibility
 		FROM contests WHERE id = ? FOR UPDATE

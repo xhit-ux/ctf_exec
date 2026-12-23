@@ -25,6 +25,15 @@ export interface ProfileSubmissionActivity {
   days: Record<string, number>
 }
 
+export interface ProfileTeamMembership {
+  id: string
+  team_id: string
+  team_name: string
+  role_in_team: string
+  started_at: string
+  ended_at: string | null
+}
+
 export interface UserProfile {
   id: string
   username: string
@@ -49,11 +58,13 @@ export interface UserProfile {
 
   stats: UserStats
   is_own_profile: boolean
+  profile_locked_until?: string
   is_following: boolean | null
   is_followed_by: boolean | null
   is_online: boolean
   online_status_hidden?: boolean
   submission_activity?: ProfileSubmissionActivity
+  team_memberships?: ProfileTeamMembership[]
 }
 
 export interface FollowUser {

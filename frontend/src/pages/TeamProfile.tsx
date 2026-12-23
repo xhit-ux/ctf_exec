@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react'
 import { useParams, Link, useNavigate } from 'react-router-dom'
 import { useAuth } from '../context/AuthContext'
 import ContestHistory from '../components/profile/ContestHistory'
+import TeamCaptainTransferButton from '../components/TeamCaptainTransferButton'
 import { apiUrl, staticUrl } from '../utils/api'
 import { apiFetch } from '../utils/authClient'
 import { fromUnknownError, readSafeErrorMessage } from '../utils/error'
@@ -19,12 +20,23 @@ interface TeamMember {
 interface Team {
     id: string
     name: string
-    invite_code?: string
     leader_id: string
     score: number
     solved_count: number
     created_at: string
-    members: TeamMember[]
+    dissolved_at?: string
+    can_reactivate?: boolean
+    members?: TeamMember[]
+    membership_history?: TeamMemberPeriod[]
+}
+
+interface TeamMemberPeriod {
+    id: string
+    username?: string
+    display_name: string
+    role_in_team: string
+    started_at: string
+    ended_at: string | null
 }
 
 export default function TeamProfile() {
@@ -36,6 +48,8 @@ export default function TeamProfile() {
     const [loading, setLoading] = useState(true)
     const [isEditing, setIsEditing] = useState(false)
     const [editName, setEditName] = useState('')
+    const [activationOpen, setActivationOpen] = useState(false)
+    const [activationName, setActivationName] = useState('')
     const [isProcessing, setIsProcessing] = useState(false)
     const [message, setMessage] = useState({ type: '', text: '' })
 
@@ -43,7 +57,6 @@ export default function TeamProfile() {
         setLoading(true)
         try {
             const response = await apiFetch(apiUrl(`/api/teams/public?id=${teamId}`), undefined, {
-                disableAuth: true,
                 disableRetry401: true,
             })
             if (response.ok) {
@@ -62,7 +75,30 @@ export default function TeamProfile() {
 
     useEffect(() => {
         fetchTeam()
-    }, [teamId])
+    }, [teamId, user?.id])
+
+    const handleReactivateTeam = async (event: React.FormEvent) => {
+        event.preventDefault()
+        if (!team) return
+        setIsProcessing(true)
+        setMessage({ type: '', text: '' })
+        try {
+            const response = await apiFetch(apiUrl(`/api/teams/${team.id}/reactivate`), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: activationName.trim() }),
+            })
+            if (response.ok) {
+                navigate('/team')
+            } else {
+                setMessage({ type: 'error', text: await readSafeErrorMessage(response, '重新激活队伍失败') })
+            }
+        } catch (error) {
+            setMessage({ type: 'error', text: fromUnknownError(error, '重新激活队伍失败') })
+        } finally {
+            setIsProcessing(false)
+        }
+    }
 
     const handleUpdateName = async (e: React.FormEvent) => {
         e.preventDefault()
@@ -133,7 +169,9 @@ export default function TeamProfile() {
         )
     }
 
-    const isLeader = user?.id === team.leader_id
+    const isLeader = !team.dissolved_at && user?.id === team.leader_id
+    const canChangeLeader = !team.dissolved_at && (isLeader || user?.role === 'site_admin' || user?.role === 'root')
+    const members = team.members ?? []
 
     return (
         <div className="max-w-6xl mx-auto space-y-8 p-4 lg:p-8">
@@ -168,6 +206,7 @@ export default function TeamProfile() {
                             ) : (
                                 <div className="flex flex-col sm:flex-row items-center gap-3">
                                     <h1 className="text-3xl sm:text-4xl font-black tracking-tight">{team.name}</h1>
+                                    {team.dissolved_at && <span className="glass-soft px-3 py-1 text-sm font-semibold">已解散</span>}
                                     {isLeader && (
                                         <button
                                             onClick={() => setIsEditing(true)}
@@ -182,13 +221,8 @@ export default function TeamProfile() {
                                 </div>
                             )}
                             <div className="flex flex-wrap justify-center sm:justify-start items-center gap-4 text-rose-900/80">
-                                {team.invite_code && (
-                                    <div className="glass-soft px-3 py-1 rounded-full text-xs font-bold flex items-center gap-2">
-                                        邀请码: <span className="text-rose-600 font-mono tracking-widest">{team.invite_code}</span>
-                                    </div>
-                                )}
                                 <div className="text-sm font-bold glass-soft px-3 py-1 rounded-full">
-                                    成员数: {team.members.length} / 5
+                                    成员数: {members.length} / 5
                                 </div>
                             </div>
                         </div>
@@ -210,11 +244,24 @@ export default function TeamProfile() {
                         </div>
                     )}
 
+                    {team.can_reactivate && (activationOpen ? (
+                        <form onSubmit={handleReactivateTeam} className="mb-8 flex flex-wrap items-end gap-3">
+                            <label className="text-sm">
+                                队伍名称（原名被占用时填写）
+                                <input value={activationName} onChange={event => setActivationName(event.target.value)} placeholder={team.name} className="glass-input" />
+                            </label>
+                            <button type="submit" disabled={isProcessing} className="btn-primary">确认重新激活</button>
+                            <button type="button" disabled={isProcessing} onClick={() => setActivationOpen(false)} className="btn-secondary">取消</button>
+                        </form>
+                    ) : (
+                        <button type="button" onClick={() => setActivationOpen(true)} className="btn-primary mb-8">重新激活队伍</button>
+                    ))}
+
                     <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
                         <div className="md:col-span-2">
                             <h3 className="text-xs font-black text-gray-400 uppercase tracking-widest mb-6">团队成员</h3>
                             <div className="grid grid-cols-1 gap-4">
-                                {team.members.map((member) => (
+                                {members.map((member) => (
                                     <div key={member.id} className="flex items-center gap-4 p-5 glass-soft rounded-2xl hover:border-amber-200 transition-colors group">
                                         <div className="relative">
                                             <div className="w-14 h-14 rounded-2xl overflow-hidden bg-white border border-gray-200 shadow-sm">
@@ -251,6 +298,18 @@ export default function TeamProfile() {
                                                 <p className="text-[10px] font-bold text-gray-400 uppercase">贡献积分</p>
                                             </div>
 
+                                            {canChangeLeader && member.id !== team.leader_id && (
+                                                <TeamCaptainTransferButton
+                                                    teamID={team.id}
+                                                    memberID={member.id}
+                                                    memberName={member.display_name || member.username}
+                                                    isCaptain={isLeader}
+                                                    isProcessing={isProcessing}
+                                                    setIsProcessing={setIsProcessing}
+                                                    setMessage={setMessage}
+                                                    onChanged={fetchTeam}
+                                                />
+                                            )}
                                             {isLeader && member.id !== user?.id && (
                                                 <button
                                                     onClick={() => handleKickMember(member.id, member.display_name || member.username)}
@@ -281,7 +340,7 @@ export default function TeamProfile() {
                                     <div className="flex justify-between items-center glass-soft p-3 rounded-xl">
                                         <span className="text-sm font-medium text-gray-500">人均贡献</span>
                                         <span className="text-lg font-black text-blue-600">
-                                            {(team.score / (team.members.length || 1)).toFixed(1)}
+                                            {(team.score / (members.length || 1)).toFixed(1)}
                                         </span>
                                     </div>
                                 </div>
@@ -309,11 +368,28 @@ export default function TeamProfile() {
                 </div>
             </div>
 
-            {/* 赛事与战绩 (Mock Data) */}
+            {team.membership_history && team.membership_history.length > 0 && (
+                <section className="glass-card p-6">
+                    <h2 className="mb-4 font-bold text-gray-900">成员履历</h2>
+                    <ul className="divide-y divide-gray-100">
+                        {team.membership_history.map(period => (
+                            <li key={period.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-sm">
+                                {period.username
+                                    ? <Link to={`/profile/${period.username}`} className="font-semibold text-blue-700">{period.display_name}</Link>
+                                    : <span className="font-semibold">{period.display_name}</span>}
+                                <span>{period.role_in_team === 'leader' ? '队长' : '成员'}</span>
+                                <span className="text-gray-600">
+                                    {new Date(period.started_at).toLocaleString('zh-CN')} 至 {period.ended_at ? new Date(period.ended_at).toLocaleString('zh-CN') : '现在'}
+                                </span>
+                            </li>
+                        ))}
+                    </ul>
+                </section>
+            )}
             <ContestHistory key={team.id} subject={{ teamID: team.id }} />
 
             <div className="flex justify-between items-center text-gray-400 text-sm italic px-4">
-                <p>只有队长可以修改队伍名称或移除队员。邀请码仅对本队成员可见。</p>
+                <p>{team.dissolved_at ? '解散前的成员履历和赛事记录仍可查看。' : '队长可在「我的队伍」中邀请队友。'}</p>
                 <Link to="/scoreboard" className="font-bold hover:text-amber-700 transition">← 返回排行榜</Link>
             </div>
         </div>

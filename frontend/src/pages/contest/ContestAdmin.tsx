@@ -7,15 +7,19 @@ import {
   ContestAdmin as ContestAdminRecord,
   ContestChallenge,
   ContestChallengeUpdatePayload,
+  ContestPublicationPlan,
   ContestSubmissionItem,
   addContestAdmin,
   addContestChallenge,
+  cancelContest,
   createAdminProblem,
   fetchContestAdmins,
   fetchContestChallenges,
+  fetchContestPublicationPlans,
   fetchContestSubmissions,
   removeContestAdmin,
   removeContestChallenge,
+  saveContestPublicationPlans,
   updateContest,
   updateContestChallenge,
 } from '../../utils/contestApi'
@@ -32,6 +36,16 @@ function toDatetimeLocal(input?: string | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+function publicationDatetimeLocal(input: string | null | undefined, offset: string): string {
+  if (!input) return ''
+  const offsetMs = Date.parse('2000-01-01T00:00:00Z') - Date.parse(`2000-01-01T00:00:00${offset}`)
+  return new Date(Date.parse(input) + offsetMs).toISOString().slice(0, 19)
+}
+
+function publicationTimesByProblem(plans: ContestPublicationPlan[]): Record<string, string | null> {
+  return Object.fromEntries(plans.map((plan) => [plan.problem_id, plan.public_at]))
+}
+
 export default function ContestAdmin() {
   const { user } = useAuth()
   const { contest, isAdmin, adminRole, canEditAdminModules, refreshContest } = useContestContext()
@@ -41,6 +55,8 @@ export default function ContestAdmin() {
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const [busy, setBusy] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
+  const [cancellationReason, setCancellationReason] = useState('')
 
   const [form, setForm] = useState({
     title: contest.title,
@@ -53,6 +69,9 @@ export default function ContestAdmin() {
   })
 
   const [challenges, setChallenges] = useState<ContestChallenge[]>([])
+  const [publicationTimes, setPublicationTimes] = useState<Record<string, string | null>>({})
+  const [selectedPublicationIDs, setSelectedPublicationIDs] = useState<string[]>([])
+  const [batchPublicAt, setBatchPublicAt] = useState('')
   const [admins, setAdmins] = useState<ContestAdminRecord[]>([])
   const [auditRows, setAuditRows] = useState<ContestSubmissionItem[]>([])
   const [newChallengeID, setNewChallengeID] = useState('')
@@ -86,12 +105,16 @@ export default function ContestAdmin() {
 
     const load = async () => {
       try {
-        const [challengeRows, adminRows, audit] = await Promise.all([
+        const [challengeRows, publicationRows, adminRows, audit] = await Promise.all([
           fetchContestChallenges(contest.id),
+          fetchContestPublicationPlans(contest.id),
           fetchContestAdmins(contest.id),
           fetchContestSubmissions(contest.id, { page: 1, page_size: 50 }),
         ])
         setChallenges(challengeRows)
+        setPublicationTimes(publicationTimesByProblem(publicationRows))
+        setSelectedPublicationIDs([])
+        setBatchPublicAt('')
         setAdmins(adminRows)
         setAuditRows(audit.items)
       } catch (err) {
@@ -116,6 +139,15 @@ export default function ContestAdmin() {
     setTabAccent((prev) => randomTabAccent(prev))
   }
 
+  const publicationOffset = contest.end_time?.match(/[+-]\d{2}:\d{2}$/)?.[0] ?? '+00:00'
+  const canEditPublication = canEditAdminModules && Boolean(contest.end_time) && Date.parse(contest.end_time ?? '') > Date.now()
+  const earliestPublication = publicationDatetimeLocal(contest.end_time, publicationOffset)
+  const selectedProblems = challenges.filter((item) => selectedPublicationIDs.includes(item.problem_id))
+
+  const refreshPublicationTimes = async () => {
+    setPublicationTimes(publicationTimesByProblem(await fetchContestPublicationPlans(contest.id)))
+  }
+
   const saveContestInfo = async () => {
     resetMsg()
     setBusy(true)
@@ -130,9 +162,28 @@ export default function ContestAdmin() {
         scoring_type: form.scoring_type,
       })
       await refreshContest()
+      await refreshPublicationTimes()
       setSuccess('赛事信息已更新')
     } catch (err) {
       setError(fromUnknownError(err, '更新赛事失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleCancelContest = async () => {
+    const reason = cancellationReason.trim()
+    if (!reason) return
+    resetMsg()
+    setBusy(true)
+    try {
+      await cancelContest(contest.id, reason)
+      await refreshContest()
+      setCancelling(false)
+      setCancellationReason('')
+      setSuccess('赛事已取消')
+    } catch (err) {
+      setError(fromUnknownError(err, '取消赛事失败'))
     } finally {
       setBusy(false)
     }
@@ -155,6 +206,7 @@ export default function ContestAdmin() {
         is_dynamic_score: false,
       })
       setChallenges(await fetchContestChallenges(contest.id))
+      await refreshPublicationTimes()
       setNewChallengeID('')
       setNewScoreOverride('')
       setSuccess('题目已加入赛事')
@@ -204,6 +256,7 @@ export default function ContestAdmin() {
         tags: '',
       })
       setChallenges(await fetchContestChallenges(contest.id))
+      await refreshPublicationTimes()
       setSuccess('题目已发布到当前赛事')
     } catch (err) {
       setError(fromUnknownError(err, '发布题目失败'))
@@ -218,9 +271,24 @@ export default function ContestAdmin() {
     try {
       await removeContestChallenge(contest.id, contestChallengeID)
       setChallenges(await fetchContestChallenges(contest.id))
+      await refreshPublicationTimes()
       setSuccess('题目已移除')
     } catch (err) {
       setError(fromUnknownError(err, '移除题目失败'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const savePublicationTimes = async (items: ContestPublicationPlan[]) => {
+    resetMsg()
+    setBusy(true)
+    try {
+      await saveContestPublicationPlans(contest.id, items)
+      setPublicationTimes((previous) => ({ ...previous, ...publicationTimesByProblem(items) }))
+      setSuccess('题目公开时间已保存')
+    } catch (err) {
+      setError(fromUnknownError(err, '保存赛事题目公开时间失败'))
     } finally {
       setBusy(false)
     }
@@ -348,14 +416,46 @@ export default function ContestAdmin() {
           <input type="datetime-local" value={form.start_time} onChange={(event) => setForm((prev) => ({ ...prev, start_time: event.target.value }))} className="glass-input" />
           <input type="datetime-local" value={form.end_time} onChange={(event) => setForm((prev) => ({ ...prev, end_time: event.target.value }))} className="glass-input" />
           <textarea value={form.description} onChange={(event) => setForm((prev) => ({ ...prev, description: event.target.value }))} className="md:col-span-2 glass-input min-h-[120px]" placeholder="赛事描述" />
-          <div className="md:col-span-2">
+          <div className="flex flex-wrap gap-2 md:col-span-2">
             <button type="button" disabled={!canEditAdminModules || busy} onClick={saveContestInfo} className="btn-primary disabled:opacity-50">保存赛事信息</button>
+            {canEditAdminModules && !cancelling && (
+              <button type="button" className="btn-secondary text-red-700" disabled={busy} onClick={() => setCancelling(true)}>取消赛事</button>
+            )}
           </div>
+          {canEditAdminModules && cancelling && (
+            <div className="space-y-2 rounded-lg border border-red-100 bg-red-50 p-3 md:col-span-2">
+              <label htmlFor="contest-cancellation-reason" className="block text-sm font-semibold text-red-900">取消原因</label>
+              <textarea id="contest-cancellation-reason" className="glass-input" value={cancellationReason} maxLength={500} onChange={(event) => setCancellationReason(event.target.value)} />
+              <div className="flex gap-2">
+                <button type="button" className="btn-primary" disabled={busy || !cancellationReason.trim()} onClick={handleCancelContest}>确认取消赛事</button>
+                <button type="button" className="btn-secondary" disabled={busy} onClick={() => setCancelling(false)}>返回</button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       {tab === 'challenges' && (
         <div className="space-y-4">
+          {canEditPublication && (
+            <div className="glass-soft p-4 space-y-2">
+              <label htmlFor="batch-public-at" className="text-sm font-semibold text-gray-800">批量设置平台公开时间（UTC{publicationOffset}）</label>
+              <div className="flex flex-wrap items-center gap-2">
+                <input id="batch-public-at" type="datetime-local" min={earliestPublication} step={1} value={batchPublicAt} onChange={(event) => setBatchPublicAt(event.target.value)} className="glass-input w-auto" />
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy || !batchPublicAt || selectedProblems.length === 0}
+                  onClick={() => savePublicationTimes(selectedProblems.map((item) => ({
+                    problem_id: item.problem_id,
+                    public_at: new Date(batchPublicAt + publicationOffset).toISOString(),
+                  })))}
+                >
+                  保存所选题目
+                </button>
+              </div>
+            </div>
+          )}
           <div className="glass-soft p-4 space-y-3">
             <div className="text-sm font-semibold text-amber-800">发布新题目到当前赛事</div>
             <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
@@ -380,13 +480,26 @@ export default function ContestAdmin() {
           </div>
 
           <div className="glass-table-wrap overflow-x-auto">
-            <table className="w-full min-w-[760px] text-sm">
+            <table className="w-full min-w-[900px] text-sm">
               <thead>
                 <tr className="border-b border-gray-100 text-gray-500">
-                  <th className="px-3 py-3 text-left">题目</th>
+                  <th className="px-3 py-3 text-left">
+                    {canEditPublication && (
+                      <input
+                        type="checkbox"
+                        aria-label="选择全部题目"
+                        className="mr-2"
+                        disabled={busy || challenges.length === 0}
+                        checked={challenges.length > 0 && selectedProblems.length === challenges.length}
+                        onChange={(event) => setSelectedPublicationIDs(event.target.checked ? challenges.map((item) => item.problem_id) : [])}
+                      />
+                    )}
+                    题目
+                  </th>
                   <th className="px-3 py-3 text-center">当前分</th>
                   <th className="px-3 py-3 text-center">动态衰减</th>
                   <th className="px-3 py-3 text-center">解出</th>
+                  <th className="px-3 py-3 text-left">平台公开时间（UTC{publicationOffset}）</th>
                   <th className="px-3 py-3 text-right">操作</th>
                 </tr>
               </thead>
@@ -394,7 +507,23 @@ export default function ContestAdmin() {
                 {challenges.map((item) => (
                   <tr key={item.id} className="border-b border-gray-100 last:border-b-0">
                     <td className="px-3 py-3 font-semibold text-gray-800">
-                      <div>{item.title}</div>
+                      <div className="flex items-center gap-2">
+                        {canEditPublication && (
+                          <input
+                            type="checkbox"
+                            aria-label={`选择题目 ${item.title}`}
+                            disabled={busy}
+                            checked={selectedPublicationIDs.includes(item.problem_id)}
+                            onChange={(event) => {
+                              const checked = event.target.checked
+                              setSelectedPublicationIDs((previous) => checked
+                                ? [...previous, item.problem_id]
+                                : previous.filter((id) => id !== item.problem_id))
+                            }}
+                          />
+                        )}
+                        {item.title}
+                      </div>
                       <div className="text-[11px] font-mono text-gray-400">{item.problem_id}</div>
                     </td>
                     <td className="px-3 py-3 text-center font-bold text-amber-700">
@@ -408,7 +537,33 @@ export default function ContestAdmin() {
                     <td className="px-3 py-3 text-center text-gray-600">
                       {item.solve_count ?? 0}
                     </td>
+                    <td className="px-3 py-3">
+                      <input
+                        type="datetime-local"
+                        aria-label={`${item.title} 的平台公开时间`}
+                        className="glass-input"
+                        min={earliestPublication}
+                        step={1}
+                        value={publicationDatetimeLocal(publicationTimes[item.problem_id], publicationOffset)}
+                        onChange={(event) => {
+                          const value = event.target.value
+                          setPublicationTimes((previous) => ({
+                            ...previous,
+                            [item.problem_id]: value ? new Date(value + publicationOffset).toISOString() : null,
+                          }))
+                        }}
+                        disabled={!canEditPublication || busy}
+                      />
+                    </td>
                     <td className="px-3 py-3 text-right space-x-3">
+                      <button
+                        type="button"
+                        disabled={!canEditPublication || busy || !publicationTimes[item.problem_id]}
+                        onClick={() => savePublicationTimes([{ problem_id: item.problem_id, public_at: publicationTimes[item.problem_id] }])}
+                        className="text-sm font-semibold text-amber-700 disabled:opacity-50"
+                      >
+                        保存公开时间
+                      </button>
                       <button
                         type="button"
                         disabled={!canEditAdminModules || busy}

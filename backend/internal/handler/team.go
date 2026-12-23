@@ -1,10 +1,13 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/ctf_exec/backend/internal/apperr"
+	"github.com/ctf_exec/backend/internal/authz"
 	"github.com/ctf_exec/backend/internal/middleware"
 	"github.com/ctf_exec/backend/internal/models"
 	"github.com/ctf_exec/backend/internal/repository"
@@ -67,20 +70,65 @@ func (h *TeamHandler) JoinTeamGin(c *gin.Context) {
 		return
 	}
 
-	err := h.teamService.JoinTeam(claims.UserID, req.InviteCode)
+	teamID, err := h.teamService.JoinTeam(claims.UserID, req.InviteCode)
 	if err != nil {
 		writeError(c, err, http.StatusBadRequest)
 		return
 	}
 
 	// 加入成功后，获取并返回更新后的团队信息
-	team, err := h.teamRepo.GetTeamByUserID(claims.UserID)
+	team, err := h.teamService.GetTeamPublic(teamID)
+	if errors.Is(err, apperr.ErrNotFound) {
+		c.JSON(http.StatusOK, models.Team{ID: teamID})
+		return
+	}
 	if err != nil {
 		writeInternal(c, "获取团队信息失败")
 		return
 	}
 
 	c.JSON(http.StatusOK, team)
+}
+
+func (h *TeamHandler) GetTeamCreationEligibilityGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	eligibility, err := h.teamRepo.GetTeamCreationEligibility(claims.UserID)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, eligibility)
+}
+
+func (h *TeamHandler) ReviewTeamCreationEligibilityGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var request models.ReviewTeamCreationEligibilityRequest
+	decoder := json.NewDecoder(c.Request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&request); err != nil || decoder.Decode(new(any)) != io.EOF {
+		writeBadRequest(c, "请求体格式错误")
+		return
+	}
+	if err := h.teamRepo.ReviewTeamCreationEligibility(claims.UserID, c.Param("id"), realClientIP(c), request); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "建队资格核对结果已保存"})
+}
+
+func (h *TeamHandler) GetTeamCreationEligibilityForReviewGin(c *gin.Context) {
+	eligibility, err := h.teamRepo.GetTeamCreationEligibility(c.Param("id"))
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, eligibility)
 }
 
 // GetMyTeamGin Gin 版本的获取我的队伍信息
@@ -100,7 +148,27 @@ func (h *TeamHandler) GetMyTeamGin(c *gin.Context) {
 		return
 	}
 
+	team.ProfileLockedUntil, err = h.teamRepo.ProfileLockedUntil(team.ID)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, team)
+}
+
+func (h *TeamHandler) ResetTeamInviteCodeGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	code, err := h.teamRepo.ResetTeamInviteCode(claims.UserID)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, gin.H{"invite_code": code})
 }
 
 // LeaveTeamGin Gin 版本的退出队伍
@@ -173,46 +241,56 @@ func (h *TeamHandler) GetTeamPublicGin(c *gin.Context) {
 		return
 	}
 
-	team, err := h.teamRepo.GetTeamByID(teamID)
+	team, err := h.teamService.GetTeamPublic(teamID)
 	if err != nil {
-		writeNotFound(c, "队伍不存在")
+		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
-
-	members, err := h.teamRepo.GetTeamMembers(teamID)
-	if err != nil {
-		writeInternal(c, "获取成员失败")
-		return
-	}
-
-	// 隐藏所有成员的敏感信息
-	for _, member := range members {
-		member.Email = ""
-		member.PasswordHash = ""
-		member.IsActive = false
-		member.IsVerified = false
-		member.LastLoginAt = nil
-		member.Preferences = ""
-	}
-
-	team.Members = members
-
-	// 脱敏处理：如果请求者不是成员，隐藏邀请码
-	isMember := false
-	if claims, err := middleware.GetClaims(c); err == nil {
-		for _, m := range members {
-			if m.ID == claims.UserID {
-				isMember = true
-				break
-			}
+	if viewerID := viewerUserID(c); viewerID != "" && team.DissolvedAt != nil {
+		team.CanReactivate, err = h.teamRepo.CanReactivateTeam(teamID, viewerID)
+		if err != nil {
+			writeError(c, err, http.StatusInternalServerError)
+			return
 		}
 	}
-
-	if !isMember {
-		team.InviteCode = "" // 隐藏邀请码
-	}
-
+	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, team)
+}
+
+func (h *TeamHandler) ReactivateTeamGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req models.ReactivateTeamRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBadRequest(c, "请求格式错误")
+		return
+	}
+	teamID := c.Param("id")
+	if err := h.teamService.ReactivateTeam(teamID, claims.UserID, req.Name); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"id": teamID})
+}
+
+func (h *TeamHandler) TransferTeamCaptainGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req models.TransferTeamCaptainRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBadRequest(c, "请选择新的队长")
+		return
+	}
+	siteAdmin := authz.CanAccessRole(claims.Role, models.RoleSiteAdmin, models.RoleRoot)
+	if err := h.teamRepo.TransferTeamCaptain(c.Param("id"), claims.UserID, req.UserID, realClientIP(c), siteAdmin); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "队长已更换"})
 }
 
 // UpdateTeamGin Gin 版本的更新团队信息 (仅队长)

@@ -3,20 +3,39 @@ package models
 import "time"
 
 type Team struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	InviteCode  string            `json:"invite_code,omitempty"`
-	LeaderID    string            `json:"leader_id"`
-	Score       int               `json:"score"`
-	SolvedCount int               `json:"solved_count"`
-	CreatedAt   time.Time         `json:"created_at"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-	Members     []*TeamMemberUser `json:"members,omitempty"`
+	ID                 string             `json:"id"`
+	Name               string             `json:"name"`
+	InviteCode         string             `json:"invite_code,omitempty"`
+	InviteMemberJoined bool               `json:"invite_member_joined,omitempty"`
+	LeaderID           string             `json:"leader_id"`
+	Score              int                `json:"score"`
+	SolvedCount        int                `json:"solved_count"`
+	CreatedAt          time.Time          `json:"created_at"`
+	UpdatedAt          time.Time          `json:"updated_at"`
+	DissolvedAt        *time.Time         `json:"dissolved_at,omitempty"`
+	CanReactivate      bool               `json:"can_reactivate,omitempty"`
+	Members            []*TeamMemberUser  `json:"members,omitempty"`
+	MembershipHistory  []TeamMemberPeriod `json:"membership_history,omitempty"`
+	ProfileLockedUntil *time.Time         `json:"profile_locked_until,omitempty"`
+}
+
+type TeamMemberPeriod struct {
+	ID          string     `json:"id"`
+	Username    string     `json:"username,omitempty"`
+	DisplayName string     `json:"display_name"`
+	RoleInTeam  string     `json:"role_in_team"`
+	StartedAt   time.Time  `json:"started_at"`
+	EndedAt     *time.Time `json:"ended_at"`
 }
 
 type TeamMemberUser struct {
-	User
-	RoleInTeam string `json:"role_in_team"`
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	AvatarURL   string `json:"avatar_url"`
+	Score       int    `json:"score"`
+	SolvedCount int    `json:"solved_count"`
+	RoleInTeam  string `json:"role_in_team"`
 }
 
 type TeamMember struct {
@@ -32,6 +51,30 @@ type CreateTeamRequest struct {
 
 type JoinTeamRequest struct {
 	InviteCode string `json:"invite_code"`
+}
+
+type TransferTeamCaptainRequest struct {
+	UserID string `json:"user_id" binding:"required,uuid"`
+}
+
+type ReactivateTeamRequest struct {
+	Name string `json:"name"`
+}
+
+type TeamCreationEligibility struct {
+	PlatformScore           int    `json:"platform_score"`
+	MinimumPlatformScore    int64  `json:"minimum_platform_score"`
+	RemainingCreations      *int   `json:"remaining_creations"`
+	CreatedCount            int    `json:"created_count"`
+	FirstMembership         string `json:"first_membership_status"`
+	CreationHistoryVerified bool   `json:"creation_history_verified"`
+	CanCreate               bool   `json:"can_create"`
+}
+
+type ReviewTeamCreationEligibilityRequest struct {
+	CreatedCount          *int   `json:"created_count"`
+	FirstMembershipStatus string `json:"first_membership_status"`
+	Reason                string `json:"reason"`
 }
 
 type TeamLeaderboardEntry struct {

@@ -131,7 +131,8 @@ func TestGlobalLeaderboardSnapshotThroughHTTP(t *testing.T) {
 	must(err)
 	teamC, err := teams.CreateTeam(third.ID, uuid.NewString()[:16])
 	must(err)
-	must(teams.JoinTeam(zero.ID, teamA.InviteCode))
+	_, err = teams.JoinTeam(zero.ID, teamA.InviteCode)
+	must(err)
 	teamPage := func(query string) []models.TeamLeaderboardEntry {
 		t.Helper()
 		var data struct {

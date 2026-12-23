@@ -10,15 +10,18 @@ export type Contest = {
   visibility: 'public' | 'invite_only' | 'private'
   start_time?: string | null
   end_time?: string | null
+  cancelled_at?: string | null
+  cancellation_reason?: string
   scoring_type?: string
   created_at?: string
   updated_at?: string
+  server_time?: string
   is_participant: boolean
   admin_role?: 'admin' | 'observer'
   summary_only?: boolean
 }
 
-export type ContestStatus = 'upcoming' | 'running' | 'ended'
+export type ContestStatus = 'upcoming' | 'running' | 'ended' | 'cancelled'
 
 export type ContestEnrollment = {
   status: '' | 'pending' | 'approved' | 'rejected'
@@ -49,6 +52,17 @@ export type ContestChallenge = {
   is_solved?: boolean
   is_locked?: boolean
   sort_order?: number
+}
+
+export type ContestPublicationPlan = {
+  problem_id: string
+  public_at: string | null
+}
+
+export type ContestPlatformProblem = {
+  id: string
+  title: string
+  category: string
 }
 
 // v3.0：管理端绑定/更新所用 5 字段计分配置。
@@ -199,10 +213,26 @@ export async function fetchContestDetail(contestID: string): Promise<Contest> {
   return await response.json() as Contest
 }
 
+export async function cancelContest(contestID: string, reason: string): Promise<void> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/cancel`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ reason }),
+  })
+  await mustOK(response, '取消赛事失败')
+}
+
 export async function fetchContestChallenges(contestID: string): Promise<ContestChallenge[]> {
   const response = await apiFetch(apiUrl(`/api/contests/${contestID}/challenges`))
   await mustOK(response, '获取赛事题目失败')
   return asArray<ContestChallenge>(await response.json())
+}
+
+export async function fetchContestPlatformProblems(keyword: string, category: string, page: number, pageSize: number, signal: AbortSignal): Promise<{ items: ContestPlatformProblem[]; total: number; page: number }> {
+  const params = new URLSearchParams({ q: keyword.trim(), category, page: String(page), page_size: String(pageSize) })
+  const response = await apiFetch(apiUrl(`/api/problems?${params}`), { signal }, { disableGlobalError: true })
+  await mustOK(response, '获取平台题目失败')
+  return await response.json()
 }
 
 export async function fetchContestScoreboard(contestID: string, type: 'user' | 'team'): Promise<ContestScoreboardEntry[]> {
@@ -345,6 +375,21 @@ export async function updateContestChallenge(
     },
   )
   await mustOK(response, '更新赛事题目计分失败')
+}
+
+export async function fetchContestPublicationPlans(contestID: string): Promise<ContestPublicationPlan[]> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/challenges/publication-plans`))
+  await mustOK(response, '获取赛事题目公开时间失败')
+  return await response.json() as ContestPublicationPlan[]
+}
+
+export async function saveContestPublicationPlans(contestID: string, items: ContestPublicationPlan[]): Promise<void> {
+  const response = await apiFetch(apiUrl(`/api/admin/contests/${contestID}/challenges/publication-plans`), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ items }),
+  })
+  await mustOK(response, '保存赛事题目公开时间失败')
 }
 
 export async function createAdminProblem(payload: CreateAdminProblemPayload): Promise<void> {

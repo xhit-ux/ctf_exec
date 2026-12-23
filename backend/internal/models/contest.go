@@ -7,17 +7,19 @@ import (
 
 // Contest 赛事模型。
 type Contest struct {
-	ID          string     `json:"id"`
-	Title       string     `json:"title"`
-	Description string     `json:"description"`
-	CoverImage  string     `json:"cover_image"`
-	Visibility  string     `json:"visibility"`
-	CreatedBy   *string    `json:"created_by,omitempty"`
-	StartTime   *time.Time `json:"start_time,omitempty"`
-	EndTime     *time.Time `json:"end_time,omitempty"`
-	ScoringType string     `json:"scoring_type"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID                 string     `json:"id"`
+	Title              string     `json:"title"`
+	Description        string     `json:"description"`
+	CoverImage         string     `json:"cover_image"`
+	Visibility         string     `json:"visibility"`
+	CreatedBy          *string    `json:"created_by,omitempty"`
+	StartTime          *time.Time `json:"start_time,omitempty"`
+	EndTime            *time.Time `json:"end_time,omitempty"`
+	ScoringType        string     `json:"scoring_type"`
+	CreatedAt          time.Time  `json:"created_at"`
+	UpdatedAt          time.Time  `json:"updated_at"`
+	CancelledAt        *time.Time `json:"cancelled_at,omitempty"`
+	CancellationReason string     `json:"cancellation_reason,omitempty"`
 }
 
 // ContestView 表示赛事和当前用户有效的赛事身份。
@@ -26,6 +28,7 @@ type ContestView struct {
 	IsParticipant bool   `json:"is_participant"`
 	AdminRole     string `json:"admin_role,omitempty"`
 	SummaryOnly   bool   `json:"summary_only,omitempty"`
+	ServerTime    string `json:"server_time,omitempty"`
 }
 
 func (c *ContestView) CanReadRestricted() bool {
@@ -33,7 +36,7 @@ func (c *ContestView) CanReadRestricted() bool {
 }
 
 func (c *Contest) IsRunningAt(at time.Time) bool {
-	return (c.StartTime == nil || !at.Before(*c.StartTime)) && (c.EndTime == nil || at.Before(*c.EndTime))
+	return c.CancelledAt == nil && (c.StartTime == nil || !at.Before(*c.StartTime)) && (c.EndTime == nil || at.Before(*c.EndTime))
 }
 
 func (c *ContestView) CanReadChallengesAt(at time.Time) bool {
@@ -50,6 +53,7 @@ func (c *ContestView) PublicView() *ContestView {
 	summary.CoverImage = ""
 	summary.ScoringType = ""
 	summary.CreatedBy = nil
+	summary.CancellationReason = ""
 	summary.SummaryOnly = true
 	return &summary
 }

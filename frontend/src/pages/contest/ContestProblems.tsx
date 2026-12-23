@@ -3,13 +3,20 @@ import { Link } from 'react-router-dom'
 import { fromUnknownError } from '../../utils/error'
 import { ContestChallenge, fetchContestChallenges } from '../../utils/contestApi'
 import { useContestContext } from './ContestLayout'
+import ContestPlatformProblemPicker from './ContestPlatformProblemPicker'
 
 export default function ContestProblems() {
-  const { contest, isParticipant, isAdmin } = useContestContext()
+  const { contest, isParticipant, isAdmin, canEditAdminModules } = useContestContext()
   const [items, setItems] = useState<ContestChallenge[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [category, setCategory] = useState('all')
+  const [showPicker, setShowPicker] = useState(false)
+  const [refresh, setRefresh] = useState(0)
+  const now = Date.now()
+  const canSelect = canEditAdminModules
+    && Boolean(contest.start_time && Date.parse(contest.start_time) > now)
+    && (!contest.end_time || Date.parse(contest.end_time) > now)
 
   useEffect(() => {
     let active = true
@@ -37,7 +44,7 @@ export default function ContestProblems() {
     return () => {
       active = false
     }
-  }, [contest.id, isAdmin, isParticipant])
+  }, [contest.id, isAdmin, isParticipant, refresh])
 
   const categories = useMemo(() => {
     const set = new Set<string>()
@@ -56,10 +63,21 @@ export default function ContestProblems() {
     <section className="glass-card p-6 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-xl font-bold text-gray-900">赛事题目</h2>
-        <select value={category} onChange={(event) => setCategory(event.target.value)} className="glass-input w-auto">
-          {categories.map((name) => <option key={name} value={name}>{name === 'all' ? '全部分类' : name}</option>)}
-        </select>
+        <div className="flex items-center gap-2">
+          {canSelect && !showPicker && <button type="button" className="btn-secondary" onClick={() => setShowPicker(true)}>选择平台题目</button>}
+          <select value={category} onChange={(event) => setCategory(event.target.value)} className="glass-input w-auto">
+            {categories.map((name) => <option key={name} value={name}>{name === 'all' ? '全部分类' : name}</option>)}
+          </select>
+        </div>
       </div>
+      {canSelect && showPicker && (
+        <ContestPlatformProblemPicker
+          key={contest.id}
+          contestID={contest.id}
+          onClose={() => setShowPicker(false)}
+          onBound={() => { setShowPicker(false); setRefresh((previous) => previous + 1) }}
+        />
+      )}
 
       {(!isParticipant && !isAdmin) ? (
         <div className="rounded-lg border border-amber-100 bg-amber-50 px-3 py-2 text-sm text-amber-700">请先报名后查看赛事题目。</div>

@@ -458,6 +458,11 @@ func (h *UserHandler) GetProfileGin(c *gin.Context) {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
+	teamMemberships, err := h.userRepo.GetTeamMemberships(c.Request.Context(), user.ID)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
 
 	rankNum := user.RankNum
 	if _, rank, rankErr := h.userRepo.GetLeaderboardUserByUsername(user.Username); rankErr == nil && rank > 0 {
@@ -504,6 +509,14 @@ func (h *UserHandler) GetProfileGin(c *gin.Context) {
 		LastActiveAt:       lastActiveAt,
 		OnlineStatusHidden: onlineStatusHidden,
 		SubmissionActivity: submissionActivity,
+		TeamMemberships:    teamMemberships,
+	}
+	if isOwnProfile {
+		resp.ProfileLockedUntil, err = h.userRepo.ProfileLockedUntil(user.ID)
+		if err != nil {
+			writeError(c, err, http.StatusInternalServerError)
+			return
+		}
 	}
 
 	c.JSON(http.StatusOK, resp)

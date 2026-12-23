@@ -41,7 +41,7 @@ func (h *ContestHandler) ListContestsGin(c *gin.Context) {
 	}
 	status := strings.TrimSpace(c.Query("status"))
 	switch status {
-	case "", "upcoming", "running", "ended":
+	case "", "upcoming", "running", "ended", "cancelled":
 	default:
 		writeBadRequest(c, "赛事状态无效")
 		return
@@ -99,6 +99,16 @@ func (h *ContestHandler) GetContestDetailGin(c *gin.Context) {
 		writeForbidden(c, "无权访问该私有赛事")
 		return
 	}
+	if _, err := h.repo.EnsureContestRound(c.Request.Context(), contest.ID); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	serverTime, err := h.repo.GetServerTime()
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	contest.ServerTime = serverTime
 	c.JSON(http.StatusOK, contest.PublicView())
 }
 
@@ -118,8 +128,8 @@ func (h *ContestHandler) CreateContestGin(c *gin.Context) {
 		writeBadRequest(c, "title 不能为空")
 		return
 	}
-	if req.StartTime != nil && req.EndTime != nil && req.EndTime.Before(*req.StartTime) {
-		writeBadRequest(c, "结束时间不能早于开始时间")
+	if req.StartTime != nil && req.EndTime != nil && !req.EndTime.Truncate(time.Second).After(req.StartTime.Truncate(time.Second)) {
+		writeBadRequest(c, "结束时间必须晚于开始时间")
 		return
 	}
 	if !isValidContestVisibility(req.Visibility) {
@@ -153,8 +163,8 @@ func (h *ContestHandler) UpdateContestGin(c *gin.Context) {
 		writeBadRequest(c, "title 不能为空")
 		return
 	}
-	if req.StartTime != nil && req.EndTime != nil && req.EndTime.Before(*req.StartTime) {
-		writeBadRequest(c, "结束时间不能早于开始时间")
+	if req.StartTime != nil && req.EndTime != nil && !req.EndTime.Truncate(time.Second).After(req.StartTime.Truncate(time.Second)) {
+		writeBadRequest(c, "结束时间必须晚于开始时间")
 		return
 	}
 	if !isValidContestVisibility(req.Visibility) {
@@ -162,17 +172,11 @@ func (h *ContestHandler) UpdateContestGin(c *gin.Context) {
 		return
 	}
 
-	contest, err := h.repo.GetContestByID(contestID)
-	if err != nil {
-		writeError(c, err, http.StatusNotFound)
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
 		return
 	}
-	if contest.EndTime != nil && time.Now().After(*contest.EndTime) {
-		writeForbidden(c, "赛事已结束，无法修改赛事信息")
-		return
-	}
-
-	if err := h.repo.UpdateContest(contestID, &req); err != nil {
+	if err := h.repo.UpdateContest(c.Request.Context(), contestID, &req, claims.UserID, realClientIP(c)); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
@@ -195,6 +199,25 @@ func (h *ContestHandler) DeleteContestGin(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"message": "赛事删除成功"})
 }
 
+func (h *ContestHandler) CancelContestGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Reason string `json:"reason" binding:"required,max=500"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Reason) == "" {
+		writeBadRequest(c, "请填写 1 至 500 字的取消原因")
+		return
+	}
+	if err := h.repo.CancelContest(c.Request.Context(), c.Param("id"), claims.UserID, realClientIP(c), strings.TrimSpace(req.Reason)); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "赛事已取消"})
+}
+
 func (h *ContestHandler) AddChallengeToContestGin(c *gin.Context) {
 	if ok := h.ensureCanEditContestProblems(c); !ok {
 		return
@@ -215,7 +238,7 @@ func (h *ContestHandler) AddChallengeToContestGin(c *gin.Context) {
 		writeBadRequest(c, "无效的 challenge_id")
 		return
 	}
-	if err := h.repo.AddChallengeToContest(contestID, req.ChallengeID, &req); err != nil {
+	if err := h.repo.BindPlatformProblem(c.Request.Context(), contestID, strings.TrimSpace(req.ChallengeID), &req); err != nil {
 		writeError(c, err, http.StatusInternalServerError)
 		return
 	}
@@ -267,6 +290,54 @@ func (h *ContestHandler) UpdateContestChallengeGin(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "赛事题目计分已更新"})
+}
+
+func (h *ContestHandler) ListContestPublicationPlansGin(c *gin.Context) {
+	view, ok := h.contestView(c)
+	if !ok {
+		return
+	}
+	if view.AdminRole != models.ContestAdminRoleAdmin && view.AdminRole != models.ContestAdminRoleObserver {
+		writeForbidden(c, "无权查看赛事题目公开时间")
+		return
+	}
+	plans, err := h.repo.ListContestPublicationPlans(c.Request.Context(), c.Param("id"))
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, plans)
+}
+
+func (h *ContestHandler) SetContestPublicationPlansGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	var req struct {
+		Items []struct {
+			ProblemID string `json:"problem_id"`
+			PublicAt  string `json:"public_at"`
+		} `json:"items" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		writeBadRequest(c, "公开时间请求格式错误")
+		return
+	}
+	plans := make([]repository.ContestPublicationPlan, 0, len(req.Items))
+	for _, item := range req.Items {
+		publicAt, err := time.Parse(time.RFC3339Nano, item.PublicAt)
+		if err != nil {
+			writeBadRequest(c, "题目 "+item.ProblemID+" 的公开时间无效")
+			return
+		}
+		plans = append(plans, repository.ContestPublicationPlan{ProblemID: item.ProblemID, PublicAt: &publicAt})
+	}
+	if err := h.repo.SetContestPublicationPlans(c.Request.Context(), c.Param("id"), claims.UserID, realClientIP(c), plans); err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"message": "题目公开时间已保存"})
 }
 
 func (h *ContestHandler) JoinContestGin(c *gin.Context) {

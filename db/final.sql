@@ -27,16 +27,25 @@ SET FOREIGN_KEY_CHECKS = 0;
 -- ----------------------------------------------------------
 -- Drop tables (dependency order: children first)
 -- ----------------------------------------------------------
+DROP TABLE IF EXISTS schema_migrations;
+DROP TABLE IF EXISTS task_event_logs;
+DROP TABLE IF EXISTS task_instances;
 DROP TABLE IF EXISTS role_change_logs;
 DROP TABLE IF EXISTS refresh_tokens;
 DROP TABLE IF EXISTS contest_admins;
 DROP TABLE IF EXISTS user_activity_logs;
 DROP TABLE IF EXISTS contest_leaderboards;
 DROP TABLE IF EXISTS contest_scores;
+DROP TABLE IF EXISTS contest_submission_requests;
+DROP TABLE IF EXISTS contest_events;
+DROP TABLE IF EXISTS contest_rounds;
 DROP TABLE IF EXISTS contest_roster_members;
 DROP TABLE IF EXISTS contest_participants;
 DROP TABLE IF EXISTS contest_invitations;
 DROP TABLE IF EXISTS contest_enrollment_policy;
+DROP TABLE IF EXISTS contest_challenge_archive;
+DROP TABLE IF EXISTS problem_placements;
+DROP TABLE IF EXISTS problem_versions;
 DROP TABLE IF EXISTS contest_challenges;
 DROP TABLE IF EXISTS leaderboard_global;
 DROP TABLE IF EXISTS contests;
@@ -56,9 +65,13 @@ DROP TABLE IF EXISTS submissions;
 DROP TABLE IF EXISTS problem_publish_receipts;
 DROP TABLE IF EXISTS problems;
 DROP TABLE IF EXISTS user_follows;
+DROP TABLE IF EXISTS team_membership_history;
 DROP TABLE IF EXISTS team_members;
+DROP TABLE IF EXISTS team_creation_eligibility;
 DROP TABLE IF EXISTS teams;
 DROP TABLE IF EXISTS email_change_notices;
+DROP TABLE IF EXISTS contest_rule_history;
+DROP TABLE IF EXISTS site_settings;
 DROP TABLE IF EXISTS users;
 
 SET FOREIGN_KEY_CHECKS = 1;
@@ -176,8 +189,11 @@ CREATE INDEX idx_leaderboard_board_user ON leaderboard_global(board_type, userna
 CREATE TABLE teams (
     id           CHAR(36)     NOT NULL,
     name         VARCHAR(100) NOT NULL,
-    invite_code  VARCHAR(32)  NOT NULL,
+    invite_code  VARCHAR(32)  NULL,
+    invite_member_joined BOOLEAN NOT NULL DEFAULT FALSE,
     leader_id    CHAR(36)     NULL,
+    creator_id   CHAR(36)     NULL,
+    last_dissolved_leader_id CHAR(36) NULL,
 
     score        INT          NOT NULL DEFAULT 0,
     solved_count INT          NOT NULL DEFAULT 0,
@@ -212,6 +228,32 @@ CREATE TABLE team_members (
         REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 
+CREATE TABLE team_membership_history (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    team_id CHAR(36) NOT NULL,
+    user_id CHAR(36) NOT NULL,
+    role_in_team VARCHAR(16) NOT NULL,
+    started_at DATETIME(6) NOT NULL,
+    ended_at DATETIME(6) NULL,
+    joined_invite_digest BINARY(32) NULL,
+    KEY idx_team_history_team (team_id, started_at),
+    UNIQUE KEY uniq_team_history_join_invite (user_id, joined_invite_digest),
+    CONSTRAINT fk_team_history_team FOREIGN KEY (team_id) REFERENCES teams(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+CREATE TABLE team_creation_eligibility (
+    user_id CHAR(36) NOT NULL PRIMARY KEY,
+    first_membership_status VARCHAR(16) NOT NULL,
+    first_membership_kind VARCHAR(16) NULL,
+    created_count TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    created_count_verified TINYINT(1) NOT NULL DEFAULT 0,
+    first_membership_at DATETIME(6) NULL,
+    CONSTRAINT chk_team_first_membership_status CHECK (first_membership_status IN ('available', 'used', 'review_required')),
+    CONSTRAINT chk_team_first_membership_kind CHECK (first_membership_kind IS NULL OR first_membership_kind IN ('create', 'join')),
+    CONSTRAINT chk_team_created_count CHECK (created_count <= 3),
+    CONSTRAINT fk_team_creation_eligibility_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+
 -- ==========================================================
 -- 4. Contests
 -- ==========================================================
@@ -224,6 +266,8 @@ CREATE TABLE contests (
 
     start_time    DATETIME      NULL,
     end_time      DATETIME      NULL,
+    cancelled_at  DATETIME(6)   NULL,
+    cancellation_reason VARCHAR(500) NULL,
 
     scoring_type  VARCHAR(32)   NOT NULL DEFAULT 'jeopardy',
 
@@ -654,6 +698,7 @@ CREATE INDEX idx_contest_admins_user    ON contest_admins(user_id);
 CREATE TABLE contest_challenges (
     contest_id        CHAR(36)   NOT NULL,
     challenge_id      CHAR(36)   NOT NULL,
+    public_at         DATETIME(6) NULL,
 
     contest_score     INT        NOT NULL DEFAULT 500,
     is_dynamic_score  TINYINT(1) NOT NULL DEFAULT 0,
@@ -685,6 +730,88 @@ CREATE TABLE contest_challenges (
 ) ENGINE=InnoDB;
 
 CREATE INDEX idx_cc_contest_sort ON contest_challenges(contest_id, sort_order);
+
+CREATE TABLE problem_versions (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    problem_id CHAR(36) NOT NULL,
+    revision INT NOT NULL,
+    title_at_publication VARCHAR(128) NOT NULL,
+    platform_score_at_publication INT NOT NULL,
+    problem_status_at_publication VARCHAR(16) NOT NULL,
+    content_state VARCHAR(16) NOT NULL DEFAULT 'reference',
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    UNIQUE KEY uniq_problem_version_revision (problem_id, revision),
+    UNIQUE KEY uniq_problem_version_identity (problem_id, id),
+    CONSTRAINT chk_problem_version_revision CHECK (revision > 0),
+    CONSTRAINT chk_problem_version_content_state CHECK (content_state IN ('reference', 'preserved'))
+) ENGINE=InnoDB;
+
+CREATE TABLE problem_placements (
+    problem_id CHAR(36) NOT NULL PRIMARY KEY,
+    problem_version_id CHAR(36) NOT NULL,
+    scope VARCHAR(16) NOT NULL DEFAULT 'platform',
+    contest_id CHAR(36) NULL,
+    platform_status_before_contest VARCHAR(16) NULL,
+    platform_score_before_contest INT NULL,
+    platform_version_before_contest CHAR(36) NULL,
+    revision BIGINT NOT NULL DEFAULT 1,
+    legacy_review_required TINYINT(1) NOT NULL DEFAULT 0,
+    content_locked BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+    CONSTRAINT fk_placement_problem FOREIGN KEY (problem_id) REFERENCES problems(id) ON DELETE CASCADE,
+    CONSTRAINT fk_placement_version FOREIGN KEY (problem_id, problem_version_id)
+        REFERENCES problem_versions(problem_id, id),
+    CONSTRAINT fk_placement_platform_version FOREIGN KEY (problem_id, platform_version_before_contest)
+        REFERENCES problem_versions(problem_id, id),
+    CONSTRAINT fk_placement_contest FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE RESTRICT,
+    CONSTRAINT chk_placement_revision CHECK (revision > 0),
+    CONSTRAINT chk_placement_scope CHECK (
+        (scope = 'platform' AND contest_id IS NULL
+            AND platform_status_before_contest IS NULL
+            AND platform_score_before_contest IS NULL
+            AND platform_version_before_contest IS NULL)
+        OR (scope = 'contest' AND contest_id IS NOT NULL AND (
+            (platform_status_before_contest IS NULL
+                AND platform_score_before_contest IS NULL
+                AND platform_version_before_contest IS NULL)
+            OR (platform_status_before_contest IS NOT NULL
+                AND platform_score_before_contest IS NOT NULL
+                AND platform_version_before_contest IS NOT NULL)
+        ))
+    )
+) ENGINE=InnoDB;
+
+CREATE TABLE contest_challenge_archive (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    contest_id CHAR(36) NOT NULL,
+    problem_id CHAR(36) NOT NULL,
+    problem_version_id CHAR(36) NULL,
+    title_at_binding VARCHAR(128) NULL,
+    sort_order INT NOT NULL,
+    source_type VARCHAR(16) NOT NULL DEFAULT 'legacy',
+    association_status VARCHAR(16) NOT NULL DEFAULT 'legacy',
+    public_at DATETIME(6) NULL,
+    review_required TINYINT(1) NOT NULL DEFAULT 1,
+    captured_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    active_problem_id CHAR(36) GENERATED ALWAYS AS (
+        IF(association_status = 'active', problem_id, NULL)
+    ) STORED,
+    legacy_problem_id CHAR(36) GENERATED ALWAYS AS (
+        IF(source_type = 'legacy', problem_id, NULL)
+    ) STORED,
+    UNIQUE KEY uniq_active_contest_problem (active_problem_id),
+    UNIQUE KEY uniq_legacy_contest_problem (contest_id, legacy_problem_id),
+    KEY idx_archive_contest (contest_id, sort_order, id),
+    CONSTRAINT chk_archive_source CHECK (source_type IN ('legacy', 'original', 'platform')),
+    CONSTRAINT chk_archive_status CHECK (association_status IN ('legacy', 'active', 'removed', 'settled')),
+    CONSTRAINT chk_archive_review CHECK (review_required IN (0, 1)),
+    CONSTRAINT chk_archive_active_version CHECK (
+        association_status <> 'active' OR (problem_version_id IS NOT NULL AND title_at_binding IS NOT NULL)
+    ),
+    CONSTRAINT fk_archive_version FOREIGN KEY (problem_id, problem_version_id)
+        REFERENCES problem_versions(problem_id, id),
+    CONSTRAINT fk_archive_contest FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
 
 -- ==========================================================
 -- 12. Contest Participants
@@ -812,6 +939,33 @@ CREATE INDEX idx_ual_action_time ON user_activity_logs(action_type, created_at);
 CREATE INDEX idx_ual_user        ON user_activity_logs(user_id);
 CREATE INDEX idx_ual_user_time   ON user_activity_logs(user_id, created_at DESC);
 
+CREATE TABLE site_settings (
+    config_key   VARCHAR(64) NOT NULL PRIMARY KEY,
+    config_value TEXT        NOT NULL,
+    updated_by   CHAR(36),
+    updated_at   DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL
+) ENGINE=InnoDB;
+
+INSERT INTO site_settings (config_key, config_value) VALUES
+    ('site_config_version', '1'),
+    ('contest_submission_grace_seconds', '30'),
+    ('team_creation_min_platform_score', '1000');
+
+CREATE TABLE contest_rule_history (
+    config_version BIGINT NOT NULL PRIMARY KEY,
+    effective_at DATETIME(6) NULL COMMENT 'UTC，首次启用历史记录时的基准配置无起始时间',
+    submission_grace_seconds TINYINT UNSIGNED NOT NULL,
+    team_creation_min_platform_score INT NOT NULL,
+    KEY idx_contest_rules_effective (effective_at, config_version),
+    CHECK (config_version > 0),
+    CHECK (submission_grace_seconds <= 60),
+    CHECK (team_creation_min_platform_score >= 0)
+) ENGINE=InnoDB;
+
+INSERT INTO contest_rule_history (config_version, submission_grace_seconds, team_creation_min_platform_score)
+VALUES (1, 30, 1000);
+
 -- ==========================================================
 -- 16. Role Change Logs (Structured Audit)
 -- ==========================================================
@@ -933,6 +1087,83 @@ CREATE TABLE email_change_notices (
     retry_at  DATETIME(6)  NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     KEY idx_email_change_notices_retry_at (retry_at, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ==========================================================
+-- 20. Contest rounds, ordered events and submission admission records
+-- ==========================================================
+
+CREATE TABLE IF NOT EXISTS contest_rounds (
+    id CHAR(36) NOT NULL PRIMARY KEY,
+    contest_id CHAR(36) NOT NULL,
+    round_number INT UNSIGNED NOT NULL,
+    schedule_version BIGINT UNSIGNED NOT NULL,
+    starts_at DATETIME(6) NOT NULL,
+    ends_at DATETIME(6) NOT NULL,
+    submission_grace_seconds TINYINT UNSIGNED NOT NULL,
+    site_config_version BIGINT UNSIGNED NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    UNIQUE KEY uniq_contest_round_id (contest_id, id),
+    UNIQUE KEY uniq_contest_round_number (contest_id, round_number),
+    CONSTRAINT chk_contest_round_grace CHECK (submission_grace_seconds <= 60),
+    CONSTRAINT chk_contest_round_window CHECK (ends_at > starts_at),
+    CONSTRAINT fk_contest_round_contest FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS contest_events (
+    contest_id CHAR(36) NOT NULL,
+    event_sequence BIGINT UNSIGNED NOT NULL,
+    event_key VARCHAR(128) NOT NULL,
+    round_id CHAR(36) NULL,
+    event_type VARCHAR(48) NOT NULL,
+    visibility VARCHAR(16) NOT NULL DEFAULT 'internal',
+    event_at DATETIME(6) NOT NULL,
+    recorded_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    event_data JSON NOT NULL,
+    payload_digest BINARY(32) NOT NULL,
+    state_checksum CHAR(64) NULL,
+    snapshot_id CHAR(36) NULL,
+    PRIMARY KEY (contest_id, event_sequence),
+    UNIQUE KEY uniq_contest_event_key (contest_id, event_key),
+    UNIQUE KEY uniq_contest_event_round_sequence (contest_id, round_id, event_sequence),
+    KEY idx_contest_event_round (round_id, event_sequence),
+    CONSTRAINT chk_contest_event_visibility CHECK (visibility IN ('internal', 'public', 'participant')),
+    CONSTRAINT fk_contest_event_contest FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE RESTRICT,
+    CONSTRAINT fk_contest_event_round FOREIGN KEY (contest_id, round_id)
+        REFERENCES contest_rounds(contest_id, id) ON DELETE RESTRICT
+) ENGINE=InnoDB;
+
+CREATE TABLE IF NOT EXISTS contest_submission_requests (
+    contest_id CHAR(36) NOT NULL,
+    user_id CHAR(36) NOT NULL,
+    request_key CHAR(36) NOT NULL,
+    round_id CHAR(36) NOT NULL,
+    team_id CHAR(36) NULL,
+    problem_id CHAR(36) NOT NULL,
+    problem_version_id CHAR(36) NOT NULL,
+    content_digest BINARY(32) NOT NULL,
+    received_at DATETIME(6) NOT NULL,
+    checked_at DATETIME(6) NOT NULL,
+    decision VARCHAR(16) NOT NULL,
+    reason VARCHAR(64) NULL,
+    accepted_event_sequence BIGINT UNSIGNED NULL,
+    pending_task_id CHAR(36) NULL,
+    submission_id CHAR(36) NULL,
+    PRIMARY KEY (contest_id, user_id, request_key),
+    KEY idx_contest_request_round (round_id, checked_at),
+    UNIQUE KEY uniq_contest_request_submission (submission_id),
+    UNIQUE KEY uniq_contest_request_task (pending_task_id),
+    CONSTRAINT chk_contest_request_decision CHECK (
+        (decision = 'accepted' AND accepted_event_sequence IS NOT NULL
+            AND pending_task_id IS NOT NULL AND submission_id IS NOT NULL AND reason IS NULL)
+        OR (decision = 'rejected' AND accepted_event_sequence IS NULL AND reason IS NOT NULL AND reason <> ''
+            AND pending_task_id IS NULL AND submission_id IS NULL)
+    ),
+    CONSTRAINT fk_contest_request_contest FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE RESTRICT,
+    CONSTRAINT fk_contest_request_round FOREIGN KEY (contest_id, round_id)
+        REFERENCES contest_rounds(contest_id, id) ON DELETE RESTRICT,
+    CONSTRAINT fk_contest_request_event FOREIGN KEY (contest_id, round_id, accepted_event_sequence)
+        REFERENCES contest_events(contest_id, round_id, event_sequence) ON DELETE RESTRICT
+) ENGINE=InnoDB;
 
 -- ==========================================================
 -- End of script

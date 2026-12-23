@@ -123,7 +123,8 @@ func TestContestVisibility(t *testing.T) {
 	must(admins.AddContestAdmin(otherAdminID, publicID, models.ContestAdminRoleAdmin, adminID))
 	team, err := teams.CreateTeam(captainID, uuid.NewString()[:16])
 	must(err)
-	must(teams.JoinTeam(playerID, team.InviteCode))
+	_, err = teams.JoinTeam(playerID, team.InviteCode)
+	must(err)
 	must(contests.JoinContest(privateID, captainID, &team.ID))
 	exec("UPDATE contests SET visibility = 'private' WHERE id = ?", privateID)
 	pendingParticipant := uuid.NewString()
@@ -147,7 +148,12 @@ func TestContestVisibility(t *testing.T) {
 	authenticated.POST("/:id/join", handler.JoinContestGin)
 	authenticated.POST("/:id/leave", handler.LeaveContestGin)
 	management := router.Group("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdmin(users, admins))
+	management.POST("/challenges", handler.AddChallengeToContestGin)
+	management.POST("/cancel", handler.CancelContestGin)
+	management.PUT("", handler.UpdateContestGin)
 	management.DELETE("/challenges/:challengeID", handler.RemoveChallengeFromContestGin)
+	management.PUT("/challenges/publication-plans", handler.SetContestPublicationPlansGin)
+	router.GET("/api/admin/contests/:id/challenges/publication-plans", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireContestAdminView(users, admins), handler.ListContestPublicationPlansGin)
 	router.DELETE("/api/admin/contests/:id", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireSiteAdminOrRoot(), handler.DeleteContestGin)
 	management.GET("/enrollment-policy", handler.GetContestReviewPolicyGin)
 	management.PUT("/enrollment-policy", handler.SetContestReviewPolicyGin)
@@ -157,12 +163,18 @@ func TestContestVisibility(t *testing.T) {
 	management.DELETE("/invitations/:inviteID", handler.RevokeContestInvitationGin)
 	problemHandler := NewProblemHandler(problems, service.NewProblemService(problems, nil, nil, ""), nil, problemConfig)
 	problemRoutes := router.Group("/api/problems", middleware.GinOptionalAuthMiddlewareWithRepo(users, sessions))
+	problemRoutes.GET("", problemHandler.GetProblemsGin)
 	problemRoutes.GET("/detail", problemHandler.GetProblemDetailGin)
 	problemRoutes.GET("/:id", problemHandler.GetProblemDetailGin)
 	problemRoutes.GET("/:id/attachment", problemHandler.GetProblemAttachmentDownloadGin)
+	adminProblems := router.Group("/api/admin/problems", middleware.GinAuthMiddlewareWithRepo(users, sessions), middleware.RequireSiteAdminOrRoot())
+	adminProblems.PATCH("/:id/basic", problemHandler.SaveProblemBasicGin)
+	adminProblems.POST("/:id/publish", problemHandler.PublishProblemGin)
+	adminProblems.POST("/:id/attachment", problemHandler.SaveProblemAttachmentGin)
+	adminProblems.DELETE("/:id", problemHandler.DeleteProblemGin)
 	perform := func(method, path, token, body string) *httptest.ResponseRecorder {
 		endpoint := "/api/contests" + path
-		if strings.HasPrefix(path, "/admin/") || strings.HasPrefix(path, "/problems/") {
+		if strings.HasPrefix(path, "/admin/") || strings.HasPrefix(path, "/problems/") || strings.HasPrefix(path, "/problems?") {
 			endpoint = "/api" + path
 		}
 		req := httptest.NewRequest(method, endpoint, strings.NewReader(body))
@@ -208,6 +220,120 @@ func TestContestVisibility(t *testing.T) {
 		return view
 	}
 
+	{
+		left, right := uuid.NewString(), uuid.NewString()
+		for _, target := range []string{left, right} {
+			exec(`INSERT INTO contests (id, title, start_time, end_time) VALUES (?, '并行选题', ?, ?)`, target, start, end)
+		}
+		reused, oldDraft := uuid.NewString(), uuid.NewString()
+		title := "reuse-" + reused
+		exec(`INSERT INTO problems (id, title, category, difficulty, status, platform_score) VALUES (?, ?, 'misc', 'easy', 'ready', 110)`, reused, title)
+		exec(`INSERT INTO problems (id, title, category, difficulty, source_problem_id) VALUES (?, '编辑草稿', 'misc', 'easy', ?)`, oldDraft, reused)
+		platformPath := "/problems/" + reused
+		bindBody := fmt.Sprintf(`{"challenge_id":%q,"contest_score":250}`, reused)
+		bindPath := func(contest string) string { return "/admin/contests/" + contest + "/challenges" }
+		request(http.MethodPost, bindPath(left), observerToken, http.StatusForbidden, bindBody)
+		request(http.MethodGet, platformPath, "", http.StatusOK)
+		type bindResult struct {
+			contest  string
+			response *httptest.ResponseRecorder
+		}
+		results := make(chan bindResult, 2)
+		for _, target := range []string{left, right} {
+			go func() {
+				results <- bindResult{target, perform(http.MethodPost, bindPath(target), adminToken, bindBody)}
+			}()
+		}
+		winner, loser := <-results, <-results
+		if winner.response.Code != http.StatusOK {
+			winner, loser = loser, winner
+		}
+		if winner.response.Code != http.StatusOK || loser.response.Code != http.StatusConflict {
+			t.Fatalf("并行选题状态为 %d / %d，回执 %s / %s", winner.response.Code, loser.response.Code, winner.response.Body, loser.response.Body)
+		}
+		request(http.MethodPost, bindPath(winner.contest), adminToken, http.StatusOK, bindBody)
+		request(http.MethodPost, bindPath(winner.contest), adminToken, http.StatusConflict,
+			fmt.Sprintf(`{"challenge_id":%q,"contest_score":300}`, reused))
+		request(http.MethodPost, bindPath(winner.contest), adminToken, http.StatusBadRequest,
+			fmt.Sprintf(`{"challenge_id":%q}`, reused))
+		var version, snapshotTitle string
+		var savedScore, archivedScore, contestScore int
+		must(db.QueryRow(`SELECT placement.platform_version_before_contest, placement.platform_score_before_contest,
+			archive.title_at_binding, version.platform_score_at_publication, cc.contest_score
+			FROM problem_placements placement JOIN contest_challenge_archive archive ON archive.active_problem_id=placement.problem_id
+			JOIN problem_versions version ON version.id=archive.problem_version_id
+			JOIN contest_challenges cc ON cc.contest_id=archive.contest_id AND cc.challenge_id=archive.problem_id
+			WHERE placement.problem_id=? AND placement.contest_id=?`, reused, winner.contest).Scan(&version, &savedScore, &snapshotTitle, &archivedScore, &contestScore))
+		if version == "" || snapshotTitle != title || savedScore != 110 || archivedScore != 110 || contestScore != 250 {
+			t.Fatalf("选题版本或分值不符：%s，%s，%d，%d，%d", version, snapshotTitle, savedScore, archivedScore, contestScore)
+		}
+		request(http.MethodGet, platformPath, "", http.StatusNotFound)
+		catalog := request(http.MethodGet, "/problems?page=1&page_size=10&q="+title, "", http.StatusOK)
+		if strings.Contains(catalog.Body.String(), reused) {
+			t.Fatal("平台题目列表仍显示已转入赛事的题目")
+		}
+		request(http.MethodGet, platformPath+"?contest_id="+winner.contest, adminToken, http.StatusOK)
+		request(http.MethodGet, platformPath+"?contest_id="+loser.contest, adminToken, http.StatusNotFound)
+		adminPath := "/admin/problems/" + reused
+		basicEdit := `{"title":"修改标题","category":"misc","type":"static","difficulty":"easy","platform_score":120,"deploy_mode":"shared"}`
+		request(http.MethodPatch, adminPath+"/basic", adminToken, http.StatusConflict, basicEdit)
+		request(http.MethodPost, adminPath+"/attachment", adminToken, http.StatusConflict)
+		request(http.MethodPost, "/admin/problems/"+oldDraft+"/publish", adminToken, http.StatusConflict)
+		request(http.MethodDelete, adminPath, adminToken, http.StatusConflict)
+		request(http.MethodDelete, "/admin/contests/"+winner.contest, adminToken, http.StatusConflict)
+		request(http.MethodDelete, bindPath(winner.contest)+"/"+reused, adminToken, http.StatusOK)
+		request(http.MethodGet, platformPath, "", http.StatusOK)
+		request(http.MethodPatch, adminPath+"/basic", adminToken, http.StatusConflict, basicEdit)
+		var restoredVersion, archiveStatus string
+		var restoredScore int
+		must(db.QueryRow(`SELECT placement.problem_version_id, p.platform_score, archive.association_status
+			FROM problem_placements placement JOIN problems p ON p.id=placement.problem_id
+			JOIN contest_challenge_archive archive ON archive.problem_id=p.id AND archive.contest_id=?
+			WHERE p.id=? AND placement.scope='platform'`, winner.contest, reused).Scan(&restoredVersion, &restoredScore, &archiveStatus))
+		if restoredVersion != version || restoredScore != 110 || archiveStatus != "removed" {
+			t.Fatalf("撤下题目后版本、平台分或历史异常：%s，%d，%s", restoredVersion, restoredScore, archiveStatus)
+		}
+		cancelContestID := loser.contest
+		request(http.MethodPost, bindPath(cancelContestID), adminToken, http.StatusOK, bindBody)
+		request(http.MethodPost, "/"+cancelContestID+"/join", outsiderToken, http.StatusOK)
+		originalID, originalVersion := uuid.NewString(), uuid.NewString()
+		exec(`INSERT INTO problems (id, title, category, difficulty, status, platform_score) VALUES (?, '原创赛题', 'misc', 'easy', 'ready', 120)`, originalID)
+		exec(`INSERT INTO problem_versions (id, problem_id, revision, title_at_publication, platform_score_at_publication, problem_status_at_publication)
+			VALUES (?, ?, 1, '原创赛题', 120, 'ready')`, originalVersion, originalID)
+		exec(`INSERT INTO problem_placements (problem_id, problem_version_id, scope, contest_id) VALUES (?, ?, 'contest', ?)`,
+			originalID, originalVersion, cancelContestID)
+		exec(`INSERT INTO contest_challenge_archive (id, contest_id, problem_id, problem_version_id, title_at_binding, sort_order, source_type, association_status)
+			VALUES (?, ?, ?, ?, '原创赛题', 0, 'original', 'active')`, uuid.NewString(), cancelContestID, originalID, originalVersion)
+		must(contests.AddChallengeToContest(cancelContestID, originalID, &models.ContestChallengeBindRequest{ContestScore: &points}))
+		cancelPath := "/admin/contests/" + cancelContestID + "/cancel"
+		request(http.MethodPost, cancelPath, observerToken, http.StatusForbidden, `{"reason":"活动取消"}`)
+		request(http.MethodPost, cancelPath, adminToken, http.StatusBadRequest, `{"reason":" "}`)
+		request(http.MethodGet, platformPath, "", http.StatusNotFound)
+		request(http.MethodPost, cancelPath, adminToken, http.StatusOK, `{"reason":"活动取消"}`)
+		request(http.MethodPost, cancelPath, adminToken, http.StatusOK, `{"reason":"重复提交"}`)
+		cancelled := detail(outsiderToken, cancelContestID)
+		if cancelled.CancelledAt == nil || cancelled.CancellationReason != "活动取消" || !cancelled.IsParticipant {
+			t.Fatalf("取消公告或报名历史错误：%+v", cancelled)
+		}
+		request(http.MethodGet, platformPath, "", http.StatusOK)
+		request(http.MethodGet, "/problems/"+originalID, "", http.StatusNotFound)
+		request(http.MethodGet, "/"+cancelContestID+"/challenges", outsiderToken, http.StatusForbidden)
+		request(http.MethodPost, "/"+cancelContestID+"/join", playerToken, http.StatusConflict)
+		request(http.MethodPost, bindPath(cancelContestID), adminToken, http.StatusForbidden, bindBody)
+		request(http.MethodPut, bindPath(cancelContestID)+"/publication-plans", adminToken, http.StatusConflict,
+			fmt.Sprintf(`{"items":[{"problem_id":%q,"public_at":%q}]}`, reused, end.Format(time.RFC3339)))
+		request(http.MethodPut, "/admin/contests/"+cancelContestID, adminToken, http.StatusConflict, `{"title":"重新发布"}`)
+		request(http.MethodDelete, "/admin/contests/"+cancelContestID, adminToken, http.StatusConflict)
+		var audits, histories int
+		must(db.QueryRow(`SELECT COUNT(*) FROM user_activity_logs WHERE target_id=? AND action_type='contest_cancelled'
+			AND details->>'$.reason'='活动取消'`, cancelContestID).Scan(&audits))
+		must(db.QueryRow(`SELECT COUNT(*) FROM contest_challenge_archive WHERE contest_id=? AND association_status='removed'`,
+			cancelContestID).Scan(&histories))
+		if audits != 1 || histories != 2 {
+			t.Fatalf("取消赛事审计或赛题历史错误：%d，%d", audits, histories)
+		}
+	}
+
 	anonymous, more := list("", prefix, "&status=upcoming&limit=1")
 	second, secondMore := list("", prefix, "&status=upcoming&limit=1&page=2")
 	if len(anonymous) != 1 || len(second) != 1 || !more || secondMore || anonymous[0].ID == second[0].ID {
@@ -248,8 +374,44 @@ func TestContestVisibility(t *testing.T) {
 	if view := detail(playerToken, privateID); !view.IsParticipant {
 		t.Fatal("赛前已报名选手缺少参赛身份")
 	}
+	clock := detail(playerToken, privateID).ServerTime
+	serverTime, err := time.Parse(time.RFC3339Nano, clock)
+	if err != nil || time.Since(serverTime) > 10*time.Second || time.Until(serverTime) > 10*time.Second {
+		t.Fatalf("赛事详情返回的服务器时间无效: %q, %v", clock, err)
+	}
+	openContest, err := contests.CreateContest(&models.CreateContestRequest{
+		Title: "Open ended " + uuid.NewString(), Visibility: "public",
+	}, adminID)
+	must(err)
+	if view := detail(playerToken, openContest.ID); view.EndTime != nil || view.ServerTime == "" {
+		t.Fatalf("未设置结束时间的赛事详情无效: %+v", view)
+	}
 	request(http.MethodGet, "/"+privateID+"/challenges", playerToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+inviteID+"/challenges", observerToken, http.StatusOK)
+	publicationPath := "/admin/contests/" + inviteID + "/challenges/publication-plans"
+	request(http.MethodGet, publicationPath, otherAdminToken, http.StatusForbidden)
+	request(http.MethodGet, publicationPath, observerToken, http.StatusOK)
+	request(http.MethodPut, publicationPath, observerToken, http.StatusForbidden, `{"items":[]}`)
+	pubTime := end.Add(time.Hour)
+	invalidBatch := fmt.Sprintf(`{"items":[{"problem_id":%q,"public_at":%q},{"problem_id":%q,"public_at":%q}]}`,
+		problemID, pubTime.Format(time.RFC3339), prerequisiteID, pubTime.Format(time.RFC3339))
+	rejected := request(http.MethodPut, publicationPath, adminToken, http.StatusBadRequest, invalidBatch)
+	if !strings.Contains(rejected.Body.String(), prerequisiteID) {
+		t.Fatalf("批量排期错误缺少题目标识：%s", rejected.Body)
+	}
+	readPublication := func(expected time.Time) {
+		t.Helper()
+		var plans []repository.ContestPublicationPlan
+		response := request(http.MethodGet, publicationPath, observerToken, http.StatusOK)
+		must(json.Unmarshal(response.Body.Bytes(), &plans))
+		if len(plans) != 1 || plans[0].ProblemID != problemID || plans[0].PublicAt == nil || !plans[0].PublicAt.Equal(expected) {
+			t.Fatalf("赛事题目公开时间返回错误：%s", response.Body)
+		}
+	}
+	readPublication(end)
+	validBatch := fmt.Sprintf(`{"items":[{"problem_id":%q,"public_at":%q}]}`, problemID, pubTime.Format(time.RFC3339))
+	request(http.MethodPut, publicationPath, adminToken, http.StatusOK, validBatch)
+	readPublication(pubTime)
 	request(http.MethodGet, "/"+inviteID+"/participants", pendingToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+inviteID+"/my-submissions", pendingToken, http.StatusForbidden)
 	request(http.MethodGet, "/"+publicID+"/scoreboard", "", http.StatusOK)
