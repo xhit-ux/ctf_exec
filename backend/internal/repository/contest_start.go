@@ -75,7 +75,7 @@ func (r *ContestRepository) EnsureContestRound(ctx context.Context, contestID st
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := NewSiteConfigRepository(r.db).GetContestRulesForUpdate(tx); err != nil {
 		return nil, err
 	}
@@ -115,6 +115,9 @@ func (r *ContestRepository) EnsureContestRoundTx(ctx context.Context, tx *sql.Tx
 	if err != nil {
 		return nil, err
 	}
+	if rules.SubmissionGraceSeconds < 0 || rules.SubmissionGraceSeconds > 60 || rules.ConfigVersion < 1 {
+		return nil, errors.New("开赛时站点规则无效")
+	}
 	if !schedule.now.Before(schedule.endsAt.Add(time.Duration(rules.SubmissionGraceSeconds) * time.Second)) {
 		return nil, nil
 	}
@@ -126,15 +129,19 @@ func (r *ContestRepository) EnsureContestRoundTx(ctx context.Context, tx *sql.Tx
 	if err != nil {
 		return nil, err
 	}
+	return round, r.recordRoundStartTx(ctx, tx, round)
+}
+
+func (r *ContestRepository) recordRoundStartTx(ctx context.Context, tx *sql.Tx, round *ContestRound) error {
 	data, err := json.Marshal(map[string]any{"round_id": round.ID, "schedule_version": round.ScheduleVersion})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	_, err = r.AppendContestEventTx(ctx, tx, ContestEvent{
-		ContestID: contestID, EventKey: "round-start:" + round.ID, RoundID: &round.ID,
+		ContestID: round.ContestID, EventKey: "round-start:" + round.ID, RoundID: &round.ID,
 		EventType: "round_started", Visibility: "public", EventAt: round.StartsAt, Data: data,
 	})
-	return round, err
+	return err
 }
 
 func (r *ContestRepository) updateContestRoundEndTx(ctx context.Context, tx *sql.Tx, round *ContestRound, endsAt, at time.Time, operatorID string) error {

@@ -147,11 +147,7 @@ func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, cfg models.Si
 		return fmt.Errorf("开启事务失败: %w", err)
 	}
 
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
-		}
-	}()
+	defer func() { _ = tx.Rollback() }()
 	rules, err := r.GetContestRulesForUpdate(tx)
 	if err != nil {
 		return err
@@ -164,8 +160,7 @@ func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, cfg models.Si
 		rules.TeamCreationMinPlatformScore = req.TeamCreationMinPlatformScore.Value
 	}
 	if rules.ConfigVersion == math.MaxInt64 {
-		err = fmt.Errorf("站点配置版本已达到上限")
-		return err
+		return fmt.Errorf("站点配置版本已达到上限")
 	}
 
 	upsert := `
@@ -186,14 +181,12 @@ func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, cfg models.Si
 
 	for key, value := range entries {
 		if _, execErr := tx.Exec(upsert, key, value, operatorID); execErr != nil {
-			err = fmt.Errorf("更新站点配置失败: %w", execErr)
-			return err
+			return fmt.Errorf("更新站点配置失败: %w", execErr)
 		}
 	}
 	if _, execErr := tx.Exec(`UPDATE site_settings SET config_value=?, updated_by=?, updated_at=NOW() WHERE config_key='site_config_version'`,
 		strconv.FormatInt(rules.ConfigVersion+1, 10), operatorID); execErr != nil {
-		err = fmt.Errorf("更新站点配置版本失败: %w", execErr)
-		return err
+		return fmt.Errorf("更新站点配置版本失败: %w", execErr)
 	}
 
 	details, marshalErr := json.Marshal(map[string]any{
@@ -205,8 +198,7 @@ func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, cfg models.Si
 		"config_version": rules.ConfigVersion + 1,
 	})
 	if marshalErr != nil {
-		err = fmt.Errorf("序列化站点配置审计详情失败: %w", marshalErr)
-		return err
+		return fmt.Errorf("序列化站点配置审计详情失败: %w", marshalErr)
 	}
 
 	insertLog := `
@@ -214,14 +206,12 @@ func (r *SiteConfigRepository) UpdateSiteConfig(operatorID string, cfg models.Si
 		VALUES (?, ?, 'site_config_update', NULL, ?, ?, ?)
 	`
 	if _, execErr := tx.Exec(insertLog, uuid.New().String(), operatorID, string(details), ipAddress, time.Now()); execErr != nil {
-		err = fmt.Errorf("写入站点配置审计日志失败: %w", execErr)
-		return err
+		return fmt.Errorf("写入站点配置审计日志失败: %w", execErr)
 	}
 	if _, execErr := tx.Exec(`INSERT INTO contest_rule_history
 		(config_version, effective_at, submission_grace_seconds, team_creation_min_platform_score)
 		VALUES (?, UTC_TIMESTAMP(6), ?, ?)`, rules.ConfigVersion+1, rules.SubmissionGraceSeconds, rules.TeamCreationMinPlatformScore); execErr != nil {
-		err = fmt.Errorf("保存站点规则版本失败: %w", execErr)
-		return err
+		return fmt.Errorf("保存站点规则版本失败: %w", execErr)
 	}
 
 	if commitErr := tx.Commit(); commitErr != nil {

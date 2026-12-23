@@ -147,7 +147,7 @@ func (r *ProblemRepository) CreateHint(problemID string, req *models.CreateHintR
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	id := uuid.New().String()
 	visible := true
 	if req.IsVisible != nil {
@@ -176,7 +176,7 @@ func (r *ProblemRepository) UpdateHint(hintID string, req *models.UpdateHintRequ
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	visible := true
 	if req.IsVisible != nil {
 		visible = *req.IsVisible

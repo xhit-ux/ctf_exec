@@ -348,7 +348,7 @@ func (r *ProblemRepository) DeleteProblem(problemID string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	logger.Info("开始删除题目", "problem_id", cleanID)
 
 	r.cleanupProblemK8sResources(cleanID)
@@ -1150,7 +1150,7 @@ func (r *ProblemRepository) SwapProblemAttachment(problemID, fileName, bucketNam
 	if err != nil {
 		return nil, nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	previous, err := getProblemAttachment(tx.QueryRow, cleanID)
 	if err != nil {
 		return nil, nil, err
@@ -1567,7 +1567,7 @@ func (r *ProblemRepository) PublishProblem(problemID string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if ingressTemplate != "" {
 		if _, err := tx.Exec(`UPDATE problem_containers SET ingress_host_tpl=?
 			WHERE problem_id=? AND (ingress_host_tpl IS NULL OR ingress_host_tpl='')`, ingressTemplate, strings.TrimSpace(problemID)); err != nil {
@@ -1704,7 +1704,7 @@ func (r *ProblemRepository) CreateImageBuildTask(problemID, filePath string, fil
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	_, err = tx.Exec(`
 		INSERT INTO image_build_tasks (
 			id, problem_id, file_path, file_size,
@@ -2009,7 +2009,7 @@ func (r *ProblemRepository) ClaimImageBuildTask(taskID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	result, err := tx.Exec(`
 		UPDATE image_build_tasks
 		SET status = 'running', current_step = 'queued', error_log = NULL, finished_at = NULL, started_at = NOW(), worker_id = NULL

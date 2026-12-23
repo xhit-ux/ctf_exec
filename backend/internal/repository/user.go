@@ -195,7 +195,7 @@ func (r *UserRepository) CreateUser(req *models.RegisterRequest, passwordHash, r
 	if err != nil {
 		return nil, fmt.Errorf("开启用户注册事务失败: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	_, err = tx.Exec(
 		query,
@@ -258,7 +258,7 @@ func (r *UserRepository) EnsureRootUser(passwordHash string) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("开启默认 root 创建事务失败: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	userID := uuid.NewString()
 	now := time.Now()
@@ -673,7 +673,7 @@ func (r *UserRepository) UpdateAvatarURL(userID, avatarURL string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	query := `UPDATE users SET avatar_url = ?, updated_at = NOW() WHERE id = ?`
 	result, err := tx.Exec(query, avatarURL, userID)
 	if err != nil {
@@ -789,7 +789,7 @@ func (r *UserRepository) UpdateProfile(userID string, req *models.UpdateProfileR
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	result, err := tx.Exec(query, params...)
 	if err != nil {
 		return fmt.Errorf("更新用户信息失败: %w", err)

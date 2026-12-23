@@ -65,29 +65,12 @@ func (r *ContestRepository) CreateContestRoundTx(ctx context.Context, tx *sql.Tx
 	if err := lockContestForRound(ctx, tx, round.ContestID); err != nil {
 		return nil, err
 	}
-	var existing ContestRound
-	var existingStartsAt, existingEndsAt string
-	err := tx.QueryRowContext(ctx, `SELECT id, contest_id, round_number, schedule_version,
-		DATE_FORMAT(starts_at, '%Y-%m-%d %H:%i:%s.%f'), DATE_FORMAT(ends_at, '%Y-%m-%d %H:%i:%s.%f'),
-		submission_grace_seconds, site_config_version FROM contest_rounds WHERE id = ? AND contest_id = ? FOR UPDATE`,
-		round.ID, round.ContestID).Scan(
-		&existing.ID, &existing.ContestID, &existing.RoundNumber, &existing.ScheduleVersion,
-		&existingStartsAt, &existingEndsAt, &existing.SubmissionGraceSeconds, &existing.SiteConfigVersion)
+	existing, err := loadContestRoundForUpdate(ctx, tx, round.ContestID, round.ID)
 	if err == nil {
-		existing.StartsAt, err = parseDatabaseUTC(existingStartsAt)
-		if err != nil {
-			return nil, err
-		}
-		existing.EndsAt, err = parseDatabaseUTC(existingEndsAt)
-		if err != nil {
-			return nil, err
-		}
-		if existing.ScheduleVersion != round.ScheduleVersion ||
-			existing.SubmissionGraceSeconds != round.SubmissionGraceSeconds || existing.SiteConfigVersion != round.SiteConfigVersion ||
-			!sameDatabaseInstant(existing.StartsAt, round.StartsAt) || !sameDatabaseInstant(existing.EndsAt, round.EndsAt) {
+		if !existing.matchesSchedule(round) {
 			return nil, errors.New("轮次标识已用于其他赛程")
 		}
-		return &existing, nil
+		return existing, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("查询赛事轮次失败: %w", err)
@@ -114,11 +97,13 @@ func (r *ContestRepository) CreateContestRoundTx(ctx context.Context, tx *sql.Tx
 	return &round, nil
 }
 
-// LockContestRoundTx 在赛事行之后锁轮次，再读取数据库时间。
-func (r *ContestRepository) LockContestRoundTx(ctx context.Context, tx *sql.Tx, contestID, roundID string) (*ContestRoundCheck, error) {
-	if err := lockContestForRound(ctx, tx, contestID); err != nil {
-		return nil, err
-	}
+func (round ContestRound) matchesSchedule(other ContestRound) bool {
+	return round.ScheduleVersion == other.ScheduleVersion && round.SubmissionGraceSeconds == other.SubmissionGraceSeconds &&
+		round.SiteConfigVersion == other.SiteConfigVersion && sameDatabaseInstant(round.StartsAt, other.StartsAt) &&
+		sameDatabaseInstant(round.EndsAt, other.EndsAt)
+}
+
+func loadContestRoundForUpdate(ctx context.Context, tx *sql.Tx, contestID, roundID string) (*ContestRound, error) {
 	var round ContestRound
 	var startsAt, endsAt string
 	err := tx.QueryRowContext(ctx, `SELECT id, contest_id, round_number, schedule_version,
@@ -127,15 +112,24 @@ func (r *ContestRepository) LockContestRoundTx(ctx context.Context, tx *sql.Tx, 
 		roundID, contestID).Scan(&round.ID, &round.ContestID, &round.RoundNumber, &round.ScheduleVersion,
 		&startsAt, &endsAt, &round.SubmissionGraceSeconds, &round.SiteConfigVersion)
 	if err != nil {
-		return nil, fmt.Errorf("锁定赛事轮次失败: %w", err)
+		return nil, err
 	}
 	round.StartsAt, err = parseDatabaseUTC(startsAt)
 	if err != nil {
 		return nil, err
 	}
 	round.EndsAt, err = parseDatabaseUTC(endsAt)
-	if err != nil {
+	return &round, err
+}
+
+// LockContestRoundTx 在赛事行之后锁轮次，再读取数据库时间。
+func (r *ContestRepository) LockContestRoundTx(ctx context.Context, tx *sql.Tx, contestID, roundID string) (*ContestRoundCheck, error) {
+	if err := lockContestForRound(ctx, tx, contestID); err != nil {
 		return nil, err
+	}
+	round, err := loadContestRoundForUpdate(ctx, tx, contestID, roundID)
+	if err != nil {
+		return nil, fmt.Errorf("锁定赛事轮次失败: %w", err)
 	}
 	var checkedAtRaw string
 	if err := tx.QueryRowContext(ctx, `SELECT DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%d %H:%i:%s.%f')`).Scan(&checkedAtRaw); err != nil {
@@ -145,7 +139,7 @@ func (r *ContestRepository) LockContestRoundTx(ctx context.Context, tx *sql.Tx, 
 	if err != nil {
 		return nil, err
 	}
-	return &ContestRoundCheck{Round: round, CheckedAt: checkedAt}, nil
+	return &ContestRoundCheck{Round: *round, CheckedAt: checkedAt}, nil
 }
 
 func lockContestForRound(ctx context.Context, tx *sql.Tx, contestID string) error {
@@ -168,18 +162,24 @@ func parseDatabaseUTC(value string) (time.Time, error) {
 	return parsed, nil
 }
 
-// AppendContestEventTx 与引发事件的业务更新使用同一事务。
-func (r *ContestRepository) AppendContestEventTx(ctx context.Context, tx *sql.Tx, event ContestEvent) (uint64, error) {
+func (event ContestEvent) validate() error {
 	if event.ContestID == "" || event.EventKey == "" || event.EventType == "" || event.EventAt.IsZero() || len(event.Data) == 0 {
-		return 0, errors.New("赛事事件参数无效")
+		return errors.New("赛事事件参数无效")
 	}
 	if event.Visibility != "internal" && event.Visibility != "public" && event.Visibility != "participant" {
-		return 0, errors.New("赛事事件可见范围无效")
+		return errors.New("赛事事件可见范围无效")
 	}
-	if err := lockContestForRound(ctx, tx, event.ContestID); err != nil {
-		return 0, err
+	return nil
+}
+
+func eventString(value *string) sql.NullString {
+	if value == nil {
+		return sql.NullString{}
 	}
-	digest := sha256.Sum256(event.Data)
+	return sql.NullString{String: *value, Valid: true}
+}
+
+func existingContestEvent(ctx context.Context, tx *sql.Tx, event ContestEvent, digest [32]byte) (uint64, error) {
 	var existingSequence uint64
 	var existingType, existingVisibility string
 	var existingRound sql.NullString
@@ -191,27 +191,39 @@ func (r *ContestRepository) AppendContestEventTx(ctx context.Context, tx *sql.Tx
 		FROM contest_events WHERE contest_id = ? AND event_key = ? FOR UPDATE`, event.ContestID, event.EventKey).Scan(
 		&existingSequence, &existingRound, &existingType, &existingVisibility, &existingDigest, &existingAtRaw,
 		&existingChecksum, &existingSnapshot)
-	if err == nil {
-		existingAt, parseErr := parseDatabaseUTC(existingAtRaw)
-		if parseErr != nil {
-			return 0, parseErr
-		}
-		if existingType != event.EventType || existingVisibility != event.Visibility ||
-			existingRound.Valid != (event.RoundID != nil) ||
-			existingChecksum.Valid != (event.StateChecksum != nil) ||
-			existingSnapshot.Valid != (event.SnapshotID != nil) ||
-			(existingRound.Valid && existingRound.String != *event.RoundID) || !bytes.Equal(existingDigest, digest[:]) ||
-			!sameDatabaseInstant(existingAt, event.EventAt) {
-			return 0, errors.New("赛事事件标识已用于其他内容")
-		}
-		if existingChecksum.Valid && existingChecksum.String != *event.StateChecksum ||
-			existingSnapshot.Valid && existingSnapshot.String != *event.SnapshotID {
-			return 0, errors.New("赛事事件标识已用于其他快照")
-		}
-		return existingSequence, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	if err != nil {
 		return 0, fmt.Errorf("查询赛事事件失败: %w", err)
+	}
+	existingAt, err := parseDatabaseUTC(existingAtRaw)
+	if err != nil {
+		return 0, err
+	}
+	if existingType != event.EventType || existingVisibility != event.Visibility ||
+		existingRound != eventString(event.RoundID) ||
+		existingChecksum.Valid != (event.StateChecksum != nil) ||
+		existingSnapshot.Valid != (event.SnapshotID != nil) ||
+		!bytes.Equal(existingDigest, digest[:]) ||
+		!sameDatabaseInstant(existingAt, event.EventAt) {
+		return 0, errors.New("赛事事件标识已用于其他内容")
+	}
+	if existingChecksum != eventString(event.StateChecksum) || existingSnapshot != eventString(event.SnapshotID) {
+		return 0, errors.New("赛事事件标识已用于其他快照")
+	}
+	return existingSequence, nil
+}
+
+// AppendContestEventTx 与引发事件的业务更新使用同一事务。
+func (r *ContestRepository) AppendContestEventTx(ctx context.Context, tx *sql.Tx, event ContestEvent) (uint64, error) {
+	if err := event.validate(); err != nil {
+		return 0, err
+	}
+	if err := lockContestForRound(ctx, tx, event.ContestID); err != nil {
+		return 0, err
+	}
+	digest := sha256.Sum256(event.Data)
+	existing, err := existingContestEvent(ctx, tx, event, digest)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return existing, err
 	}
 	var lastSequence uint64
 	err = tx.QueryRowContext(ctx, `SELECT event_sequence FROM contest_events WHERE contest_id = ?
@@ -234,14 +246,7 @@ func (r *ContestRepository) AppendContestEventTx(ctx context.Context, tx *sql.Tx
 	return sequence, nil
 }
 
-// RecordContestSubmissionRequestTx 保存首次受理检查及可查询的拒绝记录。
-func (r *ContestRepository) RecordContestSubmissionRequestTx(ctx context.Context, tx *sql.Tx,
-	check ContestRoundCheck, request ContestSubmissionRequest) (*ContestSubmissionRequest, error) {
-	if check.Round.ID != request.RoundID || check.Round.ContestID != request.ContestID ||
-		!sameDatabaseInstant(check.CheckedAt, request.CheckedAt) || request.UserID == "" || request.RequestKey == "" ||
-		request.ProblemID == "" || request.ProblemVersionID == "" || request.ReceivedAt.IsZero() {
-		return nil, errors.New("提交请求与轮次检查不一致")
-	}
+func existingContestRequest(ctx context.Context, tx *sql.Tx, request ContestSubmissionRequest) (*ContestSubmissionRequest, error) {
 	var previous ContestSubmissionRequest
 	var previousDigest []byte
 	var receivedAtRaw, checkedAtRaw string
@@ -278,15 +283,37 @@ func (r *ContestRepository) RecordContestSubmissionRequestTx(ctx context.Context
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("查询提交请求失败: %w", err)
 	}
+	return nil, nil
+}
+
+func (request ContestSubmissionRequest) validateDecision(round ContestRound) error {
 	if request.Decision == "accepted" {
-		limit := check.Round.EndsAt.Add(time.Duration(check.Round.SubmissionGraceSeconds) * time.Second)
-		if request.CheckedAt.Before(check.Round.StartsAt) || !request.CheckedAt.Before(limit) ||
+		limit := round.EndsAt.Add(time.Duration(round.SubmissionGraceSeconds) * time.Second)
+		if request.CheckedAt.Before(round.StartsAt) || !request.CheckedAt.Before(limit) ||
 			request.AcceptedEventSequence == nil || request.PendingTaskID == nil || request.SubmissionID == nil || request.Reason != nil {
-			return nil, errors.New("请求不符合本轮受理窗口或缺少待判依据")
+			return errors.New("请求不符合本轮受理窗口或缺少待判依据")
 		}
 	} else if request.Decision != "rejected" || request.Reason == nil || *request.Reason == "" ||
 		request.AcceptedEventSequence != nil || request.PendingTaskID != nil || request.SubmissionID != nil {
-		return nil, errors.New("请求拒绝记录参数无效")
+		return errors.New("请求拒绝记录参数无效")
+	}
+	return nil
+}
+
+// RecordContestSubmissionRequestTx 保存首次受理检查及可查询的拒绝记录。
+func (r *ContestRepository) RecordContestSubmissionRequestTx(ctx context.Context, tx *sql.Tx,
+	check ContestRoundCheck, request ContestSubmissionRequest) (*ContestSubmissionRequest, error) {
+	if check.Round.ID != request.RoundID || check.Round.ContestID != request.ContestID ||
+		!sameDatabaseInstant(check.CheckedAt, request.CheckedAt) || request.UserID == "" || request.RequestKey == "" ||
+		request.ProblemID == "" || request.ProblemVersionID == "" || request.ReceivedAt.IsZero() {
+		return nil, errors.New("提交请求与轮次检查不一致")
+	}
+	previous, err := existingContestRequest(ctx, tx, request)
+	if err != nil || previous != nil {
+		return previous, err
+	}
+	if err := request.validateDecision(check.Round); err != nil {
+		return nil, err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO contest_submission_requests
 		(contest_id, user_id, request_key, round_id, team_id, problem_id, problem_version_id,
