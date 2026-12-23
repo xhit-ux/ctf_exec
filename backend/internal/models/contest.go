@@ -25,10 +25,12 @@ type Contest struct {
 // ContestView 表示赛事和当前用户有效的赛事身份。
 type ContestView struct {
 	Contest
-	IsParticipant bool   `json:"is_participant"`
-	AdminRole     string `json:"admin_role,omitempty"`
-	SummaryOnly   bool   `json:"summary_only,omitempty"`
-	ServerTime    string `json:"server_time,omitempty"`
+	IsParticipant   bool   `json:"is_participant"`
+	AdminRole       string `json:"admin_role,omitempty"`
+	SummaryOnly     bool   `json:"summary_only,omitempty"`
+	ServerTime      string `json:"server_time,omitempty"`
+	RoundID         string `json:"round_id,omitempty"`
+	ScheduleVersion uint64 `json:"schedule_version,omitempty"`
 }
 
 func (c *ContestView) CanReadRestricted() bool {

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useParams, useSearchParams, Link } from 'react-router-dom'
 import { Submission } from '../types'
 import { apiUrl } from '../utils/api'
@@ -24,6 +24,8 @@ import { fetchContestDetail } from '../utils/contestApi'
 
 type ContestDeadline = {
   contestID: string
+  roundID?: string
+  requiresRound: boolean
   endsAt: number | null
   serverAt: number
   sampledAt: number
@@ -37,7 +39,22 @@ async function readContestDeadline(contestID: string): Promise<ContestDeadline> 
   if (contest.summary_only || (endsAt !== null && !Number.isFinite(endsAt)) || !Number.isFinite(serverAt)) {
     throw new Error('无法确认赛事结束时间')
   }
-  return { contestID, endsAt, serverAt, sampledAt }
+  return { contestID, roundID: contest.round_id, requiresRound: Boolean(contest.start_time && contest.end_time), endsAt, serverAt, sampledAt }
+}
+
+type SubmissionBody = {
+  problem_id: string
+  flag: string
+  contest_id?: string
+  request_id?: string
+  round_id?: string
+}
+
+type ContestReceipt = {
+  request_id: string
+  status: 'pending' | 'completed' | 'rejected' | 'cancelled'
+  reason?: string
+  submission?: { id: string; problem_id: string; is_correct: boolean; created_at: string }
 }
 
 function remainingContestSeconds(deadline: ContestDeadline): number | null {
@@ -242,11 +259,76 @@ export default function ProblemDetail() {
   const [, setDeadlineTick] = useState(0)
   const [submitting, setSubmitting] = useState(false)
   const [awaitingSubmission, setAwaitingSubmission] = useState(false)
+  const requestStorageKey = user?.id && contestID ? `contest-request:${user.id}:${contestID}:${problemID}` : null
+  const [contestRequest, setContestRequest] = useState<{ key: string; id: string; status: 'pending' | 'unknown'; notFound?: boolean } | null>(null)
+  const [unconfirmedRequestIDs, setUnconfirmedRequestIDs] = useState<string[]>([])
+  const [sentContestRequest, setSentContestRequest] = useState<{ key: string; body: SubmissionBody } | null>(null)
 
   useEffect(() => {
     setSubmitting(false)
     setAwaitingSubmission(false)
-  }, [problemID, contestID, user?.id])
+    setSentContestRequest(null)
+    const requestID = requestStorageKey ? window.sessionStorage.getItem(requestStorageKey) : null
+    const unconfirmed = requestStorageKey ? window.sessionStorage.getItem(`${requestStorageKey}:unconfirmed`) : null
+    setUnconfirmedRequestIDs(unconfirmed ? JSON.parse(unconfirmed) : [])
+    setContestRequest(requestStorageKey && requestID ? { key: requestStorageKey, id: requestID, status: 'pending' } : null)
+  }, [problemID, contestID, user?.id, requestStorageKey])
+
+  const applyContestReceipt = useCallback((receipt: ContestReceipt) => {
+    if (!requestStorageKey) return
+    if (receipt.status === 'pending') {
+      setContestRequest({ key: requestStorageKey, id: receipt.request_id, status: 'pending' })
+      setMsg('提交已受理，正在等待处理结果。')
+      return
+    }
+    window.sessionStorage.removeItem(requestStorageKey)
+    setSentContestRequest(null)
+    setContestRequest(null)
+    if (receipt.status === 'rejected' || receipt.status === 'cancelled') {
+      setMsg(receipt.status === 'cancelled' ? receipt.reason || '赛事已取消，本次已受理提交不计分。' : `提交未受理：${receipt.reason || '请查看提交记录。'}`)
+      return
+    }
+    const result = receipt.submission
+    if (!result) return
+    const record: Submission = { id: result.id, problemId: result.problem_id, flag: '', correct: result.is_correct, time: result.created_at }
+    setSubmissions((items) => items.some((item) => item.id === record.id) ? items : [record, ...items])
+    if (result.is_correct) setProblem((current) => current && current.id === problemID ? { ...current, is_solved: true } : current)
+    setMsg(result.is_correct ? '提交成功，Flag 正确！' : '提交已记录，Flag 错误')
+  }, [problemID, requestStorageKey])
+
+  useEffect(() => {
+    if (!contestID || !contestRequest || contestRequest.key !== requestStorageKey || contestRequest.status !== 'pending') return
+    let active = true
+    let reading = false
+    const read = async () => {
+      if (reading) return
+      reading = true
+      try {
+        const response = await apiFetch(apiUrl(`/api/submissions/requests/${encodeURIComponent(contestRequest.id)}?${new URLSearchParams({ contest_id: contestID })}`))
+        if (response.status === 404) {
+          const message = await readSafeErrorMessage(response, '未查到该提交请求')
+          if (active) {
+            setContestRequest({ ...contestRequest, status: 'unknown', notFound: true })
+            setMsg(message)
+          }
+          return
+        }
+        if (!response.ok) throw new Error(await readSafeErrorMessage(response, '回执查询失败'))
+        const receipt: ContestReceipt = await response.json()
+        if (active) applyContestReceipt(receipt)
+      } catch (error) {
+        if (active) {
+          setContestRequest({ ...contestRequest, status: 'unknown', notFound: false })
+          setMsg(fromUnknownError(error, '提交结果未确认，请查询原请求。'))
+        }
+      } finally {
+        reading = false
+      }
+    }
+    void read()
+    const timer = window.setInterval(() => { void read() }, 1000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [contestID, contestRequest?.id, contestRequest?.status, requestStorageKey, applyContestReceipt])
   const [instanceState, setInstanceState] = useState<InstanceState>({
     status: 'idle',
     endpoint: '',
@@ -450,6 +532,7 @@ export default function ProblemDetail() {
         if (cancelled) return
         const source = Array.isArray(data) ? data : []
         const mapped: Submission[] = source.map((item: any) => ({
+          id: item.id,
           problemId: item.problem_id,
           problemTitle: item.problem_title,
           flag: item.flag,
@@ -478,7 +561,19 @@ export default function ProblemDetail() {
     }
   }, [problemID])
 
-  if (!problem) return <div className="p-10 text-center">{problemError || '正在加载题目…'}</div>
+  if (!problem) return <div className="p-10 space-y-3 text-center">
+    <p>{problemError || '正在加载题目…'}</p>
+    {contestID && <>
+      <p><strong>卡点提交不保证成功。</strong></p>
+      <p>请在比赛倒计时结束前提交。倒计时结束后，页面不再接受新作答；已发送的请求可继续等待结果。遇到网络异常或回执丢失，以服务端受理记录为准。</p>
+    </>}
+    {contestRequest?.key === requestStorageKey && <>
+      <p>请求编号：{contestRequest.id}</p>
+      {contestRequest.status === 'pending' ? <p>正在查询已发送的提交</p> : <button className="text-blue-700 underline" onClick={() => setContestRequest({ ...contestRequest, status: 'pending' })}>查询提交结果</button>}
+    </>}
+    {unconfirmedRequestIDs.length > 0 && <p>未查到记录的请求编号：{unconfirmedRequestIDs.join('，')}</p>}
+    {msg && <p>{msg}</p>}
+  </div>
 
   const isContainerProblem = problem.type !== 'static'
   const isSharedDeployment = isContainerProblem && problem.deploy_mode === 'shared'
@@ -486,38 +581,48 @@ export default function ProblemDetail() {
   const activeDeadline = contestDeadline?.contestID === contestID ? contestDeadline : null
   const contestSeconds = activeDeadline ? remainingContestSeconds(activeDeadline) : null
   const contestEnded = contestSeconds === 0
+  const currentRequest = contestRequest?.key === requestStorageKey ? contestRequest : null
+  const waitingForContest = awaitingSubmission || currentRequest?.status === 'pending'
+  const canEndMissingQuery = Boolean(currentRequest?.notFound && sentContestRequest?.key !== requestStorageKey && activeDeadline && remainingContestSeconds(activeDeadline) !== 0)
 
-  const submit = async () => {
+  const endMissingQuery = () => {
+    if (!canEndMissingQuery || !currentRequest || !requestStorageKey || !activeDeadline || remainingContestSeconds(activeDeadline) === 0) return
+    const retained = [...unconfirmedRequestIDs, currentRequest.id]
+    window.sessionStorage.setItem(`${requestStorageKey}:unconfirmed`, JSON.stringify(retained))
+    window.sessionStorage.removeItem(requestStorageKey)
+    setUnconfirmedRequestIDs(retained)
+    setContestRequest(null)
+    setMsg('已结束此次查询并保留原请求编号，可继续作答。')
+  }
+
+  const sendSubmission = async (body: SubmissionBody) => {
     const context = submissionContext.current
     const sameContext = () => mounted.current && submissionContext.current === context
     if (submitting) return
-    if (isLocked) {
-      setMsg('前置题目尚未全部解出，无法提交。')
-      return
-    }
-    if (contestID && (!activeDeadline || remainingContestSeconds(activeDeadline) === 0)) {
-      setMsg(activeDeadline ? '比赛已结束，不能发送新的提交。' : '正在确认赛事结束时间，请稍后提交。')
-      return
-    }
     setSubmitting(true)
     try {
+      if (body.request_id && requestStorageKey) {
+        window.sessionStorage.setItem(requestStorageKey, body.request_id)
+        setSentContestRequest({ key: requestStorageKey, body })
+      }
       setAwaitingSubmission(true)
       const response = await apiFetch(apiUrl('/api/submissions'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          problem_id: problem.id,
-          flag,
-          ...(contestID ? { contest_id: contestID } : {}),
-        }),
+        body: JSON.stringify(body),
       }, contestID ? { disableRetry401: true, disableNetworkRetry: true } : undefined)
       if (!sameContext()) return
 
       if (response.ok) {
         const result = await response.json()
         if (!sameContext()) return
+        if (body.request_id) {
+          applyContestReceipt(result)
+          return
+        }
         const isCorrect = result.is_correct
         const record: Submission = {
+          id: result.id,
           problemId: problem.id,
           flag,
           correct: isCorrect,
@@ -535,16 +640,39 @@ export default function ProblemDetail() {
         const userFriendlyMsg = await readSafeErrorMessage(response, '提交失败，请稍后重试')
         if (!sameContext()) return
         setMsg(`提交失败: ${userFriendlyMsg}`)
+        if (body.request_id && requestStorageKey) setContestRequest({ key: requestStorageKey, id: body.request_id, status: 'pending' })
       }
     } catch (err) {
       console.error('网络错误', err)
       if (sameContext()) setMsg(contestID ? '提交结果未确认，请查看我的提交记录。' : '网络错误，请重试')
+      if (sameContext() && body.request_id && requestStorageKey) setContestRequest({ key: requestStorageKey, id: body.request_id, status: 'unknown' })
     } finally {
       if (sameContext()) {
         setSubmitting(false)
         setAwaitingSubmission(false)
       }
     }
+  }
+
+  const submit = () => {
+    if (submitting || currentRequest) return
+    if (isLocked) {
+      setMsg('前置题目尚未全部解出，无法提交。')
+      return
+    }
+    if (contestID && (!activeDeadline || remainingContestSeconds(activeDeadline) === 0)) {
+      setMsg(activeDeadline ? '比赛已结束，不能发送新的提交。' : '正在确认赛事结束时间，请稍后提交。')
+      return
+    }
+    if (activeDeadline?.requiresRound && !activeDeadline.roundID) {
+      setMsg('赛事尚未开放正式提交。')
+      return
+    }
+    void sendSubmission({
+      problem_id: problem.id, flag,
+      ...(contestID ? { contest_id: contestID } : {}),
+      ...(activeDeadline?.roundID ? { request_id: crypto.randomUUID(), round_id: activeDeadline.roundID } : {}),
+    })
   }
 
   const startRealInstance = async () => {
@@ -726,11 +854,11 @@ export default function ProblemDetail() {
                   onChange={(e) => setFlag(e.target.value)}
                   className="flex-1 min-w-0 border rounded px-3 py-2 disabled:bg-gray-100"
                   placeholder="FLAG{...}"
-                  disabled={isLocked || submitting || Boolean(contestID && (contestEnded || !activeDeadline))}
+                  disabled={isLocked || submitting || Boolean(currentRequest) || Boolean(contestID && (contestEnded || !activeDeadline))}
                 />
                 <button
                   onClick={submit}
-                  disabled={isLocked || submitting || Boolean(contestID && (contestEnded || !activeDeadline))}
+                  disabled={isLocked || submitting || Boolean(currentRequest) || Boolean(contestID && (contestEnded || !activeDeadline))}
                   className="bg-blue-600 text-white px-4 py-2 rounded whitespace-nowrap flex-shrink-0 hover:bg-blue-700 disabled:opacity-60"
                 >
                   提交
@@ -741,7 +869,14 @@ export default function ProblemDetail() {
                   <p>比赛倒计时：{!activeDeadline ? '正在确认' : contestSeconds === null ? '暂无结束时间' : contestSeconds > 0 ? formatRemaining(contestSeconds) : '已结束'}</p>
                   <p><strong>卡点提交不保证成功。</strong></p>
                   <p>请在比赛倒计时结束前提交。倒计时结束后，页面不再接受新作答；已发送的请求可继续等待结果。遇到网络异常或回执丢失，以服务端受理记录为准。</p>
-                  {contestEnded && awaitingSubmission && <p>比赛已结束，正在处理已发送的提交</p>}
+                  {contestEnded && waitingForContest && <p>比赛已结束，正在处理已发送的提交</p>}
+                  {currentRequest && <p>请求编号：{currentRequest.id}</p>}
+                  {unconfirmedRequestIDs.length > 0 && <p>未查到记录的请求编号：{unconfirmedRequestIDs.join('，')}</p>}
+                  {currentRequest?.status === 'unknown' && <div className="flex gap-3">
+                    <button disabled={submitting} className="text-blue-700 underline disabled:opacity-60" onClick={() => setContestRequest({ ...currentRequest, status: 'pending' })}>查询提交结果</button>
+                    {sentContestRequest?.key === requestStorageKey && <button disabled={submitting} className="text-blue-700 underline disabled:opacity-60" onClick={() => { if (sentContestRequest?.key === requestStorageKey) void sendSubmission(sentContestRequest.body) }}>重试原提交</button>}
+                    {canEndMissingQuery && <button disabled={submitting} className="text-blue-700 underline disabled:opacity-60" onClick={endMissingQuery}>结束此次查询，继续作答</button>}
+                  </div>}
                   {deadlineError && <p role="alert">{deadlineError}</p>}
                 </div>
               )}

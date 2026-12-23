@@ -133,6 +133,9 @@ func (s *ContestServiceImpl) ValidateContestSubmission(contestID, userID, proble
 	if err != nil {
 		return nil, err
 	}
+	if contest.StartTime != nil && contest.EndTime != nil {
+		return nil, apperr.New(apperr.ErrBadRequest, "正式赛事提交需要请求编号与轮次编号")
+	}
 
 	if contestStatusAt(contest, receivedAt) != "running" {
 		return nil, apperr.New(apperr.ErrBadRequest, "赛事未处于进行中")

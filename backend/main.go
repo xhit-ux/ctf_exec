@@ -155,6 +155,7 @@ func main() {
 	leaderboardService := service.NewLeaderboardService(redisClient.Client, userRepo, teamRepo, cfg)
 	contestService := service.NewContestService(contestRepo, contestAdminRepo)
 	submissionService := service.NewSubmissionService(subRepo, probRepo, contestService, redisClient.Client, cfg.RateLimit.SubmissionLimit, cfg.RateLimit.WindowSeconds)
+	go submissionService.ProcessPendingContestSubmissions(ctx)
 	teamService := service.NewTeamService(teamRepo)
 
 	// Handler
@@ -312,6 +313,7 @@ func main() {
 			submissions.Use(middleware.GinAuthMiddlewareWithRepo(userRepo, sessionStore))
 			submissions.POST("", subHandler.SubmitFlagGin)
 			submissions.GET("/me", subHandler.GetMySubmissionsGin)
+			submissions.GET("/requests/:requestID", subHandler.GetContestSubmissionReceiptGin)
 		}
 		upload := api.Group("/upload")
 		{

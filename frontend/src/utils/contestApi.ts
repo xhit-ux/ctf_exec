@@ -16,6 +16,8 @@ export type Contest = {
   created_at?: string
   updated_at?: string
   server_time?: string
+  round_id?: string
+  schedule_version?: number
   is_participant: boolean
   admin_role?: 'admin' | 'observer'
   summary_only?: boolean

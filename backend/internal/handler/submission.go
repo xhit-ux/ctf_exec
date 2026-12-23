@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"io"
 	"net/http"
+	"time"
 
 	"github.com/ctf_exec/backend/internal/middleware"
 	"github.com/ctf_exec/backend/internal/models"
@@ -43,6 +45,24 @@ func (h *SubmissionHandler) SubmitFlagGin(c *gin.Context) {
 
 	// 使用 Service 层提交（包含限流和排行榜更新）
 	clientIP := realClientIP(c)
+	if req.ContestID != nil && req.RoundID != "" {
+		// JSON 解码返回时请求体可能仍有尾部数据，受理前须收齐正文。
+		if _, err := io.Copy(io.Discard, c.Request.Body); err != nil {
+			writeBadRequest(c, "请求体读取失败")
+			return
+		}
+		receipt, err := h.submissionService.SubmitContestFlag(c.Request.Context(), claims.UserID, &req, time.Now(), clientIP)
+		if err != nil {
+			writeError(c, err, http.StatusInternalServerError)
+			return
+		}
+		status := http.StatusOK
+		if receipt.Status == "pending" {
+			status = http.StatusAccepted
+		}
+		c.JSON(status, receipt)
+		return
+	}
 	submission, err := h.submissionService.SubmitFlag(claims.UserID, req.ProblemID, req.Flag, req.ContestID, clientIP)
 	if err != nil {
 		writeError(c, err, http.StatusInternalServerError)
@@ -50,6 +70,20 @@ func (h *SubmissionHandler) SubmitFlagGin(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusCreated, submission)
+}
+
+func (h *SubmissionHandler) GetContestSubmissionReceiptGin(c *gin.Context) {
+	claims, ok := middleware.MustGetClaims(c)
+	if !ok {
+		return
+	}
+	receipt, err := h.submissionService.GetContestSubmissionReceipt(c.Request.Context(), c.Query("contest_id"), claims.UserID, c.Param("requestID"))
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, receipt)
 }
 
 // GetMySubmissionsGin Gin 版本的获取当前用户的提交记录
