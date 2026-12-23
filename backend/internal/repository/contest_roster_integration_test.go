@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ctf_exec/backend/internal/apperr"
 	"github.com/ctf_exec/backend/internal/models"
@@ -159,6 +160,9 @@ func TestContestRosterFreeze(t *testing.T) {
 	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP WHERE id = ?", contest)
 	expect(teams.UpdateTeam(team.ID, captain, "赛后改名"), apperr.ErrConflict)
 	must(teams.DissolveTeam(captain))
+	expect(teams.ReactivateTeam(team.ID, captain, "激活改名"), apperr.ErrConflict)
+	must(teams.ReactivateTeam(team.ID, captain, ""))
+	must(teams.DissolveTeam(captain))
 	_, err = teams.GetTeamByUserID(member)
 	expect(err, apperr.ErrNotFound)
 	archived, err := teams.GetTeamByID(team.ID)
@@ -179,6 +183,13 @@ func TestContestRosterFreeze(t *testing.T) {
 	cleanup("DELETE FROM contests WHERE id = ?", other)
 	must(contests.JoinContest(other, member, nil))
 	exec("UPDATE contests SET start_time = CURRENT_TIMESTAMP - INTERVAL 10 MINUTE WHERE id = ?", other)
+	var latestEnd time.Time
+	must(db.QueryRow("SELECT end_time FROM contests WHERE id = ?", other).Scan(&latestEnd))
+	unlock, err := users.ProfileLockedUntil(member)
+	must(err)
+	if unlock == nil || !unlock.Equal(latestEnd.Add(30*time.Minute)) {
+		t.Fatalf("多场赛事解锁时间为 %v，预期 %v", unlock, latestEnd.Add(30*time.Minute))
+	}
 	exec("UPDATE contests SET end_time = CURRENT_TIMESTAMP - INTERVAL 30 MINUTE WHERE id = ?", contest)
 	expect(users.UpdateProfile(member, rename), apperr.ErrConflict)
 	must(users.UpdateProfile(individual, rename))

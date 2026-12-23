@@ -168,6 +168,11 @@ export const EditProfile: React.FC = () => {
   return (
     <>
         <form onSubmit={handleSubmit} className="space-y-6">
+          {profile.profile_locked_until && (
+            <p className="rounded-2xl bg-amber-50 px-5 py-4 text-sm text-amber-900">
+              参赛期间公开资料和头像已锁定，预计于 {new Date(profile.profile_locked_until).toLocaleString('zh-CN')} 解锁。更换邮箱不受影响。
+            </p>
+          )}
           <div className="grid gap-4 md:grid-cols-3">
             <div className="rounded-[24px] glass-card px-5 py-5">
               <div className="text-xs font-semibold uppercase tracking-[0.22em] text-slate-400">资料完成度</div>

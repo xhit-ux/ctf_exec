@@ -148,6 +148,11 @@ func (h *TeamHandler) GetMyTeamGin(c *gin.Context) {
 		return
 	}
 
+	team.ProfileLockedUntil, err = h.teamRepo.ProfileLockedUntil(team.ID)
+	if err != nil {
+		writeError(c, err, http.StatusInternalServerError)
+		return
+	}
 	c.Header("Cache-Control", "no-store")
 	c.JSON(http.StatusOK, team)
 }

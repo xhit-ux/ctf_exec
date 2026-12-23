@@ -16,6 +16,7 @@ type Team struct {
 	CanReactivate      bool               `json:"can_reactivate,omitempty"`
 	Members            []*TeamMemberUser  `json:"members,omitempty"`
 	MembershipHistory  []TeamMemberPeriod `json:"membership_history,omitempty"`
+	ProfileLockedUntil *time.Time         `json:"profile_locked_until,omitempty"`
 }
 
 type TeamMemberPeriod struct {

@@ -16,7 +16,7 @@ const teamProfileContests = `SELECT contest_id FROM contest_participants WHERE t
 
 // 正式名单在解散后仍然有效，资料锁定不依赖当前成员关系和提交缓冲。
 func profileLockedUntil(db teamQueryer, contests, subjectID string) (*time.Time, error) {
-	rows, err := db.Query(`SELECT start_time, end_time, CAST(UTC_TIMESTAMP(6) AS CHAR)
+	rows, err := db.Query(`SELECT start_time, end_time, CAST(UTC_TIMESTAMP(6) AS CHAR), CAST(cancelled_at AS CHAR)
 		FROM contests WHERE id IN (`+contests+`) AND start_time IS NOT NULL AND end_time IS NOT NULL`, subjectID)
 	if err != nil {
 		return nil, err
@@ -26,8 +26,18 @@ func profileLockedUntil(db teamQueryer, contests, subjectID string) (*time.Time,
 	for rows.Next() {
 		var start, end time.Time
 		var raw string
-		if err := rows.Scan(&start, &end, &raw); err != nil {
+		var cancelled sql.NullString
+		if err := rows.Scan(&start, &end, &raw, &cancelled); err != nil {
 			return nil, err
+		}
+		if cancelled.Valid {
+			cancelledAt, err := parseDatabaseUTC(cancelled.String)
+			if err != nil {
+				return nil, err
+			}
+			if cancelledAt.Before(start) {
+				continue
+			}
 		}
 		now, err := parseDatabaseUTC(raw)
 		if err != nil {

@@ -142,6 +142,7 @@ type UserProfileResponse struct {
 	OnlineStatusHidden bool                       `json:"online_status_hidden,omitempty"`
 	SubmissionActivity *ProfileSubmissionActivity `json:"submission_activity,omitempty"`
 	TeamMemberships    []UserTeamMembership       `json:"team_memberships,omitempty"`
+	ProfileLockedUntil *time.Time                 `json:"profile_locked_until,omitempty"`
 }
 
 type UserTeamMembership struct {

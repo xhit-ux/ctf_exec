@@ -58,6 +58,7 @@ export interface UserProfile {
 
   stats: UserStats
   is_own_profile: boolean
+  profile_locked_until?: string
   is_following: boolean | null
   is_followed_by: boolean | null
   is_online: boolean

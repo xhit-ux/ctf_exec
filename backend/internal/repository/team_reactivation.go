@@ -19,7 +19,7 @@ func (r *TeamRepository) CanReactivateTeam(teamID, userID string) (bool, error) 
 }
 
 func (r *TeamRepository) ReactivateTeam(teamID, userID, name string) error {
-	tx, err := r.db.Begin()
+	tx, err := beginProfileUpdate(r.db, teamProfileContests, teamID)
 	if err != nil {
 		return err
 	}

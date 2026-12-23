@@ -511,6 +511,13 @@ func (h *UserHandler) GetProfileGin(c *gin.Context) {
 		SubmissionActivity: submissionActivity,
 		TeamMemberships:    teamMemberships,
 	}
+	if isOwnProfile {
+		resp.ProfileLockedUntil, err = h.userRepo.ProfileLockedUntil(user.ID)
+		if err != nil {
+			writeError(c, err, http.StatusInternalServerError)
+			return
+		}
+	}
 
 	c.JSON(http.StatusOK, resp)
 }
